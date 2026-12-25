@@ -12,12 +12,13 @@ use crate::server::{
     maybe_attach_view, not_found, parse_hash32, parse_path_scripthash, stored_tx_listing,
     view_over, AsOf,
 };
+use crate::tx_json::require_settled;
 #[cfg(unix)]
 use crate::tx_json::Listing;
 #[cfg(unix)]
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, build_tx_json_from_tx_with_status, pool_settle,
-    require_settled, status_for,
+    status_for,
 };
 #[cfg(unix)]
 use axum::body::Bytes;
@@ -712,6 +713,17 @@ fn build_outspends_for_txid_opts_attempt(
             Err(r) => return crate::handlers::OutspendsAttempt::Reply(r),
         };
         let mp = st.mempool.as_deref();
+        // A block that connected since can have confirmed a txid found
+        // nowhere, whose slots are not read below.
+        if ids
+            .iter()
+            .zip(&nouts)
+            .any(|(id, &n)| id.is_some() && n == 0)
+        {
+            if let Err(e) = require_settled(mp, settle0) {
+                return crate::handlers::OutspendsAttempt::Reply(store_err(e));
+            }
+        }
         let mut body = vec![b'['];
         for (i, (id, &nout)) in ids.iter().zip(&nouts).enumerate() {
             if i > 0 {
