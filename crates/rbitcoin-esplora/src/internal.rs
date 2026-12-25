@@ -1,14 +1,17 @@
 //! mempool/electrs `/internal/*` bulk REST and `/mempool/txids/page`.
 
-use crate::handlers::{confirmed_output_count, spawn_join, write_outspends};
 #[cfg(unix)]
 use crate::handlers::{outspend_json, resolve_address_sh, sh_info_reply};
+use crate::handlers::{spawn_join, write_outspends};
 use crate::server::{
-    block_hash_hex, json_reply_here, parse_path_hash32, pin_or_reject, store_err,
-    stored_tx_listing, AppState,
+    block_hash_hex, json_reply_here, listed_output_count, parse_path_hash32, pin_or_reject,
+    store_err, AppState,
 };
 #[cfg(unix)]
-use crate::server::{not_found, parse_hash32, parse_path_scripthash, AsOf};
+use crate::server::{
+    mempool_holds, not_found, parse_hash32, parse_path_scripthash, stored_tx_listing, AsOf,
+};
+#[cfg(unix)]
 use crate::tx_json::Listing;
 #[cfg(unix)]
 use crate::tx_json::{
@@ -151,7 +154,11 @@ pub fn confirmed_or_mempool_tx(
             Listing::Gone => return Ok(None),
         }
     }
-    Ok(mempool_tx_json(st, id))
+    let row = mempool_tx_json(st, id);
+    if row.is_none() {
+        mempool_holds(st, id, settle0)?;
+    }
+    Ok(row)
 }
 
 #[cfg(unix)]
@@ -480,7 +487,19 @@ pub async fn write_history(
                 Some((walk, _)) => walk,
                 None => first.take().expect("first run takes the walk"),
             };
-            let rows = walk.next_rows(&q);
+            // The request's own guard went with the response headers. One per
+            // step, so a slow reader does not hold up a rebuild.
+            let rows = match q.sh_read_enter() {
+                None => Err(StoreError::Unavailable),
+                Some(guard) => {
+                    let rows = walk.next_rows(&q);
+                    if guard.still_valid() {
+                        rows
+                    } else {
+                        Err(StoreError::Unavailable)
+                    }
+                }
+            };
             (walk, rows)
         })
         .await;
@@ -599,23 +618,13 @@ fn plan_outspends_for_txid_opts(
     ids: &[Option<[u8; 32]>],
     settle0: u64,
 ) -> Result<(Vec<u32>, u64), Response> {
-    let mp = st.mempool.as_deref();
     let mut nouts = Vec::with_capacity(ids.len());
     let mut total = 0u64;
     for id in ids {
         let nout = match id {
             None => 0,
-            // A stored row that is neither confirmed nor in the mempool is
-            // gone, like an unknown txid, once the pool has settled.
-            Some(id) => match st.query.tx_fk_by_txid(id) {
-                Ok(Some(fk)) => match stored_tx_listing(st, fk, id, settle0) {
-                    Ok(Listing::Gone) => 0,
-                    Ok(_) => confirmed_output_count(&st.query, fk).map_err(store_err)?,
-                    Err(e) => return Err(store_err(e)),
-                },
-                Ok(None) => mp
-                    .and_then(|mp| mp.get_tx(&Txid::from_byte_array(*id)))
-                    .map_or(0, |tx| tx.output.len() as u32),
+            Some(id) => match listed_output_count(st, id, None, settle0) {
+                Ok(n) => n.unwrap_or(0),
                 // A failed lookup is not an unknown txid: `[]` would say
                 // nothing spends its outputs.
                 Err(e) => return Err(store_err(e)),
