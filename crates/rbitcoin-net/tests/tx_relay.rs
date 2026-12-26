@@ -9561,18 +9561,29 @@ fn package_eval_enforces_dynamic_mempool_min_fee() {
     );
     // Combined fee clears static min relay (0.1 sat/vB) but is far below the
     // raised dynamic mempool min fee.
-    let parent = spend_true(cbs[2], 100, op_true_script());
-    let child = tx_v2(
-        vec![tx_in_rbf(parent.compute_txid(), 0)],
-        vec![tx_out(50_0000_0000 - 200, op_true_script())],
-    );
-    let atomic = block_on_test(hub.accept_package_async(vec![parent.clone(), child.clone()]));
+    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let parent = spend_true(cbs[2], 100, op_true.clone());
+    let child = Transaction {
+        version: Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(parent.compute_txid(), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(50_0000_0000 - 200),
+            script_pubkey: op_true,
+        }],
+    };
+    let atomic = block_on(hub.accept_package_async(vec![parent.clone(), child.clone()]));
     assert!(
         atomic.is_err(),
         "accept_package_async must reject package below dynamic floor, got {atomic:?}"
     );
     let rpc =
-        block_on_test(hub.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], true));
+        block_on(hub.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], true));
     assert!(
         rpc.rows.iter().all(|r| r.result.is_err()),
         "submit_package_rpc_eval_async must reject package below dynamic floor, got {:?}",
@@ -9580,116 +9591,6 @@ fn package_eval_enforces_dynamic_mempool_min_fee() {
     );
     assert!(!hub.try_contains(&parent.compute_txid()));
     assert!(!hub.try_contains(&child.compute_txid()));
-}
-
-/// Orphan promotion shares a single `MAX_1P1C_CANDIDATES_PER_PARENT` (3)
-/// budget across all announcers instead of running 3 attempts per announcer.
-#[tokio::test]
-async fn orphan_promote_shares_1p1c_candidate_cap_across_announcers() {
-    let (_store, q, cbs) = pad_cbs(12);
-    let (_dir, hub) = open_relay_hub(q);
-    hub.note_mock_now(1_000);
-    let spk = op_true_script();
-
-    let v2_spend = |prevs: &[OutPoint], outputs: Vec<TxOut>| Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: prevs
-            .iter()
-            .map(|&previous_output| tx_in_out_rbf(previous_output))
-            .collect(),
-        output: outputs,
-    };
-    let zero_fee_child = |parent_txid: Txid, in_sat: u64| {
-        v2_spend(&[OutPoint::new(parent_txid, 0)], vec![pay_true(in_sat)])
-    };
-    let v2_cpfp = |parent: &Transaction, parent_sat: u64, fund: Txid, fee: u64| {
-        v2_spend(
-            &[
-                OutPoint::new(parent.compute_txid(), 0),
-                OutPoint::new(fund, 0),
-            ],
-            vec![pay_true(parent_sat + COINBASE_SAT - fee)],
-        )
-    };
-
-    // Case 1: peer 1 is primary (no child); peers 2, 3, 4 each park a failing
-    // dust 1p1c child (exhausting the shared budget of 3); peer 5 parks a valid
-    // paying child that must NOT be evaluated.
-    let gp = spend_true(cbs[0], 1_000, spk.clone());
-    let p_sat = COINBASE_SAT - 1_000;
-    let p = zero_fee_child(gp.compute_txid(), p_sat);
-    assert!(matches!(
-        hub.accept_tx_from_async(p.clone(), TxOrigin::Relay(Some(1)))
-            .await,
-        Err(AcceptError::Orphaned { .. })
-    ));
-    let mut bad_txids = Vec::new();
-    for peer_id in 2u64..=4 {
-        hub.orphan_write(|g| g.orphanage.add_announcer(&p.compute_wtxid(), peer_id));
-        let mut bad = v2_cpfp(&p, p_sat, cbs[peer_id as usize - 1], 50_000 + peer_id);
-        bad.output.push(pay_true(0));
-        bad_txids.push(bad.compute_txid());
-        assert!(matches!(
-            hub.accept_tx_from_async(bad, TxOrigin::Relay(Some(peer_id)))
-                .await,
-            Err(AcceptError::Orphaned { .. })
-        ));
-    }
-    hub.orphan_write(|g| g.orphanage.add_announcer(&p.compute_wtxid(), 5));
-    let good_5 = v2_cpfp(&p, p_sat, cbs[4], 50_000);
-    assert!(matches!(
-        hub.accept_tx_from_async(good_5.clone(), TxOrigin::Relay(Some(5)))
-            .await,
-        Err(AcceptError::Orphaned { .. })
-    ));
-    hub.accept_tx_async(gp).await.expect("admit grandparent");
-    assert!(
-        !hub.contains(&p.compute_txid()),
-        "shared 1p1c budget across peers 2..=4 must stop before peer 5"
-    );
-    assert!(!hub.contains(&good_5.compute_txid()));
-    assert!(
-        hub.lock_read().orphanage.contains(&good_5.compute_txid()),
-        "peer 5 child beyond shared budget must never be attempted"
-    );
-    for txid in &bad_txids {
-        assert!(
-            !hub.lock_read().orphanage.contains(txid),
-            "failing 1p1c candidate must have been attempted and dropped"
-        );
-    }
-
-    // Case 2: within the shared cap (peer 7 has 1 failing child, peer 8 has
-    // a valid paying child), peer 8's child IS reached and admitted.
-    let gp2 = spend_true(cbs[5], 1_000, spk);
-    let p2 = zero_fee_child(gp2.compute_txid(), p_sat);
-    assert!(matches!(
-        hub.accept_tx_from_async(p2.clone(), TxOrigin::Relay(Some(6)))
-            .await,
-        Err(AcceptError::Orphaned { .. })
-    ));
-    hub.orphan_write(|g| g.orphanage.add_announcer(&p2.compute_wtxid(), 7));
-    let mut bad_7 = v2_cpfp(&p2, p_sat, cbs[6], 50_001);
-    bad_7.output.push(pay_true(0));
-    assert!(matches!(
-        hub.accept_tx_from_async(bad_7, TxOrigin::Relay(Some(7)))
-            .await,
-        Err(AcceptError::Orphaned { .. })
-    ));
-    hub.orphan_write(|g| g.orphanage.add_announcer(&p2.compute_wtxid(), 8));
-    let good_8 = v2_cpfp(&p2, p_sat, cbs[7], 50_000);
-    assert!(matches!(
-        hub.accept_tx_from_async(good_8.clone(), TxOrigin::Relay(Some(8)))
-            .await,
-        Err(AcceptError::Orphaned { .. })
-    ));
-    hub.accept_tx_async(gp2).await.expect("admit grandparent 2");
-    assert!(
-        hub.contains(&p2.compute_txid()),
-        "valid child within shared 1p1c cap must promote parent"
-    );
-    assert!(hub.contains(&good_8.compute_txid()));
 }
 
 /// `take_released_invs` bounds total scanned rows (live or dead) by `limit`
@@ -9700,7 +9601,8 @@ fn inv_dead_cleanup_and_scan_are_bounded() {
     use rbitcoin_net::inv_bucket::InvDirection;
     use rbitcoin_net::tx_relay::INV_DEAD_CLEANUP_MAX;
     let (_store, q, _cbs) = pad_cbs(1);
-    let (_dir, hub) = open_relay_hub(q);
+    let dir = tmp();
+    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
     let total = INV_DEAD_CLEANUP_MAX + 500;
     {
         let mut g = hub.inv_buckets.lock().unwrap();

@@ -3281,14 +3281,13 @@ async fn earlier_block_does_not_replace_best_known() {
     );
     follow.cmpct_version = 2;
     let hsi = HeaderAndShortIds::from_block(&early, 1, 2, &[0]).unwrap();
-    on_cmpctblock_reject_early(
+    assert!(on_cmpctblock_reject_fast(
         &hub,
         &mut follow,
         Some(peer.as_ref()),
         &hsi,
         early.block_hash(),
-    )
-    .unwrap();
+    ));
     assert_eq!(
         peer.best_known(),
         Some(tip),
@@ -4797,12 +4796,13 @@ async fn path_work_memo_keeps_a_bounded_number_of_stored_headers() {
     }
     assert_eq!(
         all.entries(),
-        leaves.len() + 18,
-        "every stored header walked is kept under the default cap"
+        leaves.len(),
+        "stored headers resolve via ChainHub side_work_cache, not PathWorkMemo"
     );
-    assert!(
-        capped.entries() <= leaves.len() + 4,
-        "a capped memo keeps the parked leaves and four stored headers: {}",
+    assert_eq!(
+        capped.entries(),
+        leaves.len(),
+        "a capped memo keeps only the parked leaves: {}",
         capped.entries()
     );
     let _ = std::fs::remove_dir_all(dir);

@@ -2863,13 +2863,6 @@ impl MempoolHub {
         g.bucket_mut(dir).set_tokens(count, size);
     }
 
-    /// Live txid for a wtxid. `None` means the mempool read lock is busy and
-    /// the caller must retry; `Some(None)` means the tx left the pool.
-    fn try_live_txid(&self, wtxid: &Wtxid) -> Option<Option<Txid>> {
-        let g = self.inner.try_read().ok()?;
-        Some(g.graph.txid_for_wtxid(wtxid))
-    }
-
     /// One live mempool lookup for the INV filter path. `None` is a busy
     /// mempool read (retry), `Some(None)` is a tx that left the pool.
     #[doc(hidden)]
@@ -2964,10 +2957,10 @@ impl MempoolHub {
         }
     }
 
-    /// Released `(txid, wtxid)` after `cursor`, at most `limit`. Rows whose
-    /// tx has left the pool are skipped and the cursor moves past them, so a
-    /// dead row cannot block a later live one. A busy mempool read stops the
-    /// walk without moving the cursor.
+    /// Released `(txid, wtxid)` after `cursor`, scanning at most `limit`
+    /// rows (live or dead). Rows whose tx has left the pool are skipped and
+    /// the cursor moves past them, so a dead row cannot block a later live
+    /// one. A busy mempool read returns immediately without moving the cursor.
     pub fn take_released_invs(
         &self,
         dir: InvDirection,
@@ -2975,23 +2968,24 @@ impl MempoolHub {
         limit: usize,
     ) -> (u64, Vec<(u64, Txid, Wtxid)>) {
         let g = self.inv_buckets.lock().unwrap();
+        let Ok(mp) = self.inner.try_read() else {
+            return (cursor, Vec::new());
+        };
         let log = g.released(dir);
         let mut last = cursor;
+        let mut scanned = 0usize;
         let mut out = Vec::new();
         for (&seq, &(txid, w)) in log.range(cursor.saturating_add(1)..) {
-            if out.len() >= limit {
+            if out.len() >= limit || scanned >= limit {
                 break;
             }
-            match self.try_live_txid(&w) {
-                None => break,
-                Some(None) => last = seq,
-                Some(Some(_)) => {
-                    out.push((seq, txid, w));
-                    last = seq;
-                }
+            scanned += 1;
+            if mp.graph.txid_for_wtxid(&w).is_some() {
+                out.push((seq, txid, w));
             }
+            last = seq;
         }
-        if out.is_empty() {
+        if out.is_empty() && scanned == 0 {
             match log.first_key_value() {
                 Some((&first, _)) if first > cursor.saturating_add(1) => {
                     last = first.saturating_sub(1);
