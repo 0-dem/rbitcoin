@@ -5685,8 +5685,8 @@ impl MempoolHub {
         let member_min = crate::reactor::off_pool_budgeted(move || {
             Self::check_package_shape(&txs_shape)?;
             let utxo = hub.utxo_provider();
-            let sat_kvb = hub.min_relay_sat_kvb();
             let g = hub.lock_read();
+            let sat_kvb = g.mempool_min_fee_sat_kvb();
             let bps = g.graph.bytes_per_sigop();
             let member_min = if g.package_meets_min_relay(&txs_shape, &utxo, sat_kvb, bps) {
                 Some(0)
@@ -6224,9 +6224,9 @@ impl MempoolHub {
         Self::check_package_shape(txs)?;
         let t0 = Instant::now();
         let utxo = self.utxo_provider();
-        let sat_kvb = self.min_relay_sat_kvb();
         let member_min = {
             let g = self.lock_read();
+            let sat_kvb = g.mempool_min_fee_sat_kvb();
             let bps = g.graph.bytes_per_sigop();
             if g.package_meets_min_relay(txs, &utxo, sat_kvb, bps) {
                 Some(0)
