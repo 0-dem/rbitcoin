@@ -739,7 +739,7 @@ fn fd_write_refuses_while_an_earlier_mark_is_armed() {
     assert!(mark.is_file());
     let armed = std::fs::read(&mark).unwrap();
     assert!(
-        matches!(t.set(&write, 1000, 9), Err(StoreError::Rejected(_))),
+        matches!(t.set(&write, 1000, 9), Err(StoreError::NeedsReopen(_))),
         "a later fd write went ahead over an armed mark"
     );
     assert_eq!(std::fs::read(&mark).unwrap(), armed);
