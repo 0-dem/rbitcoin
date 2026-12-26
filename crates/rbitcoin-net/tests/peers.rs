@@ -2277,6 +2277,63 @@ fn check_eviction_dial_stack_i2p_and_keyed_netgroup() {
     let before = hub.snapshot().len();
     assert!(hub.try_evict_inbound() && hub.snapshot().len() == before - 1);
 
+    // `--asmap` groups by network operator, as Core's `GetGroup` does.
+    let hub = PeerHub::new();
+    let map =
+        rbitcoin_net::asmap::AsMap::from_bytes(rbitcoin_net::asmap::TWO_PREFIX_ASMAP.to_vec())
+            .unwrap();
+    hub.set_asmap(Some(Arc::new(map)));
+    let group = |a: [u8; 4]| {
+        hub.register_connecting(
+            SocketAddr::from((a, 8333)),
+            bind,
+            true,
+            PeerConnType::Inbound,
+        )
+        .netgroup()
+    };
+    let map = hub.asmap();
+    for a in [[1, 2, 0, 1], [3, 4, 0, 1]] {
+        let net = NetAddr::from_socket(SocketAddr::from((a, 8333)));
+        let want = rbitcoin_net::netgroup::netgroup_net(net, map.as_deref());
+        assert_ne!(
+            want,
+            rbitcoin_net::netgroup::netgroup_net(net, None),
+            "mapped"
+        );
+        assert_eq!(group(a), want, "{a:?}");
+    }
+
+    // A dual-stack listener sees an IPv4 host as `::ffff:a.b.c.d`. It is the
+    // same host, so a refusal on one listener holds on the other.
+    let hub = PeerHub::new();
+    let mapped: SocketAddr = "[::ffff:9.8.7.6]:4000".parse().unwrap();
+    let plain: SocketAddr = "9.8.7.6:4000".parse().unwrap();
+    assert_eq!(NetAddr::from_socket(mapped), NetAddr::from_socket(plain));
+    for (seen, other) in [(mapped, plain), (plain, mapped)] {
+        hub.note_misbehavior_key(
+            rbitcoin_net::peers::DiscourageKey::from_net(NetAddr::Ip(seen)).unwrap(),
+        );
+        assert!(hub.inbound_discouraged(other, bind), "{seen} then {other}");
+        assert!(
+            hub.net_discouraged(NetAddr::Ip(other)),
+            "{seen} then {other}"
+        );
+    }
+
+    // A name that only looks like an overlay address is refused, not asked of
+    // the system resolver.
+    let hub = PeerHub::new();
+    for name in [
+        "short.onion:8333",
+        "BAD.ONION.:8333",
+        "x.i2p:0",
+        "x.b32.i2p:0",
+    ] {
+        let err = hub.host_dial_target(name).unwrap_err();
+        assert!(err.contains("not an onion or I2P address"), "{name}: {err}");
+    }
+
     // Native I2P eviction groups remote destinations, pauses only the victim.
     let hub = PeerHub::new();
     let local = NetAddr::I2p {
@@ -3230,7 +3287,7 @@ fn forwarded_eviction_skips_loopback_pause_and_noban_bypasses_discouragement() {
 
     // 2. noban via whitebind, whitelist, or hub-wide set_noban bypasses exact-IP
     //    discouragement and slot-pause; negative pin keeps whitelist noban off
-    //    forwarded ordinary Tor ingress; manual ban still blocks noban.
+    //    forwarded ordinary Tor ingress; a granted noban also passes a manual ban.
     let clear: SocketAddr = "10.0.3.1:40030".parse().unwrap();
     let other: SocketAddr = "10.0.4.1:40030".parse().unwrap();
     let hub = PeerHub::new();
@@ -3280,8 +3337,15 @@ fn forwarded_eviction_skips_loopback_pause_and_noban_bypasses_discouragement() {
     assert!(!hub.inbound_endpoint_discouraged(&endpoint(other, ordinary)));
     assert!(!hub.inbound_endpoint_discouraged(&i2p_ep));
 
-    // Manual ban still blocks even noban peers.
-    let target = parse_ban_target("10.0.3.1").unwrap();
-    hub.ban_add_relative(target, 3_600, true).unwrap();
-    assert!(hub.inbound_endpoint_banned(&endpoint(clear, ordinary)));
+    // A manual ban lets in a peer that was granted noban, as in Core. The
+    // hub-wide noban does not lift a ban.
+    for ip in ["10.0.3.1", "10.0.4.1", "127.0.0.1"] {
+        let target = parse_ban_target(ip).unwrap();
+        hub.ban_add_relative(target, 3_600, true).unwrap();
+    }
+    assert!(!hub.inbound_endpoint_banned(&endpoint(clear, ordinary)));
+    assert!(hub.inbound_endpoint_banned(&endpoint(other, ordinary)));
+    // Forwarded Tor on the ordinary listener does not get the whitelist grant.
+    assert!(hub.inbound_endpoint_banned(&endpoint(lo_sock, ordinary)));
+    assert!(!hub.inbound_endpoint_banned(&endpoint(lo_sock, wallet)));
 }
