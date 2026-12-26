@@ -1,7 +1,7 @@
 Fixed
 
 - **Electrum `blockchain.transaction.broadcast_package` names the real reject
-  for a member without a known fee.** A member that spends more than it has,
-  or an `OP_RETURN` output of its own package, was refused as over the fee
-  cap. It is now refused as `bad-txns-in-belowout` or with its script error.
-  RPC `submitpackage` uses the same check.
+  for a member without a known fee.** An invalid member, one that spends more
+  than it has, or one that spends an `OP_RETURN` output of its own package was
+  refused as over the fee cap, or a later member was. The reply now names that
+  member and its own error. RPC `submitpackage` uses the same check.

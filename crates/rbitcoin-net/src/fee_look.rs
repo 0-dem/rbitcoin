@@ -101,7 +101,8 @@ fn prevout_txout_in_package(
 /// Core `submitpackage`: the member's modified fee over its sigop-adjusted
 /// vsize is above `max_sat_kvb`. `None` when the fee is unknown: an input
 /// resolves to no spendable output of the package, the mempool or the chain,
-/// or the member spends more than it has. Admission names its real reason.
+/// or the member is invalid or spends more than it has. Admission names its
+/// real reason.
 #[doc(hidden)]
 pub fn package_tx_fee_exceeds_max(
     hub: &MempoolHub,
@@ -109,6 +110,9 @@ pub fn package_tx_fee_exceeds_max(
     package: &[Transaction],
     max_sat_kvb: u64,
 ) -> Option<bool> {
+    if check_transaction(tx, false).is_err() {
+        return None;
+    }
     let prevouts = tx
         .input
         .iter()
