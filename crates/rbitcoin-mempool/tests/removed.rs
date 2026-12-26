@@ -544,3 +544,160 @@ fn a_failed_replacement_keeps_its_row_until_the_victim_is_back() {
     mp.accept_tx(&victim, &utxos, TIP_OK).expect("victim back");
     assert!(mp.removed_rows().rows.is_empty());
 }
+
+/// Two conflicts of one replacement share a cluster with their parent, which
+/// stays. Both go in one batch, so the removals index the parent's cluster
+/// once, before the replacement is inserted, and the insert indexes it again
+/// with the replacement in it: two runs. One index per removal would be
+/// three. Each victim's body is kept once for BIP152 extra fill.
+#[test]
+fn a_replacement_of_two_siblings_reindexes_their_parent_once() {
+    use rbitcoin_consensus::testutil::{op_true_out, tx_in_rbf, tx_v2};
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(1);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+
+    let parent = tx_v2(
+        vec![tx_in_rbf(ops[0].txid, ops[0].vout)],
+        vec![op_true_out(49_000), op_true_out(49_000)],
+    );
+    let p = parent.compute_txid();
+    let a = spend(OutPoint { txid: p, vout: 0 }, 48_000);
+    let b = spend(OutPoint { txid: p, vout: 1 }, 48_000);
+    for tx in [&parent, &a, &b] {
+        mp.accept_tx(tx, &utxos, TIP_OK).expect("admit");
+    }
+    let at = mp.mempool_sequence();
+    let bump = tx_v2(
+        vec![tx_in_rbf(p, 0), tx_in_rbf(p, 1)],
+        vec![op_true_out(90_000)],
+    );
+    let runs = mp.graph.cluster_index_runs();
+    mp.accept_tx(&bump, &utxos, TIP_OK).expect("replacement");
+    assert_eq!(
+        mp.graph.cluster_index_runs() - runs,
+        2,
+        "the parent's cluster once for both removals, then the insert"
+    );
+
+    let by = RemovalReason::Replaced {
+        by: bump.compute_txid(),
+    };
+    assert!(
+        two_rows(at, &a, &b, by).contains(&rows_from(&mp, at)),
+        "both siblings, replaced by the admit: {:?}",
+        mp.removed_rows()
+    );
+    let cluster = mp.graph.cluster_of(&p).expect("parent stays");
+    assert_eq!(cluster.members, BTreeSet::from([p, bump.compute_txid()]));
+    for victim in [&a, &b] {
+        let id = victim.compute_txid();
+        let kept = mp
+            .extra_compact_txs()
+            .filter(|tx| tx.compute_txid() == id)
+            .count();
+        assert_eq!(kept, 1, "{id} kept for extra fill");
+    }
+}
+
+/// A chunk of a parent and the child that pays for it leaves in one batch,
+/// child first, as when each tx's tree left on its own. Nothing of the
+/// cluster is left, so nothing is indexed; an index after each removal
+/// would index the parent alone before it goes. The other cluster keeps its
+/// index entry.
+#[test]
+fn an_evicted_chunk_drops_each_tree_spenders_first() {
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(2);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+
+    let parent = spend(ops[0], 99_800);
+    let child = spend(out0(&parent), 89_800);
+    let other = spend(ops[1], 50_000);
+    for tx in [&parent, &child, &other] {
+        mp.accept_tx(tx, &utxos, TIP_OK).expect("admit");
+    }
+    let o = other.compute_txid();
+    let at = mp.mempool_sequence();
+
+    let runs = mp.graph.cluster_index_runs();
+    let gone = mp.evict_worst_chunk_once();
+    assert_eq!(
+        mp.graph.cluster_index_runs() - runs,
+        0,
+        "no cluster is left to index"
+    );
+    assert_eq!(gone, vec![child.compute_txid(), parent.compute_txid()]);
+    let size = RemovalReason::SizeLimit;
+    assert_eq!(
+        rows_from(&mp, at),
+        BTreeSet::from([
+            (at, child.compute_txid(), size),
+            (at + 1, parent.compute_txid(), size),
+        ])
+    );
+    assert_eq!(mp.live_count(), 1);
+    let rate = mp.graph.worst_rep_rate.get(&o).copied().expect("indexed");
+    assert!(mp.graph.worst_chunks.contains_key(&(rate, o)));
+}
+
+/// A chunk holds two trees under one parent that stays: siblings A and B,
+/// and D, which spends both and pays for them. The whole chunk shares one
+/// batch, so the parent's cluster is indexed once. A batch per tree would
+/// index it after A's tree and again after B.
+#[test]
+fn an_evicted_chunk_of_two_trees_indexes_the_survivor_once() {
+    use rbitcoin_consensus::testutil::{op_true_out, tx_in_rbf, tx_v2};
+    let dir = tmp_dir();
+    let (ops, utxos) = chain_coins(1);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+
+    let parent = tx_v2(
+        vec![tx_in_rbf(ops[0].txid, ops[0].vout)],
+        vec![op_true_out(49_000), op_true_out(49_000)],
+    );
+    let p = parent.compute_txid();
+    let a = spend(OutPoint { txid: p, vout: 0 }, 48_900);
+    let b = spend(OutPoint { txid: p, vout: 1 }, 48_900);
+    let d = tx_v2(
+        vec![
+            tx_in_rbf(a.compute_txid(), 0),
+            tx_in_rbf(b.compute_txid(), 0),
+        ],
+        vec![op_true_out(97_500)],
+    );
+    for tx in [&parent, &a, &b, &d] {
+        mp.accept_tx(tx, &utxos, TIP_OK).expect("admit");
+    }
+    let chunk: BTreeSet<Txid> = [&a, &b, &d].iter().map(|t| t.compute_txid()).collect();
+    let (_, worst) = mp.graph.worst_chunk().expect("a chunk");
+    assert_eq!(
+        worst.txids.iter().copied().collect::<BTreeSet<_>>(),
+        chunk,
+        "D pays for both siblings, so all three share the worst chunk"
+    );
+    let at = mp.mempool_sequence();
+
+    let runs = mp.graph.cluster_index_runs();
+    let gone = mp.evict_worst_chunk_once();
+    assert_eq!(
+        mp.graph.cluster_index_runs() - runs,
+        1,
+        "the parent's cluster, once for the whole chunk"
+    );
+    assert_eq!(gone.iter().copied().collect::<BTreeSet<_>>(), chunk);
+    assert_eq!(gone.len(), 3);
+    let size = RemovalReason::SizeLimit;
+    let rows: BTreeSet<Txid> = rows_from(&mp, at)
+        .into_iter()
+        .map(|(_, id, reason)| {
+            assert_eq!(reason, size);
+            id
+        })
+        .collect();
+    assert_eq!(rows, chunk);
+    let cluster = mp.graph.cluster_of(&p).expect("parent stays");
+    assert_eq!(cluster.members, BTreeSet::from([p]));
+    let rate = mp.graph.worst_rep_rate.get(&p).copied().expect("indexed");
+    assert!(mp.graph.worst_chunks.contains_key(&(rate, p)));
+}
