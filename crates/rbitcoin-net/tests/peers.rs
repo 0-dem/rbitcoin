@@ -3287,7 +3287,7 @@ fn forwarded_eviction_skips_loopback_pause_and_noban_bypasses_discouragement() {
 
     // 2. noban via whitebind, whitelist, or hub-wide set_noban bypasses exact-IP
     //    discouragement and slot-pause; negative pin keeps whitelist noban off
-    //    forwarded ordinary Tor ingress; manual ban still blocks noban.
+    //    forwarded ordinary Tor ingress; a granted noban also passes a manual ban.
     let clear: SocketAddr = "10.0.3.1:40030".parse().unwrap();
     let other: SocketAddr = "10.0.4.1:40030".parse().unwrap();
     let hub = PeerHub::new();
@@ -3337,8 +3337,12 @@ fn forwarded_eviction_skips_loopback_pause_and_noban_bypasses_discouragement() {
     assert!(!hub.inbound_endpoint_discouraged(&endpoint(other, ordinary)));
     assert!(!hub.inbound_endpoint_discouraged(&i2p_ep));
 
-    // Manual ban still blocks even noban peers.
-    let target = parse_ban_target("10.0.3.1").unwrap();
-    hub.ban_add_relative(target, 3_600, true).unwrap();
-    assert!(hub.inbound_endpoint_banned(&endpoint(clear, ordinary)));
+    // A manual ban lets in a peer that was granted noban, as in Core. The
+    // hub-wide noban does not lift a ban.
+    for ip in ["10.0.3.1", "10.0.4.1"] {
+        let target = parse_ban_target(ip).unwrap();
+        hub.ban_add_relative(target, 3_600, true).unwrap();
+    }
+    assert!(!hub.inbound_endpoint_banned(&endpoint(clear, ordinary)));
+    assert!(hub.inbound_endpoint_banned(&endpoint(other, ordinary)));
 }
