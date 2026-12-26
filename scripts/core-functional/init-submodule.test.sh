@@ -182,6 +182,16 @@ assert_ok "symlinked .git/objects donor tried clone" grep -q clone "$WORKDIR/git
 
 rm -f "$WORKDIR/main-wt/third_party/bitcoin/.git/objects"
 mv "$WORKDIR/donor-objects" "$WORKDIR/main-wt/third_party/bitcoin/.git/objects"
+mkdir -p "$WORKDIR/main-wt/third_party/bitcoin/.git/objects/pack"
+printf 'ext\n' >"$WORKDIR/ext.pack"
+ln -s "$WORKDIR/ext.pack" "$WORKDIR/main-wt/third_party/bitcoin/.git/objects/pack/linked.pack"
+: >"$WORKDIR/git.log"
+assert_fail "symlink inside .git/objects donor is skipped and falls back to clone" \
+  env GIT_WRAP_LOG="$WORKDIR/git.log" PATH="$WORKDIR/bin:$PATH" \
+  bash "$WORKDIR/linked-wt/scripts/core-functional/init-submodule.sh"
+assert_ok "symlink inside .git/objects donor tried clone" grep -q clone "$WORKDIR/git.log"
+rm -f "$WORKDIR/main-wt/third_party/bitcoin/.git/objects/pack/linked.pack"
+
 mkdir -p "$WORKDIR/main-wt/third_party/bitcoin/.git/objects/info"
 printf '%s\n' "$WORKDIR/repo/.git/objects" >"$WORKDIR/main-wt/third_party/bitcoin/.git/objects/info/alternates"
 : >"$WORKDIR/git.log"
@@ -238,6 +248,23 @@ assert_fail "non-empty non-git DEST falls through to clone" \
 assert_ok "non-empty non-git DEST tried clone" grep -q clone "$WORKDIR/git.log"
 assert_ok "non-empty non-git DEST file was not deleted" \
   test -f "$WORKDIR/linked-wt/third_party/bitcoin/notes.txt"
+
+# Failed staging mktemp must abort donor copy without touching the caller repo's git config.
+rm -rf "$WORKDIR/linked-wt/third_party/bitcoin"
+mkdir -p "$WORKDIR/fail-mktemp"
+cat >"$WORKDIR/fail-mktemp/mktemp" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x "$WORKDIR/fail-mktemp/mktemp"
+: >"$WORKDIR/git.log"
+assert_fail "failed staging mktemp falls through to clone" \
+  bash -c 'cd "$1" && env GIT_WRAP_LOG="$2" PATH="$3:$4:$PATH" bash "$1/scripts/core-functional/init-submodule.sh"' \
+  _ "$WORKDIR/linked-wt" "$WORKDIR/git.log" "$WORKDIR/fail-mktemp" "$WORKDIR/bin"
+assert_ok "failed staging mktemp tried clone" grep -q clone "$WORKDIR/git.log"
+assert_fail "failed staging mktemp did not mutate caller git config" \
+  git -C "$WORKDIR/linked-wt" config --get remote.origin.promisor
+
 git -C "$WORKDIR/main-wt" worktree remove -f "$WORKDIR/linked-wt"
 
 assert_fail "two args" bash "$SCRIPT" /tmp/a /tmp/b

@@ -138,6 +138,8 @@
               cargo-deny
               ast-grep
               pkg-config
+              # used in coverage.sh
+              python3
             ];
             RUST_BACKTRACE = "1";
             # Dev shell still denies warnings; release package uses its own RUSTFLAGS.

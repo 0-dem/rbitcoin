@@ -76,6 +76,9 @@ try_copy_worktree_donor() {
     if [[ -e "${donor}/.git/objects/info/alternates" || -e "${donor}/.git/commondir" ]]; then
       continue
     fi
+    if [[ -n "$(find "${donor}/.git/objects" -type l -print -quit 2>/dev/null)" ]]; then
+      continue
+    fi
     if [[ "$(git -C "$donor" rev-parse --verify -q HEAD 2>/dev/null || true)" != "$PIN_SHA" ]]; then
       continue
     fi
@@ -89,7 +92,7 @@ try_copy_worktree_donor() {
     fi
   done < <(git -C "$ROOT" worktree list --porcelain 2>/dev/null || true)
   [[ -n "$best_donor" ]] || return 1
-  STAGE="$(mktemp -d "$(dirname "$DEST")/.bitcoin-copy.XXXXXX")"
+  STAGE="$(mktemp -d "$(dirname "$DEST")/.bitcoin-copy.XXXXXX")" || return 1
   if git -C "$STAGE" -c init.templateDir= init -q 2>/dev/null &&
      git -C "$STAGE" remote add origin "$URL" 2>/dev/null &&
      git -C "$STAGE" config remote.origin.promisor true 2>/dev/null &&
