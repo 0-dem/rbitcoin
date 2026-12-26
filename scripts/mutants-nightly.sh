@@ -192,6 +192,8 @@ while ((SECONDS < deadline)); do
     # rerun list so those deletes and the carried misses are not run again.
     python3 "$QUEUE_PY" hide-unrequested --phase1 "$log" --rerun "$batch.misses" \
       --caught "$cm_parent/mutants.out/caught.txt"
+    # So that a run that ends before its first result leaves no report.
+    rm -f "$cm_parent/mutants.out/outcomes.json"
     echo "mutants-nightly: dependents for $pkg ($(wc -l <"$batch.misses") misses, ${remain}s left)"
     set +e
     timeout --signal=TERM --kill-after=60s "$remain" \

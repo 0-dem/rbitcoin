@@ -29,8 +29,8 @@ if [[ "${MUTANTS_STATE_PUBLISH:-}" != "1" ]]; then
   exit 0
 fi
 
-if [[ ! -f "$LEDGER_SRC" ]]; then
-  echo "publish-mutants-state: missing ledger ${LEDGER_SRC}" >&2
+if [[ ! -s "$LEDGER_SRC" ]]; then
+  echo "publish-mutants-state: missing or empty ledger ${LEDGER_SRC}" >&2
   exit 1
 fi
 

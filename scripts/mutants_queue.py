@@ -456,8 +456,13 @@ def catches(directory: Path) -> list[str]:
     report = directory / "outcomes.json"
     if not report.is_file():
         return []
+    try:
+        found = json.loads(report.read_text())["outcomes"]
+    except json.JSONDecodeError:
+        # Killed at the deadline while cargo-mutants was rewriting it.
+        return ["unreadable outcomes.json"]
     lines = []
-    for outcome in json.loads(report.read_text())["outcomes"]:
+    for outcome in found:
         if outcome["summary"] != "CaughtMutant":
             continue
         log = (directory / outcome["log_path"]).read_text(errors="replace")

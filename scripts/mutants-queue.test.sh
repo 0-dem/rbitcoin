@@ -217,6 +217,9 @@ EOF
 assert_ok "each dependent catch names the tests that failed" \
   test "$(python3 "$PY" catches --dir "$tmp/mo")" = "$(printf '%s\t%s\n' \
     "$one" 'a::journey, b::other' "$d1" 'no failing test in the log')"
+echo '{"outcomes":[{"scen' >"$tmp/mo/outcomes.json"
+assert_ok "a report killed in the middle of a write does not stop the job" \
+  test "$(python3 "$PY" catches --dir "$tmp/mo")" = "unreadable outcomes.json"
 assert_ok "no outcomes file is no catches" test -z "$(python3 "$PY" catches --dir "$tmp/empty")"
 
 # Code this host does not compile.
@@ -258,6 +261,15 @@ fn l() { 1 + 1 }
 #[cfg(all(loom, windows))]
 fn m<'a>(x: &'a str) { 1 + 1 }
 fn n() { 1 + 1 }
+#[cfg(windows)]
+pub(crate) unsafe extern "C" fn o<K, V>(k: K) -> Result<V, E> {
+    1 + 1
+}
+struct S {
+    #[cfg(windows)]
+    p: T,
+    q: [u8; 1 + 1],
+}
 EOF
 echo '1 + 1' | tee "$c/only_win.rs" "$c/both.rs" "$c/win/deep.rs" >/dev/null
 echo 'mod deep;' >"$c/win/mod.rs"
@@ -268,10 +280,11 @@ printf '%s\n' unix debug_assertions 'target_os="linux"' 'target_arch="x86_64"' >
 kept="$(python3 "$CFG" --list "$tmp/cfg-list.txt" --rustc-cfg "$tmp/rustc.cfg" --root "$tmp/cfgtree" 2>"$tmp/cfg.err" |
   sed 's/:3: .*//; s,crates/a/src/,,' | tr '\n' ' ')"
 # lib.rs keeps unix f (7), the unix block (19), g's tail (21), testutil (26),
-# debug (30), an unknown cfg (32), and n (35).
+# debug (30), an unknown cfg (32), n (35), and the field after a dropped
+# one (43).
 assert_ok "only code a false cfg removes is dropped" \
-  test "$kept" = "both.rs:1 lib.rs:7 lib.rs:19 lib.rs:21 lib.rs:26 lib.rs:30 lib.rs:32 lib.rs:35 "
-assert_ok "the dropped count is logged" grep -q 'dropped 8 of 16' "$tmp/cfg.err"
+  test "$kept" = "both.rs:1 lib.rs:7 lib.rs:19 lib.rs:21 lib.rs:26 lib.rs:30 lib.rs:32 lib.rs:35 lib.rs:43 "
+assert_ok "the dropped count is logged" grep -q 'dropped 9 of 18' "$tmp/cfg.err"
 
 angled='crates/rbitcoin-esplora/src/handlers.rs:1504:5: replace sat_vb -> Option<f64> with None'
 re_out="$(python3 "$PY" re "$angled")"
@@ -595,6 +608,11 @@ for re in "${regexes[@]}"; do
   kind="$(awk -F'\t' -v p="$phase" -v n="$name" '$1 == p && index(n, $2) == 1 {print $3}' "$STUB/answers")"
   [[ "$kind" == CUT ]] && touch "$STUB/cut" && exit 1
   [[ -n "$kind" ]] && echo "$kind $name in 1s build + 1s test"
+  if [[ "$phase $kind" == "crate caught" ]]; then
+    echo 'test a::crate_only ... FAILED' >"$out/mutants.out/log/y.log"
+    printf '{"outcomes":[{"scenario":{"Mutant":{"name":"%s"}},"summary":"CaughtMutant","log_path":"log/y.log"}]}' \
+      "$name" >"$out/mutants.out/outcomes.json"
+  fi
   if [[ "$phase $kind" == "deps caught" ]]; then
     echo 'test b::journey ... FAILED' >"$out/mutants.out/log/x.log"
     printf '{"outcomes":[{"scenario":{"Mutant":{"name":"%s"}},"summary":"CaughtMutant","log_path":"log/x.log"}]}' \
@@ -631,7 +649,15 @@ assert_ok "the job runs each compiled mutant once and reruns crate misses only" 
 assert_ok "the job lists the confirmed misses" \
   test "$(cut -d' ' -f2 "$job/out/missed.txt")" = "$(printf '%s\n' "$A:3:3:" crates/b/src/lib.rs:1:3:)"
 assert_ok "the job names the test behind a dependent catch" \
-  grep -qx "$A:2:3: replace + with - in f"$'\t''b::journey' "$job/out/deps-catches.txt"
+  test "$(cat "$job/out/deps-catches.txt")" = "$A:2:3: replace + with - in f"$'\t''b::journey'
+sed -i "/^deps\t/d" "$job/answers"
+rm "$job/out/ledger.tsv"
+assert_ok "a dependent run that reports nothing does not fail the job" nightly
+assert_ok "and the crate's own catches are not reported as the dependents'" \
+  test ! -s "$job/out/deps-catches.txt"
+printf '%s\t%s\t%s\n' deps "$A:2:" caught deps "$A:3:" MISSED >>"$job/answers"
+rm "$job/out/ledger.tsv"
+nightly
 assert_ok "a second job carries the known miss" nightly
 assert_ok "and does not run its dependents" bash -c '! grep -q "^deps .*:3:3:" "$1"' _ "$job/runs"
 assert_ok "and still lists it" grep -q ':3:3: .*(carried, dependents last ran ' "$job/out/missed.txt"
@@ -785,6 +811,10 @@ MUTANTS_STATE_PUBLISH=1 MUTANTS_STATE_PUSH_URL="$tmp/not-a-remote" MUTANTS_STATE
 bad_ec=$?
 set -e
 assert_ok "a failed state publish exits non-zero" test "$bad_ec" -ne 0
+: >"$tmp/empty-ledger.tsv"
+assert_fail_quiet "an empty ledger is not published" \
+  env MUTANTS_STATE_PUBLISH=1 MUTANTS_STATE_PUSH_URL="$bare" \
+  "$ROOT/scripts/publish-mutants-state.sh" "$tmp/empty-ledger.tsv" "$tmp/pub-missed.txt"
 
 # The branch ledger wins over a disagreeing artifact. Local origin, no network.
 src="$(mktemp -d)"

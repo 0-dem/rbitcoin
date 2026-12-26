@@ -28,6 +28,13 @@ _TOKEN = re.compile(
     re.S,
 )
 _ATTR = re.compile(r"\s*#\[")
+# An item or `let` ends at `;` or its braces. A `,` in it is in a generic
+# list, such as `Result<T, E>`. Fields, arms, and arguments end at a `,`.
+_ITEM = re.compile(
+    r"(?:pub\b\s*(?:\([^)]*\)\s*)?)?(?:(?:default|async|unsafe|extern|const)\s+)*"
+    r"(?:fn|impl|struct|enum|union|trait|mod|use|type|static|let|macro_rules)\b"
+    r"|(?:pub\b\s*(?:\([^)]*\)\s*)?)?const\s"
+)
 _BLOCK_EDGE = re.compile(r"/\*|\*/")
 
 
@@ -66,9 +73,10 @@ def _close(code: str, at: int) -> int:
 def _item_end(code: str, at: int) -> int:
     """End of the item, statement, or block that starts at ``at``.
 
-    A ``,`` in a generic list ends it early. That keeps a mutant that could
-    have been dropped, never the reverse.
+    Where this guesses, it ends early. That keeps a mutant that could have
+    been dropped, never the reverse.
     """
+    ends = ";" if _ITEM.match(code, at) else ";,"
     if code[at : at + 1] == "{":
         return _close(code, at + 1)
     while at < len(code):
@@ -81,7 +89,7 @@ def _item_end(code: str, at: int) -> int:
                 return at
             continue
         at += 1
-        if char in ";,":
+        if char in ends:
             return at
     return at
 
