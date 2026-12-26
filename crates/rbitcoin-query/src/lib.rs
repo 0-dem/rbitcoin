@@ -739,8 +739,9 @@ pub struct Query {
     pub genesis_coinbase_fk: std::sync::OnceLock<Fk>,
     /// 0 = unlimited. Electrum + Esplora SH joins refuse above this create count.
     pub max_sh_creates: AtomicU32,
-    /// 0 = off. An unpaged SH join above this create count holds
-    /// [`Self::heavy_sh_join`] for its whole walk.
+    /// 0 = off. SH joins, paged history reads, and streaming history walks
+    /// whose creates or accumulated decoded outputs pass this hold
+    /// [`Self::heavy_sh_join`] for the rest of the read.
     pub heavy_sh_creates: AtomicU32,
     /// Shared API store-read slots ([`ApiReadBudget`]). Tests leave this at
     /// `tokio::sync::Semaphore::MAX_PERMITS`. The node replaces it once
@@ -1650,6 +1651,56 @@ impl Query {
             None => Ok(true),
             Some(h) => Ok(h > ph.0),
         }
+    }
+
+    /// True when `hash` has an archived Class A body whose `seqsigwit` rows
+    /// have not been pruned (matches `reconstruct_archived_block` availability
+    /// without decoding transactions).
+    #[doc(hidden)]
+    pub fn has_reconstructable_archived_body(&self, hash: &[u8; 32]) -> Result<bool, QueryError> {
+        let Some((header_fk, rec)) = self.get_header_by_hash(hash)? else {
+            return Ok(false);
+        };
+        if rec.hash != *hash {
+            return Ok(false);
+        }
+        if let Some(h) = self.height_of_hash(hash)? {
+            if self.store.confirmed.get(h)? == Some(header_fk)
+                && self.require_seqsigwit_at(h).is_err()
+            {
+                return Ok(false);
+            }
+        }
+        let Some((first_fk, count)) = self.store.header_txs.get_range(header_fk)? else {
+            return Ok(false);
+        };
+        if count == 0 {
+            return Ok(false);
+        }
+        if !self.seqsigwit_available(first_fk)? {
+            return Ok(false);
+        }
+        if self.prune_seqsigwit() && self.store.prune_seqsigwit_mode() {
+            return self.pruned_seqsigwit_kept_for(first_fk, hash);
+        }
+        Ok(true)
+    }
+
+    fn pruned_seqsigwit_kept_for(&self, first_fk: Fk, hash: &[u8; 32]) -> Result<bool, QueryError> {
+        if self.seqsigwit_ram_inputs(first_fk).is_some() {
+            return Ok(true);
+        }
+        let Some(height) = self.store.tx_height_get(first_fk)? else {
+            return Ok(false);
+        };
+        let Some(h_fk) = self.store.confirmed.get(Height(height))? else {
+            return Ok(false);
+        };
+        if self.store.get_header(h_fk)?.hash != *hash {
+            return Ok(false);
+        }
+        let path = self.seqsigwit_spill_file(height)?;
+        Ok(path.try_exists().unwrap_or(false))
     }
 
     #[doc(hidden)]

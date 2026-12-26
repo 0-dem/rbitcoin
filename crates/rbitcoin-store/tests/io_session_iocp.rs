@@ -30,9 +30,26 @@ fn open_overlapped(path: &Path) -> std::fs::File {
 
 /// Closing overlapped files leaves their HANDLE values in the bind set.
 /// The next open gets one of those values for a new file. That file must be
-/// bound again, or its read never posts a completion.
+/// bound again, or its read never posts a completion. One that cannot be
+/// bound, like a sealed segment's `.mphf`, is read all the same.
 #[test]
 fn recycled_handle_pread_completes() {
+    recycled_handle_pread(open_overlapped);
+    recycled_handle_pread(|path| {
+        drop(open_overlapped(path));
+        std::fs::File::open(path).expect("plain")
+    });
+    // Another engine binds the new file first, so its packets go to that one.
+    let mut other = IocpEngine::open(8).unwrap();
+    recycled_handle_pread(|path| {
+        let f = open_overlapped(path);
+        assert!(other.associate(IoHandle::from_file(&f)));
+        f
+    });
+    assert!(other.harvest_ready().is_empty(), "not its own packet");
+}
+
+fn recycled_handle_pread(mut open: impl FnMut(&Path) -> std::fs::File) {
     // Fill the low free slots, bind each file, then close them. The next
     // CreateFile gets one of those values (a lower hole would already have
     // been consumed). That value is in the bind set and names a new file.
@@ -43,7 +60,7 @@ fn recycled_handle_pread_completes() {
         let p = tmp(&format!("recycle-fill-{i}"));
         let f = open_overlapped(&p);
         let h = IoHandle::from_file(&f);
-        eng.associate(h).unwrap();
+        assert!(eng.associate(h));
         bound.push(h.as_raw_handle());
         held.push((p, f));
     }
@@ -52,20 +69,29 @@ fn recycled_handle_pread_completes() {
         let _ = std::fs::remove_file(&p);
     }
 
-    let path = tmp("recycle-reused");
-    let f = open_overlapped(&path);
+    // Tests on other threads open and close handles too, so the first open
+    // can land in a slot one of them just freed. Files that miss stay open,
+    // which keeps their slots taken, until an open gets a closed value.
+    let mut missed = Vec::new();
+    let (path, f) = loop {
+        let path = tmp(&format!("recycle-reused-{}", missed.len()));
+        let f = open(&path);
+        if bound.contains(&IoHandle::from_file(&f).as_raw_handle()) {
+            break (path, f);
+        }
+        missed.push((path, f));
+        assert!(
+            missed.len() < 1024,
+            "no open got one of the closed values {bound:?}"
+        );
+    };
     let h = IoHandle::from_file(&f);
-    assert!(
-        bound.contains(&h.as_raw_handle()),
-        "file HANDLE {:?} was not one of the closed values {bound:?}",
-        h.as_raw_handle()
-    );
-    assert!(h.pwrite(0, b"hello") > 0);
+    std::fs::write(&path, b"hello").unwrap();
     let mut buf = [0u8; 5];
     eng.push_pread(h, 0, &mut buf, 7).unwrap();
     assert!(
         eng.wait_one_cqe_timeout(2000),
-        "recycled HANDLE was not rebound; the completion never arrived"
+        "the read under a recycled HANDLE never completed here"
     );
     assert_eq!(eng.harvest_ready(), vec![(7, 5)]);
     assert_eq!(&buf, b"hello");
@@ -80,30 +106,34 @@ fn associate_twice_same_port_ok() {
     let h = IoHandle::from_file(&f);
     assert!(h.pwrite(0, b"ab") > 0);
     let mut eng = IocpEngine::open(8).unwrap();
-    eng.associate(h).unwrap();
-    eng.associate(h).unwrap();
+    assert!(eng.associate(h));
+    assert!(eng.associate(h));
     drop(f);
     let _ = std::fs::remove_file(&path);
 }
 
+/// Each thread has its own port, and a file stays bound to the first port it
+/// joins. The other threads' transfers on that file complete too.
 #[test]
-fn associate_non_overlapped_is_error() {
-    let path = tmp("sync");
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)
-        .expect("sync tmp");
+fn one_file_serves_two_engines() {
+    let path = tmp("two-engines");
+    let f = open_overlapped(&path);
     let h = IoHandle::from_file(&f);
-    let mut eng = IocpEngine::open(8).unwrap();
-    let err = eng.associate(h).unwrap_err();
-    let s = err.to_string();
-    assert!(
-        s.contains("FILE_FLAG_OVERLAPPED"),
-        "expected overlapped hint, got {s}"
-    );
+    let mut first = IocpEngine::open(8).unwrap();
+    let mut second = IocpEngine::open(8).unwrap();
+    first.push_pwrite(h, 0, b"hello", 1).unwrap();
+    assert!(first.wait_one_cqe_timeout(2000));
+    assert_eq!(first.harvest_ready(), [(1, 5)]);
+    second.push_pwrite(h, 5, b" you", 2).unwrap();
+    assert!(second.wait_one_cqe_timeout(2000));
+    assert_eq!(second.harvest_ready(), [(2, 4)]);
+    for (eng, ud) in [(&mut second, 3), (&mut first, 4)] {
+        let mut buf = [0u8; 9];
+        eng.push_pread(h, 0, &mut buf, ud).unwrap();
+        assert!(eng.wait_one_cqe_timeout(2000));
+        assert_eq!(eng.harvest_ready(), [(ud, 9)]);
+        assert_eq!(&buf, b"hello you");
+    }
     drop(f);
     let _ = std::fs::remove_file(&path);
 }
@@ -115,7 +145,7 @@ fn positional_pread_on_associated_handle_skips_completion_port() {
     let h = IoHandle::from_file(&f);
     assert!(h.pwrite(0, b"hello") > 0);
     let mut eng = IocpEngine::open(8).unwrap();
-    eng.associate(h).unwrap();
+    assert!(eng.associate(h));
     let mut buf = [0u8; 5];
     assert_eq!(h.pread(0, &mut buf), 5);
     assert_eq!(&buf, b"hello");
@@ -217,4 +247,48 @@ fn with_thread_local_growing_entries_keeps_iocp_port_and_handle() {
     })
     .join()
     .expect("iocp grow-entries worker panicked");
+}
+
+/// Every batch ends in `drain_all`, most often with nothing left to wait for.
+/// A sync is done when it is queued. Neither may cost a wait on the port.
+#[test]
+fn drain_waits_only_for_what_is_in_flight() {
+    use rbitcoin_store::uring_session::{
+        pack_ud, SessionKind, UringSession, KIND_BULK_FSYNC, KIND_BULK_PREAD,
+    };
+
+    let path = tmp("drain-idle");
+    let f = open_overlapped(&path);
+    let h = IoHandle::from_file(&f);
+    assert!(h.pwrite(0, b"hello") > 0);
+    let mut s = UringSession::try_open_kind(SessionKind::Iocp, 8).expect("iocp");
+    let mut drains = std::time::Duration::ZERO;
+    for _ in 0..20 {
+        s.begin_batch().expect("begin");
+        let ud = pack_ud(KIND_BULK_PREAD, s.epoch(), 0);
+        let mut buf = [0u8; 5];
+        // SAFETY: `buf` lives until the harvest below has its completion.
+        unsafe { s.push_pread(h, 0, &mut buf, ud) }.expect("pread");
+        let done = loop {
+            let done = s.harvest_ready().expect("harvest");
+            if !done.is_empty() {
+                break done;
+            }
+            s.submit_and_wait_one().expect("wait");
+        };
+        assert_eq!(done, [(ud, 5)]);
+        assert_eq!(&buf, b"hello");
+        let t0 = std::time::Instant::now();
+        s.drain_all().expect("drain, nothing in flight");
+        drains += t0.elapsed();
+        s.push_sync_data(h, pack_ud(KIND_BULK_FSYNC, s.epoch(), 1))
+            .expect("sync");
+        let t0 = std::time::Instant::now();
+        s.drain_all().expect("drain, one result queued");
+        drains += t0.elapsed();
+    }
+    // One 100 ms wait a round, for either drain, is 2 s.
+    assert!(drains.as_millis() < 1500, "20 rounds drained in {drains:?}");
+    drop(f);
+    let _ = std::fs::remove_file(&path);
 }

@@ -9,6 +9,97 @@ before 1.0).
 
 ## [Unreleased]
 
+## [0.10.5] — 2026-12-26
+
+### Highlights
+
+- **Sync on Windows no longer halts at the first sealed `tx.head` segment**
+  (~26.8M transactions in), table files can be read safely across threads,
+  and finished IOCP batches no longer wait 100 ms idle.
+- **Electrum and Esplora connections no longer cache stale scripthash
+  balances** read while the tip block was disconnected or before its spend
+  slots were written.
+- **Scripthash history reads account decoded output counts (`n_out`)**
+  against `--heavy-sh-creates`, and pruned/non-contiguous Class A
+  reconstruction deduplicates and batches parent/spill reads.
+- **Package admission and submission remainders enforce the dynamic mempool
+  minimum feerate,** and mid-accept body compaction requires at least 1 MiB
+  of orphaned body bytes.
+- **Closed a `cmpctblock` null-tx precheck bypass, gated unsolicited IBD
+  heavy decodes behind the decode semaphore, and charged all queued decode
+  bytes** against per-peer and global caps.
+- **Bounded dead-row INV cleanup and scans to one mempool read lock per
+  tick,** and deferred skipped in-flight orphan-parent requests in
+  `ParentTracker`.
+- **Fixed a deadlock when equal-work competing blocks arrive concurrently,**
+  released the unconnected-body lock before store reads, and tightened
+  side-branch anti-DoS checks (including caching exact cumulative work
+  without a 10,000-header fail-open cap).
+- **Large Esplora outspends replies (> 64 KiB) use a dedicated 32 MiB
+  reply-byte budget** isolated from `/mempool/txids` and
+  `GET /block-template`, while small replies skip it; `POST
+  /internal/txs/outspends/by-outpoint` caps at 250,000 entries and takes
+  the heavy turn over 10,000.
+
+### Fixed
+
+
+- **An Electrum or Esplora connection no longer keeps a balance read while
+  the tip block was off the chain.** When a block was disconnected during the
+  read and then came back, the connection went on showing the balance without
+  that block until the next one. Such a read is no longer kept, and the next
+  one joins again.
+
+
+- **An Electrum or Esplora connection no longer keeps a balance that lacks
+  the spends of the tip block.** A connection keeps the scripthash join of
+  its last script until the tip moves. A confirm write publishes a block
+  before it writes the spend slots of the outputs the block spends, and a
+  join read in between showed those outputs as unspent until the next
+  block. Such a join now answers its own request only, and the next read
+  joins again.
+
+
+- **Windows: a finished batch of table reads or writes no longer waits 100 ms.**
+  Each batch ended by waiting on the completion port, even with nothing left
+  in flight.
+
+
+- **Sync on Windows no longer halts at the first sealed `tx.head` segment**,
+  about 26.8M transactions in. The node reads files that a completion port
+  cannot take by position. `RBITCOIN_IO=pread` is no longer needed for this
+  (#2824).
+- **Windows: a table file can be read from more than one thread.** A file
+  works with the completion port of one thread only. A read from another
+  thread failed, which stopped the block-index writer or a silent-payment scan.
+- **Windows: a read no longer hangs when a new file gets the handle value of a
+  closed one** and another thread read it first. The node aborted after 120
+  seconds.
+
+
+### Security
+
+
+- Slow-draining outspends responses (`GET /tx/:txid/outspends`, `GET /txs/outspends`, and the internal unix-socket bulk outspends routes) previously stayed in memory outside any reply-byte budget. Replies estimated over 64 KiB now use a dedicated 32 MiB outspends reply-byte budget (isolated from the 64 MiB budget used by `/mempool/txids` and `GET /block-template`), reserving an upper-bound share before encoding (re-reserving before building if a re-plan grows past the initial estimate, returning `503 reply budget exceeded` if the budget cannot be reserved within the wait deadline), releasing that reservation while waiting for the heavy-read turn, waiting for an odd mempool settle generation under the armed store-read budget without holding the heavy-read turn (returning `503 chain view moved` if settling gives up), shrinking the encoded buffer and adjusting the permit to the exact body size, and holding the remaining permits until the client finishes draining or disconnects. Replies estimated at or below 64 KiB skip the budget (and plan and build in one blocking pass on the txid routes); any budgeted reply whose encoded body shrinks to 64 KiB or less releases its permits immediately.
+- `POST /internal/txs/outspends/by-outpoint` now rejects requests over 250,000 entries with `400 Too many outputs requested` and serializes requests over 10,000 entries on the heavy-read turn.
+
+
+- Require at least 1 MiB of orphaned mempool body bytes before triggering mid-accept body compaction, preventing repeated full slot-table rewrites from tiny replacements in a small pool.
+- Evaluate package admission and submission remainders against the dynamic mempool minimum feerate rather than the static minimum relay feerate.
+
+
+- **Close `cmpctblock` null-tx precheck bypass, bound IBD heavy decodes, and charge all decode queue bytes.** `walk_cmpctblock` now handles 10-byte null prefilled transactions so subsequent prefilled transactions keep witness/count bounds checking. `decode_is_cpu_heavy` now includes `cmpctblock`, `blocktxn`, and oversized `tx`/`addr`/`addrv2` payloads; `IbdReadCtx` drops ignored `cmpctblock`/`blocktxn`/`tx` frames after charging the rate window and gates non-solicited heavy decodes behind the reader's decode semaphore (dropping over-budget frames on the first strike). `DecodeQueue` now charges bytes for both heavy and cheap queued frames against per-peer and global caps.
+
+
+- **Fix a deadlock when equal-work competing blocks arrive concurrently, avoid holding the unconnected-body lock during store reads, and tighten side-branch anti-DoS checks.** Equal-work sibling checks and stale-body trimming now release the unconnected-body lock before querying the store, and stale side-branch parent lookups are memoized with per-entry and per-pass caps. Missing-parent checks for held bodies avoid decoding transactions, preserve pruned-block handling, skip work when no bodies are held, and run off the async worker. Exact cumulative work for stored side branches is cached in a leaf-locked map (re-verified against concurrent disconnects and same-height replacements, falling through instead of failing open) without a 10,000-header fail-open cap. Unrequested blocks and compact blocks validate against exact chain work without persisting rejected low-work headers, killing sessions on temporary/local/consensus errors, or letting previously announced headers bypass the anti-DoS check (including compact blocks whose parents are only pending in the session); valid too-far-ahead unrequested blocks still record their header (matching Core) while dropping the body. Non-published side-branch validation, persistence, minwork checks, compact-block path scoring, header-announcement body selection, and `drain_pending` all run off the async worker. IBD drops an unwalked competing header batch extending a stored side header when the full batch stays below the anti-DoS threshold.
+
+
+- **Bound dead-row INV cleanup and scans, and defer skipped in-flight parent requests.** `drain_inv_backlog` and `take_released_invs` acquire the mempool read lock once per call, cap dead-row cleanup per direction per tick, and bound total rows scanned (live or dead) by `limit`. `ParentTracker::schedule` defers new orphan-parent rows behind any active in-flight request on the same hash (either kind, releasing waiters early when none remain in flight), and `ParentTracker::take_due` defers skipped in-flight rows to their expiry while bounding scanned due rows per peer per tick.
+
+
+- Escalate counted, short-page, height-ascending paged, and streaming scripthash history reads to the heavy turn when accumulated decoded output counts (`create.loc` `n_out`) pass `--heavy-sh-creates`. Counted and short-page reads keep `--max-sh-creates` counting outputs paying the script and defer escalation when a wave could exceed the cap so doomed reads do not queue behind heavy reads.
+- Deduplicate parent `create_fk` lookups in `fill_input_prev_txids_cached` with a hash set, cache same-block txids on pruned/non-contiguous Class A reads, and batch per-height spill reads into a single open.
+
 ## [0.10.4] — 2026-12-24
 
 ### Highlights

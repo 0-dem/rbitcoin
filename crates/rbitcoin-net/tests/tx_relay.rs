@@ -9540,3 +9540,118 @@ fn scripthash_mempool_rows_follow_the_electrum_order() {
     assert_eq!(got, want);
     let _ = std::fs::remove_dir_all(&mp);
 }
+
+#[test]
+fn package_eval_enforces_dynamic_mempool_min_fee() {
+    let (_store, owned_q, owned_cbs) = pad_cbs(4);
+    let q = &owned_q;
+    let cbs = owned_cbs.as_slice();
+    let dir = tmp();
+    let hub = MempoolHub::open_with_weight(&dir, Arc::clone(q), 50_000).unwrap();
+    hub.set_relay_enabled(true);
+    let heavy = ScriptBuf::from_bytes(vec![0x51; 9_000]);
+    let filler = spend_true(cbs[0], 100_000, heavy.clone());
+    let bumper = spend_true(cbs[1], 200_000, heavy);
+    hub.admit(&filler).expect("filler");
+    hub.admit(&bumper).expect("bumper");
+    let floor = hub.mempool_min_fee_sat_kvb();
+    assert!(
+        floor > rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB,
+        "eviction must raise the dynamic floor, got {floor}"
+    );
+    // Combined fee clears static min relay (0.1 sat/vB) but is far below the
+    // raised dynamic mempool min fee.
+    let op_true = ScriptBuf::from_bytes(vec![0x51]);
+    let parent = spend_true(cbs[2], 100, op_true.clone());
+    let child = Transaction {
+        version: Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(parent.compute_txid(), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: bitcoin::Witness::new(),
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(50_0000_0000 - 200),
+            script_pubkey: op_true,
+        }],
+    };
+    let atomic = block_on(hub.accept_package_async(vec![parent.clone(), child.clone()]));
+    assert!(
+        atomic.is_err(),
+        "accept_package_async must reject package below dynamic floor, got {atomic:?}"
+    );
+    let rpc =
+        block_on(hub.submit_package_rpc_eval_async(vec![parent.clone(), child.clone()], true));
+    assert!(
+        rpc.rows.iter().all(|r| r.result.is_err()),
+        "submit_package_rpc_eval_async must reject package below dynamic floor, got {:?}",
+        rpc.rows
+    );
+    assert!(!hub.try_contains(&parent.compute_txid()));
+    assert!(!hub.try_contains(&child.compute_txid()));
+}
+
+/// `take_released_invs` bounds total scanned rows (live or dead) by `limit`
+/// without rewinding past gaps, and `drain_inv_backlog` caps dead-row cleanup
+/// at `INV_DEAD_CLEANUP_MAX` per direction per call.
+#[test]
+fn inv_dead_cleanup_and_scan_are_bounded() {
+    use rbitcoin_net::inv_bucket::InvDirection;
+    use rbitcoin_net::tx_relay::INV_DEAD_CLEANUP_MAX;
+    let (_store, q, _cbs) = pad_cbs(1);
+    let dir = tmp();
+    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
+    let total = INV_DEAD_CLEANUP_MAX + 500;
+    {
+        let mut g = hub.inv_buckets.lock().unwrap();
+        for i in 0..total {
+            let mut b = [0u8; 32];
+            b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            g.push_released(
+                InvDirection::Inbound,
+                Txid::from_byte_array(b),
+                Wtxid::from_byte_array(b),
+            );
+            g.inbound.enqueue(Wtxid::from_byte_array(b), 100);
+        }
+        g.inbound.set_tokens(100.0, 100_000.0);
+    }
+
+    // 1. take_released_invs scans at most `limit` dead rows.
+    let (last, rows) = hub.take_released_invs(InvDirection::Inbound, 0, 10);
+    assert!(rows.is_empty());
+    assert_eq!(last, 10, "scan must stop after 10 dead rows");
+
+    // 2. Pruned gap before dead rows must advance cursor to scanned row, never rewind.
+    {
+        let mut g = hub.inv_buckets.lock().unwrap();
+        for _ in 0..4 {
+            g.released_inbound.pop_first();
+        }
+    }
+    let (last, rows) = hub.take_released_invs(InvDirection::Inbound, 0, 3);
+    assert!(rows.is_empty());
+    assert_eq!(
+        last, 7,
+        "scanning 3 dead rows starting at seq 5 must advance cursor to 7"
+    );
+
+    // 3. drain_inv_backlog drops at most INV_DEAD_CLEANUP_MAX dead entries per
+    //    direction in both backlog and released log per call.
+    hub.drain_inv_backlog(1_000_000);
+    {
+        let g = hub.inv_buckets.lock().unwrap();
+        assert_eq!(
+            g.backlog_len(InvDirection::Inbound),
+            500,
+            "backlog dead cleanup must be capped at INV_DEAD_CLEANUP_MAX"
+        );
+        assert_eq!(
+            g.released_inbound.len(),
+            total - 4 - INV_DEAD_CLEANUP_MAX,
+            "released log dead cleanup must be capped at INV_DEAD_CLEANUP_MAX"
+        );
+    }
+}

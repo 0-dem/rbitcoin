@@ -521,9 +521,28 @@ async fn one_solicited_headers_reply_stays_off_the_session_window() {
 
     assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
     assert_eq!(ctx.rate.cur_msgs, 1, "a second reply is charged");
-    assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+        .await
+        .expect("in-budget second reply is decoded")
+        .expect("ctrl open");
+    assert!(matches!(ev, PeerEvent::Headers { ref headers, .. } if headers.len() == 1));
+    let tasks_before = ctx.light.tasks.len();
+    assert!(!ctx.handle(Ok(headers_frame(&[one_header(), one_header()]))));
     assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE);
+    assert_eq!(
+        ctx.light.tasks.len(),
+        tasks_before,
+        "first over-budget heavy frame must not spawn a decode task"
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), ctrl_rx.recv())
+            .await
+            .is_err(),
+        "first over-budget heavy frame must be dropped instead of decoded"
+    );
     assert!(body_rx.try_recv().is_err(), "the overflow stays connected");
+    assert!(ctx.handle(Ok(headers_frame(&[one_header()]))));
+    assert_eq!(ctx.ban_score, RATE_LIMIT_BAN_SCORE * 2);
 }
 
 /// An unsolicited empty `headers` frame is charged to the session window and
@@ -1634,4 +1653,52 @@ fn expect_addr_prefix(
     };
     assert_eq!(socket(&addrs[0].1), first);
     assert_eq!(socket(&addrs[MAX_ADDR_TO_SEND - 1].1), last);
+}
+
+#[tokio::test]
+async fn ibd_drops_ignored_commands_and_gates_unsolicited_heavy_decodes() {
+    // In-budget ignored commands are charged without spawning or taking a permit.
+    let (mut ctx, _out, mut body_rx, mut ctrl_rx) = test_ctx(1);
+    for (i, cmd) in [
+        *b"cmpctblock\0\0",
+        *b"blocktxn\0\0\0\0",
+        *b"tx\0\0\0\0\0\0\0\0\0\0",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!ctx.handle(Ok(framed(cmd, vec![1, 2, 3, 4]))));
+        assert_eq!(ctx.rate.cur_msgs, (i + 1) as u32);
+        assert_eq!(ctx.rate.cur_bytes, ((i + 1) * 4) as u64);
+        assert!(ctx.light.tasks.is_empty());
+        assert_eq!(ctx.light_decode.available_permits(), 1);
+    }
+    assert!(body_rx.try_recv().is_err());
+    assert!(ctrl_rx.try_recv().is_err());
+
+    // Zero permits: unsolicited in-budget heavy frame drops; solicited headers still decode.
+    let (mut ctx, _out, mut body_rx, mut ctrl_rx) = test_ctx(0);
+    assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
+    assert_eq!(ctx.rate.cur_msgs, 1);
+    assert!(ctx.light.tasks.is_empty());
+    ctx.headers_asks.note_ask(ibd_mono_ms());
+    assert!(!ctx.handle(Ok(headers_frame(&[one_header(), one_header()]))));
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+        .await
+        .expect("solicited headers must bypass exhausted semaphore")
+        .expect("ctrl open");
+    assert!(matches!(ev, PeerEvent::Headers { headers, .. } if headers.len() == 2));
+    assert!(body_rx.try_recv().is_err());
+
+    // One permit: unsolicited in-budget heavy frame is tracked on ctx.light and holds the permit.
+    let (mut ctx, _out, _body_rx, mut ctrl_rx) = test_ctx(1);
+    assert!(!ctx.handle(Ok(headers_frame(&[one_header()]))));
+    assert_eq!(ctx.light.tasks.len(), 1);
+    assert_eq!(ctx.light_decode.available_permits(), 0);
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(2), ctrl_rx.recv())
+        .await
+        .expect("permitted heavy frame decodes")
+        .expect("ctrl open");
+    assert!(matches!(ev, PeerEvent::Headers { headers, .. } if headers.len() == 1));
+    assert_eq!(ctx.light_decode.available_permits(), 1);
 }
