@@ -1085,13 +1085,14 @@ impl PackageReject {
     }
 }
 
-/// Core `package_msg` for a failed package evaluation, for the reasons Core
-/// names bare. Its TRUC and package-RBF reasons carry detail this layer does
-/// not build, so they stay `transaction failed`.
+/// Core `package_msg` for a failed package evaluation. A package-RBF reason
+/// is Core's without the detail after it. TRUC reasons carry detail this
+/// layer does not build, so they stay `transaction failed`.
 fn package_eval_reason(e: &AcceptError) -> Option<&'static str> {
     match e {
         AcceptError::Policy("missing-ephemeral-spends") => Some("unspent-dust"),
         AcceptError::ClusterTooLarge { .. } => Some("too-large-cluster"),
+        AcceptError::PackageRbf(failure) => Some(failure.reason()),
         _ => None,
     }
 }
@@ -1172,13 +1173,15 @@ fn should_record_failed_child(e: &AcceptError) -> bool {
 
 #[doc(hidden)]
 pub fn package_rpc_retry(e: &AcceptError) -> bool {
-    // A parent under the dynamic mempool floor is still package-eligible:
-    // Core `AcceptPackage` CPFPs it when the child pays.
+    // A parent under the dynamic mempool floor, or one that does not pay for
+    // its replacement alone, is still package-eligible: Core `AcceptPackage`
+    // reconsiders it when the child pays.
     matches!(
         e,
         AcceptError::Orphaned { .. }
             | AcceptError::Policy("min relay fee")
             | AcceptError::Policy("mempool min fee")
+            | AcceptError::RbfInsufficient
     )
 }
 
@@ -1588,8 +1591,7 @@ pub struct AdmitSpec {
     pub waive: bool,
     /// See [`rbitcoin_mempool::SiblingEviction`].
     pub sibling_eviction: rbitcoin_mempool::SiblingEviction,
-    /// Whether this admit may replace conflicting live transactions.
-    pub allow_replacement: bool,
+    pub replacement: rbitcoin_mempool::Replacement,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1738,7 +1740,11 @@ fn test_accept_spec(package: bool) -> AdmitSpec {
         } else {
             rbitcoin_mempool::SiblingEviction::On
         },
-        allow_replacement: !package,
+        replacement: if package {
+            rbitcoin_mempool::Replacement::Refused
+        } else {
+            rbitcoin_mempool::Replacement::Priced
+        },
     }
 }
 
@@ -4923,7 +4929,7 @@ impl MempoolHub {
             min_relay: Some(0),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
-            allow_replacement: true,
+            replacement: rbitcoin_mempool::Replacement::Priced,
         }
     }
 
@@ -4935,7 +4941,7 @@ impl MempoolHub {
             min_relay: Some(floor),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
-            allow_replacement: true,
+            replacement: rbitcoin_mempool::Replacement::Priced,
         }
     }
 
@@ -4980,7 +4986,7 @@ impl MempoolHub {
                     waive: spec.waive,
                     sibling_eviction: spec.sibling_eviction,
                     tested,
-                    allow_replacement: spec.allow_replacement,
+                    replacement: spec.replacement,
                 },
                 spec.fee_delta,
                 &deltas,
@@ -5326,7 +5332,7 @@ impl MempoolHub {
             min_relay: None,
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::On,
-            allow_replacement: true,
+            replacement: rbitcoin_mempool::Replacement::Priced,
         };
         let mut prep = match self.admit_staged(tx, &utxo, spec, None, &mut stages, &mut lock_us) {
             Ok(p) => p,
@@ -5768,7 +5774,7 @@ impl MempoolHub {
             min_relay: Some(0),
             waive,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
-            allow_replacement: true,
+            replacement: rbitcoin_mempool::Replacement::Priced,
         };
         let mut stages = rbitcoin_mempool::AcceptStageUs::default();
         let mut lock_us = 0u64;
@@ -6509,7 +6515,7 @@ impl MempoolHub {
                     min_relay: None,
                     waive,
                     sibling_eviction: rbitcoin_mempool::SiblingEviction::On,
-                    allow_replacement: true,
+                    replacement: rbitcoin_mempool::Replacement::Priced,
                 },
                 delta,
                 reconsiderable,
@@ -7313,7 +7319,7 @@ impl MempoolHub {
                 min_relay: member_min,
                 waive: false,
                 sibling_eviction: rbitcoin_mempool::SiblingEviction::for_package(txs.len()),
-                allow_replacement: true,
+                replacement: rbitcoin_mempool::Replacement::Priced,
             };
             let prep = match self
                 .stage_scripts_scoped(
@@ -8634,7 +8640,7 @@ impl MempoolHub {
             min_relay: Some(0),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
-            allow_replacement: true,
+            replacement: rbitcoin_mempool::Replacement::Priced,
         };
         let prep = self.admit_staged(tx, utxo, spec, None, &mut stages, &mut lock_us)?;
         let sample = self.sample_chain_coins(tx, utxo);
@@ -10381,7 +10387,7 @@ impl MempoolHub {
                 min_relay: None,
                 waive: false,
                 sibling_eviction: rbitcoin_mempool::SiblingEviction::On,
-                allow_replacement: true,
+                replacement: rbitcoin_mempool::Replacement::Priced,
             };
             match self
                 .stage_scripts_scoped(
@@ -10456,7 +10462,7 @@ impl MempoolHub {
                             sibling_eviction: rbitcoin_mempool::SiblingEviction::for_package(
                                 rest.len(),
                             ),
-                            allow_replacement: true,
+                            replacement: rbitcoin_mempool::Replacement::ByPackage,
                         };
                         match self
                             .stage_scripts_scoped(
@@ -10507,7 +10513,7 @@ impl MempoolHub {
                     .collect::<Vec<_>>()
             };
             let p1_items = sample_all(pass1_indices);
-            let p2_items = pass2_staged.map(sample_all);
+            let mut p2_items = pass2_staged.map(sample_all);
             let accept_secs = hub.relay_now_secs();
             let (rows, dirty, chunk_fees, promoted, anns) = {
                 let mut g = hub.lock_write();
@@ -10547,6 +10553,18 @@ impl MempoolHub {
                 let mut p2_committed: Vec<(usize, Arc<Transaction>, AcceptResult, Vec<TxOut>)> =
                     Vec::new();
                 let mut rest_err: Option<AcceptError> = pass2_err;
+                let package_rbf = p2_items.as_ref().and_then(|items| {
+                    let members: Vec<_> = items
+                        .iter()
+                        .map(|(_, body, prep, _)| (body.as_ref(), prep))
+                        .collect();
+                    let deltas = &items.first()?.3.fee_deltas;
+                    g.check_package_replacement(&members, deltas).err()
+                });
+                if let Some(e) = package_rbf {
+                    rest_err = Some(e);
+                    p2_items = None;
+                }
                 if let Some(items) = p2_items {
                     let mut rest_accepted: Vec<AcceptResult> = Vec::with_capacity(items.len());
                     let mut rest_victims: Vec<rbitcoin_mempool::UnlinkedVictim> = Vec::new();
