@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Cursor math for the nightly mutants queue. Does not run cargo-mutants.
+# Ledger and queue for the nightly mutants job. Does not run cargo-mutants.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PY="$ROOT/scripts/mutants_queue.py"
+CFG="$ROOT/scripts/mutants_cfg.py"
 PASS=0
 FAIL=0
 source "$ROOT/scripts/contract-assert.sh"
@@ -12,40 +13,265 @@ source "$ROOT/scripts/contract-assert.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-cat >"$tmp/list.txt" <<'EOF'
-crates/a/src/lib.rs:2:1: replace a in old
-crates/b/src/lib.rs:4:1: replace b in new
-crates/a/src/lib.rs:9:1: replace c in old
-not a mutant
+# The ledger keys a mutant by path, operator text, source line, and which
+# repeat of that line it is. A small tree stands in for the workspace.
+src="$tmp/tree/crates/a/src"
+mkdir -p "$src"
+printf '%s\n' 'fn one() { a + b }' 'fn two() { a + b }' 'x == y' 'x == y' >"$src/early.rs"
+printf '%s\n' 'late < 1' 'late < 2' >"$src/late.rs"
+E=crates/a/src/early.rs
+L=crates/a/src/late.rs
+e1="$E:1:14: replace + with - in one"
+e2="$E:2:14: replace + with - in two"
+d1="$E:3:3: replace == with != in f"
+d2="$E:4:3: replace == with != in f"
+l1="$L:1:6: replace < with > in g"
+l2="$L:2:6: replace < with > in g"
+queue() { # list ledger today [diff]
+  python3 "$PY" queue --list "$1" --ledger "$2" --root "$tmp/tree" --today "$3" \
+    ${4:+--diff "$4"} \
+    --out-fresh "$tmp/fresh.txt" --out-backlog "$tmp/backlog.txt" --out-keys "$tmp/keys.tsv"
+}
+record() { # today slice phase1 [phase2 [args...]]
+  local today=$1 slice=$2 p1=$3 p2=${4:-}
+  shift 3; if (($#)); then shift; fi
+  python3 "$PY" record --ledger "$tmp/l.tsv" --keys "$tmp/keys.tsv" --today "$today" \
+    --slice "$slice" --phase1 "$p1" ${p2:+--phase2 "$p2"} --missed "$tmp/m.txt" "$@"
+}
+row() { # name column (2 status, 3 first_seen, 4 last_run, 5 deps_at, 6 tries)
+  local key
+  key="$(awk -F'\t' -v n="$1" '$1 == n {print $2}' "$tmp/keys.tsv")"
+  awk -F'\t' -v k="$key" -v c="$2" '$1 == k {print $c}' "$tmp/l.tsv"
+}
+
+printf '%s\n' "$e1" "$e2" "$d1" "$d2" "$l1" "$l2" 'not a mutant' >"$tmp/list.txt"
+cat >"$tmp/diff.txt" <<EOF
+diff --git a/$L b/$L
+--- a/$L
++++ b/$L
+@@ -1,0 +2 @@
++late < 2
 EOF
+: >"$tmp/l.tsv"
+counts="$(queue "$tmp/list.txt" "$tmp/l.tsv" 2026-01-01 "$tmp/diff.txt")"
+assert_ok "an empty ledger queues only recently changed lines as new" \
+  test "$counts $(cat "$tmp/fresh.txt")" = "1 5 $l2"
+assert_ok "an empty ledger puts every other mutant in the backlog, in list order" \
+  test "$(cat "$tmp/backlog.txt")" = "$(printf '%s\n' "$e1" "$e2" "$d1" "$d2" "$l1")"
 
-cat >"$tmp/diff.txt" <<'EOF'
-diff --git a/crates/b/src/lib.rs b/crates/b/src/lib.rs
---- a/crates/b/src/lib.rs
-+++ b/crates/b/src/lib.rs
-@@ -3,0 +4 @@
-+fn new_line() {}
+# Two identical lines are two mutants.
+assert_ok "identical lines have distinct keys" \
+  test "$(cut -f2 "$tmp/keys.tsv" | sort -u | wc -l)" -eq 6
+
+# The old queue sliced a prefix off the new list, so a mutant added in an
+# early file while the walk was in a later one was never run.
+printf '%s\n' 'fn zero() { a * b }' 'fn one() { a + b }' 'fn two() { a + b }' 'x == y' 'x == y' >"$src/early.rs"
+z="$E:1:15: replace * with + in zero"
+printf '%s\n' "$z" "$E:2:14: replace + with - in one" "$E:3:14: replace + with - in two" \
+  "$E:4:3: replace == with != in f" "$E:5:3: replace == with != in f" "$l1" "$l2" >"$tmp/list2.txt"
+queue "$tmp/list2.txt" "$tmp/l.tsv" 2026-01-02 >/dev/null
+assert_ok "a mutant added in an early file is queued ahead of older new work" \
+  test "$(cat "$tmp/fresh.txt")" = "$(printf '%s\n' "$z" "$l2")"
+assert_ok "a moved line keeps its row" \
+  test "$(row "$E:2:14: replace + with - in one" 3)" = 2026-01-01
+assert_ok "a listed mutant has one row and nothing else does" \
+  test "$(grep -vc '^#' "$tmp/l.tsv")" -eq 7
+
+# An edited line is a new mutant and its old row goes.
+printf '%s\n' 'fn zero() { a * b }' 'fn one() { a + c }' 'fn two() { a + b }' 'x == y' 'x == y' >"$src/early.rs"
+queue "$tmp/list2.txt" "$tmp/l.tsv" 2026-01-03 >/dev/null
+assert_ok "an edited line is new" \
+  test "$(head -n 1 "$tmp/fresh.txt")" = "$E:2:14: replace + with - in one"
+assert_ok "the row of the text that was edited away is dropped" \
+  test "$(grep -vc '^#' "$tmp/l.tsv")" -eq 7
+
+# Outcomes. Names: z a crate catch, one a dependent catch, two a dependent
+# miss, d1 a dependent timeout, d2 no dependent line, l1 a crate timeout.
+one="$E:2:14: replace + with - in one"
+two="$E:3:14: replace + with - in two"
+d1="$E:4:3: replace == with != in f"
+d2="$E:5:3: replace == with != in f"
+printf '%s\n' "$z" "$one" "$two" "$d1" "$d2" >"$tmp/slice.txt"
+cat >"$tmp/p1.log" <<EOF
+unviable $l2 in 1s build
+MISSED   $l1 in 1s build + 1s test
+caught   $z in 6s build + 12s test
+MISSED   $one in 6s build + 12s test
+MISSED   $two in 6s build + 12s test
+MISSED   $d1 in 6s build + 12s test
+MISSED   $d2 in 6s build + 12s test
 EOF
+cat >"$tmp/p2.log" <<EOF
+caught   $one in 9s build + 40s test
+MISSED   $two in 9s build + 41s test
+TIMEOUT  $d1 in 9s build + 400s test
+EOF
+due() { # today
+  python3 "$PY" due --ledger "$tmp/l.tsv" --keys "$tmp/keys.tsv" --today "$1" \
+    --slice "$tmp/slice.txt" --phase1 "$tmp/p1.log"
+}
+assert_ok "every first miss is due for the dependents, in slice order" \
+  test "$(due 2026-01-03)" = "$(printf '%s\n' "$one" "$two" "$d1" "$d2")"
+: >"$tmp/m.txt"
+done_n="$(record 2026-01-03 "$tmp/slice.txt" "$tmp/p1.log" "$tmp/p2.log" --has-dependents --cut)"
+assert_ok "record prints how many requested names have a crate result" test "$done_n" = 5
+assert_ok "a crate catch is caught" test "$(row "$z" 2)" = caught
+assert_ok "a dependent catch is caught" test "$(row "$one" 2)" = caught
+assert_ok "a dependent miss is missed" test "$(row "$two" 2)" = missed
+assert_ok "a dependent timeout is missed" test "$(row "$d1" 2)" = missed
+assert_ok "a miss the dependents did not reach is unverified" test "$(row "$d2" 2)" = unverified
+assert_ok "the miss list holds confirmed misses only, with the dependent line when it missed" \
+  test "$(cat "$tmp/m.txt")" = "$(printf '%s\n' \
+    "MISSED   $two in 9s build + 41s test" "MISSED   $d1 in 6s build + 12s test")"
+assert_ok "an unrequested crate result is recorded" test "$(row "$l2" 2)" = unviable
+assert_ok "an unrequested crate miss leaves the row for its own turn" test "$(row "$l1" 2)" = untested
+assert_ok "a confirmed miss records when the dependents ran" test "$(row "$two" 5)" = 2026-01-03
 
-order="$(python3 "$PY" order --list "$tmp/list.txt" --diff "$tmp/diff.txt" --old-index 1 --new-skip 0)"
-first="$(printf '%s\n' "$order" | head -n 1)"
-second="$(printf '%s\n' "$order" | sed -n '2p')"
-assert_ok "new mutant is first" test "$first" = "crates/b/src/lib.rs:4:1: replace b in new"
-assert_ok "old rotation starts at index 1" test "$second" = "crates/a/src/lib.rs:9:1: replace c in old"
+queue "$tmp/list2.txt" "$tmp/l.tsv" 2026-01-04 >/dev/null
+assert_ok "an unverified miss is first in the next job" test "$(cat "$tmp/fresh.txt")" = "$d2"
+assert_ok "the backlog runs the least recently tested first" \
+  test "$(head -n 1 "$tmp/backlog.txt")" = "$l1"
 
-skipped="$(python3 "$PY" order --list "$tmp/list.txt" --diff "$tmp/diff.txt" --old-index 0 --new-skip 1 | head -n 1)"
-assert_ok "new-skip drops the new prefix" test "$skipped" = "crates/a/src/lib.rs:2:1: replace a in old"
+# A crate with no dependents: the crate result is the verdict.
+printf '%s\n' "$d2" >"$tmp/one.txt"
+: >"$tmp/m.txt"
+record 2026-01-04 "$tmp/one.txt" "$tmp/p1.log" >/dev/null
+assert_ok "a miss in a crate with no dependents is missed" test "$(row "$d2" 2)" = missed
+assert_ok "and it is listed" grep -qF "$d2" "$tmp/m.txt"
 
-printf '%s\n' '{"new_base":"abc","new_skip":0,"old_index":1}' >"$tmp/cursor.json"
-python3 "$PY" advance --cursor "$tmp/cursor.json" --n-new 2 --n-old 2 --completed 1 --head abc
-assert_ok "partial new keeps the base" grep -q '"new_base": "abc"' "$tmp/cursor.json"
-assert_ok "partial new records skip" grep -q '"new_skip": 1' "$tmp/cursor.json"
+# Known misses.
+due_has() { due "$1" | grep -qxF "$two"; }
+assert_fail "59 days after the dependents missed it, a known miss is carried" due_has 2026-03-03
+assert_ok "60 days after, the dependents run again" due_has 2026-03-04
+printf '%s\n' "$two" >"$tmp/one.txt"
+: >"$tmp/m.txt"
+record 2026-02-01 "$tmp/one.txt" "$tmp/p1.log" "" --has-dependents >/dev/null
+assert_ok "a carried miss is still listed, and says when the dependents ran" \
+  test "$(cat "$tmp/m.txt")" = "MISSED   $two in 6s build + 12s test (carried, dependents last ran 2026-01-03)"
+assert_ok "carrying does not renew the dependents date" test "$(row "$two" 5)" = 2026-01-03
+printf 'caught   %s in 6s build + 12s test\n' "$two" >"$tmp/p1c.log"
+: >"$tmp/m.txt"
+record 2026-02-02 "$tmp/one.txt" "$tmp/p1c.log" "" --has-dependents >/dev/null
+assert_ok "a crate catch closes a known miss" \
+  test "$(row "$two" 2)$(cat "$tmp/m.txt")" = caught
 
-python3 "$PY" advance --cursor "$tmp/cursor.json" --n-new 2 --n-old 2 --completed 2 --head def
-assert_ok "finished new moves the base" grep -q '"new_base": "def"' "$tmp/cursor.json"
-assert_ok "finished new clears skip" grep -q '"new_skip": 0' "$tmp/cursor.json"
-# old_index was 1; the extra completed mutant walks one old slot -> 0 (mod 2)
-assert_ok "old index wraps" grep -q '"old_index": 0' "$tmp/cursor.json"
+# No result. A deadline says nothing about the mutant. A run that ended by
+# itself without a line for it does, twice in a row.
+printf '%s\n' "$z" >"$tmp/one.txt"
+: >"$tmp/none.log"
+record 2026-02-03 "$tmp/one.txt" "$tmp/none.log" "" --has-dependents --cut >/dev/null
+assert_ok "a mutant the deadline cut off is unchanged" test "$(row "$z" 2)$(row "$z" 6)" = caught0
+record 2026-02-03 "$tmp/one.txt" "$tmp/none.log" "" --has-dependents >/dev/null
+assert_ok "one run with no result is counted" test "$(row "$z" 2)$(row "$z" 6)" = caught1
+record 2026-02-04 "$tmp/one.txt" "$tmp/none.log" "" --has-dependents >/dev/null
+assert_ok "two in a row is stuck" test "$(row "$z" 2)" = stuck
+queue "$tmp/list2.txt" "$tmp/l.tsv" 2026-02-05 >/dev/null
+assert_ok "a stuck mutant goes to the end of the backlog" test "$(tail -n 1 "$tmp/backlog.txt")" = "$z"
+health="$(python3 "$PY" health --ledger "$tmp/l.tsv" --today 2026-02-05)"
+assert_ok "health names a stuck mutant" grep -qF 'replace * with + in zero' <<<"$health"
+record 2026-02-06 "$tmp/one.txt" "$tmp/p1.log" "" --has-dependents >/dev/null
+assert_ok "a result clears the count" test "$(row "$z" 2)$(row "$z" 6)" = caught0
+printf '%s\n' "$one" >"$tmp/one.txt"
+for day in 07 08; do
+  record "2026-02-$day" "$tmp/one.txt" "$tmp/p1.log" "$tmp/none.log" --has-dependents >/dev/null
+done
+assert_ok "dependents that end twice with no result do not hold the queue" \
+  test "$(row "$one" 2)" = stuck
+
+cat >"$tmp/h.tsv" <<'EOF'
+k1	new	2026-01-01			0	crates/a.rs	replace a in f
+k2	new	2026-01-09			0	crates/a.rs	replace b in f
+k3	unverified	2026-01-01	2026-01-09		0	crates/a.rs	replace c in f
+k4	missed	2026-01-01	2026-01-09	2026-01-09	0	crates/a.rs	replace d in f
+k5	caught	2026-01-01	2026-01-10		0	crates/a.rs	replace e in f
+k6	caught	2026-01-01	2025-12-01		0	crates/a.rs	replace g in f
+k7	untested	2026-01-01			0	crates/a.rs	replace h in f
+k8	untested	2026-01-01			0	crates/a.rs	replace i in f
+EOF
+health="$(python3 "$PY" health --ledger "$tmp/h.tsv" --today 2026-01-11)"
+assert_ok "health reports the new queue and the age of its oldest mutant" \
+  grep -qx 'New: 2 untested, oldest 10 days.' <<<"$health"
+assert_ok "health reports unfinished misses" grep -qx 'Unverified: 1.' <<<"$health"
+assert_ok "health reports open misses" grep -qx 'Missed: 1.' <<<"$health"
+# Three mutants on two dates in the last week, eight in the ledger.
+assert_ok "health reports the days for one pass" \
+  grep -qx 'Pace: 1.5 mutants/night over 2 nights. One full pass is about 5.3 days.' <<<"$health"
+assert_ok "health does not invent a pace" \
+  grep -qx 'Pace: nothing tested in the last 7 days.' \
+  <<<"$(python3 "$PY" health --ledger "$tmp/h.tsv" --today 2026-06-01)"
+printf 'k1\tnew\n' >"$tmp/torn.tsv"
+assert_fail_quiet "a torn ledger row is refused" \
+  python3 "$PY" health --ledger "$tmp/torn.tsv" --today 2026-01-11
+
+# Which test caught it. cargo-mutants names one log per mutant.
+mkdir -p "$tmp/mo/log"
+printf '%s\n' 'test a::quiet ... ok' 'test a::journey ... FAILED' 'test b::other ... FAILED' >"$tmp/mo/log/c.log"
+printf '%s\n' 'error: test failed, to rerun pass `-p x`' >"$tmp/mo/log/d.log"
+cat >"$tmp/mo/outcomes.json" <<EOF
+{"outcomes":[
+ {"scenario":"Baseline","summary":"Success","log_path":"log/b.log"},
+ {"scenario":{"Mutant":{"name":"$one"}},"summary":"CaughtMutant","log_path":"log/c.log"},
+ {"scenario":{"Mutant":{"name":"$d1"}},"summary":"CaughtMutant","log_path":"log/d.log"},
+ {"scenario":{"Mutant":{"name":"$two"}},"summary":"MissedMutant","log_path":"log/m.log"}]}
+EOF
+assert_ok "each dependent catch names the tests that failed" \
+  test "$(python3 "$PY" catches --dir "$tmp/mo")" = "$(printf '%s\t%s\n' \
+    "$one" 'a::journey, b::other' "$d1" 'no failing test in the log')"
+assert_ok "no outcomes file is no catches" test -z "$(python3 "$PY" catches --dir "$tmp/empty")"
+
+# Code this host does not compile.
+c="$tmp/cfgtree/crates/a/src"
+mkdir -p "$c/win"
+cat >"$c/lib.rs" <<'EOF'
+#[cfg(windows)]
+mod only_win;
+#[cfg(windows)]
+mod win;
+mod both;
+#[cfg(unix)]
+fn f() { 1 + 1 }
+#[cfg(windows)]
+#[inline]
+fn f() { 1 + 1 }
+fn g() {
+    #[cfg(not(unix))]
+    {
+        let s = "}"; // }
+        1 + 1;
+    }
+    #[cfg(unix)]
+    {
+        1 + 1;
+    }
+    1 + 1
+}
+#[cfg(any(windows, all(unix, target_os = "macos")))]
+fn h() { 1 + 1 }
+#[cfg(feature = "testutil")]
+fn i() { 1 + 1 }
+#[cfg(feature = "write-probe")]
+fn j() { 1 + 1 }
+#[cfg(debug_assertions)]
+fn k() { 1 + 1 }
+#[cfg(loom)]
+fn l() { 1 + 1 }
+#[cfg(all(loom, windows))]
+fn m<'a>(x: &'a str) { 1 + 1 }
+fn n() { 1 + 1 }
+EOF
+echo '1 + 1' | tee "$c/only_win.rs" "$c/both.rs" "$c/win/deep.rs" >/dev/null
+echo 'mod deep;' >"$c/win/mod.rs"
+printf '%s\n' '#![cfg(windows)]' '1 + 1' >"$c/inner.rs"
+printf '%s\n' unix debug_assertions 'target_os="linux"' 'target_arch="x86_64"' >"$tmp/rustc.cfg"
+(cd "$tmp/cfgtree" && grep -n '1 + 1' -r crates | sort -t: -k1,1 -k2,2n) |
+  awk -F: '{print $1 ":" $2 ":3: replace + with - in f"}' >"$tmp/cfg-list.txt"
+kept="$(python3 "$CFG" --list "$tmp/cfg-list.txt" --rustc-cfg "$tmp/rustc.cfg" --root "$tmp/cfgtree" 2>"$tmp/cfg.err" |
+  sed 's/:3: .*//; s,crates/a/src/,,' | tr '\n' ' ')"
+# lib.rs keeps unix f (7), the unix block (19), g's tail (21), testutil (26),
+# debug (30), an unknown cfg (32), and n (35).
+assert_ok "only code a false cfg removes is dropped" \
+  test "$kept" = "both.rs:1 lib.rs:7 lib.rs:19 lib.rs:21 lib.rs:26 lib.rs:30 lib.rs:32 lib.rs:35 "
+assert_ok "the dropped count is logged" grep -q 'dropped 8 of 16' "$tmp/cfg.err"
 
 angled='crates/rbitcoin-esplora/src/handlers.rs:1504:5: replace sat_vb -> Option<f64> with None'
 re_out="$(python3 "$PY" re "$angled")"
@@ -56,20 +282,6 @@ assert_ok "hyphen and dot are escaped" bash -c 'printf "%s\n" "$1" | grep -F -q 
 pipes='crates/a.rs:1:1: replace && with || in f'
 pipe_re="$(python3 "$PY" re "$pipes")"
 assert_ok "pipes are escaped" bash -c '[[ "$1" == *\\\|\\\|* ]]' _ "$pipe_re"
-
-cat >"$tmp/batch.log" <<'EOF'
-Found 22 mutants to test
-22 mutants tested in 11m: 10 caught, 12 unviable
-EOF
-finished="$(python3 "$PY" finished --log "$tmp/batch.log")"
-assert_ok "summary counts caught and unviable" test "$finished" = 22
-
-cat >"$tmp/partial.log" <<'EOF'
-MISSED   crates/a.rs:1:1: replace == with != in f
-caught   crates/a.rs:2:1: replace x with y in f
-EOF
-partial="$(python3 "$PY" finished --log "$tmp/partial.log")"
-assert_ok "killed batch counts outcome lines" test "$partial" = 2
 
 cat >"$tmp/queue.txt" <<'EOF'
 crates/a/src/lib.rs:1:1: replace a in f
@@ -85,19 +297,7 @@ assert_ok "file batch honors the cap" test "$capped" = "crates/a/src/lib.rs:1:1:
 next_file="$(python3 "$PY" file-batch --queue "$tmp/queue.txt" --offset 2 --cap 10)"
 assert_ok "file batch offset reaches the next path" test "$next_file" = "crates/b/src/lib.rs:3:1: replace c in f"
 
-cat >"$tmp/slice.txt" <<'EOF'
-crates/a/src/lib.rs:2:1: replace b in f
-crates/a/src/lib.rs:4:1: replace d in f
-EOF
-cat >"$tmp/killed.log" <<'EOF'
-unviable crates/a/src/lib.rs:1:1: delete field x from struct S expression in f in 1s build
-caught   crates/a/src/lib.rs:2:1: replace b in f in 10s build + 4s test
-caught   crates/a/src/lib.rs:9:1: replace z in f in 10s build + 4s test
-EOF
-prog="$(python3 "$PY" progress --log "$tmp/killed.log" --slice "$tmp/slice.txt")"
-assert_ok "progress ignores unfiltered deletes and stops at a hole" test "$prog" = 1
-
-# Half the job budget is the new-mutant window. A batch already started
+# Half of every job's budget is the new-mutant window. A batch already started
 # may finish after that mark; the next batch is backlog. Names below are
 # one file each so a cap of 1 is one cargo invocation.
 cat >"$tmp/new-q.txt" <<'EOF'
@@ -115,7 +315,7 @@ crates/old/e.rs:5:1: replace a with b in o5
 crates/old/f.rs:6:1: replace a with b in o6
 EOF
 
-sched="$(python3 "$PY" schedule --new "$tmp/new-q.txt" --old "$tmp/old-q.txt" \
+sched="$(python3 "$PY" schedule --fresh "$tmp/new-q.txt" --backlog "$tmp/old-q.txt" \
   --budget 1000 --batch-sec 200 --cap 1)"
 assert_ok "both sides: after half the budget the names are backlog" \
   python3 -c '
@@ -124,247 +324,54 @@ rows = [line.split("\t", 2) for line in sys.argv[1].splitlines()]
 half = 500
 after = [r for r in rows if int(r[1]) >= half]
 before = [r for r in rows if int(r[1]) < half]
-assert after and all(r[0] == "old" for r in after), after
-assert before and all(r[0] == "new" for r in before), before
-assert any(r[0] == "new" and int(r[1]) + 200 > half for r in before), before
+assert after and all(r[0] == "backlog" for r in after), after
+assert before and all(r[0] == "fresh" for r in before), before
+assert any(r[0] == "fresh" and int(r[1]) + 200 > half for r in before), before
 ' "$sched"
 
-cross="$(python3 "$PY" schedule --new "$tmp/new-q.txt" --old "$tmp/old-q.txt" \
+cross="$(python3 "$PY" schedule --fresh "$tmp/new-q.txt" --backlog "$tmp/old-q.txt" \
   --budget 1000 --batch-sec 400 --cap 1)"
 assert_ok "a batch that started before half stays new" \
   python3 -c '
 import sys
 rows = [line.split("\t", 2) for line in sys.argv[1].splitlines()]
 by = {int(r[1]): r[0] for r in rows}
-assert by[0] == "new" and by[400] == "new" and by[800] == "old", rows
+assert by[0] == "fresh" and by[400] == "fresh" and by[800] == "backlog", rows
 ' "$cross"
 
 cat >"$tmp/one-new.txt" <<'EOF'
 crates/new/a.rs:1:1: replace a with b in n1
 EOF
-early="$(python3 "$PY" schedule --new "$tmp/one-new.txt" --old "$tmp/old-q.txt" \
+early="$(python3 "$PY" schedule --fresh "$tmp/one-new.txt" --backlog "$tmp/old-q.txt" \
   --budget 1000 --batch-sec 200 --cap 1)"
 assert_ok "unused new time goes to the backlog immediately" \
   python3 -c '
 import sys
 rows = [line.split("\t", 2) for line in sys.argv[1].splitlines()]
-assert rows[0][0] == "new" and int(rows[0][1]) == 0, rows
-assert rows[1][0] == "old" and int(rows[1][1]) == 200, rows
+assert rows[0][0] == "fresh" and int(rows[0][1]) == 0, rows
+assert rows[1][0] == "backlog" and int(rows[1][1]) == 200, rows
 ' "$early"
 
 : >"$tmp/empty-q.txt"
-empty_new="$(python3 "$PY" schedule --new "$tmp/empty-q.txt" --old "$tmp/old-q.txt" \
+empty_new="$(python3 "$PY" schedule --fresh "$tmp/empty-q.txt" --backlog "$tmp/old-q.txt" \
   --budget 1000 --batch-sec 200 --cap 1)"
 assert_ok "empty new schedules backlog immediately" \
   python3 -c '
 import sys
 rows = [line.split("\t", 2) for line in sys.argv[1].splitlines()]
-assert rows and rows[0][0] == "old" and int(rows[0][1]) == 0, rows
-assert all(r[0] == "old" for r in rows), rows
+assert rows and rows[0][0] == "backlog" and int(rows[0][1]) == 0, rows
+assert all(r[0] == "backlog" for r in rows), rows
 ' "$empty_new"
 
-empty_old="$(python3 "$PY" schedule --new "$tmp/new-q.txt" --old "$tmp/empty-q.txt" \
+empty_old="$(python3 "$PY" schedule --fresh "$tmp/new-q.txt" --backlog "$tmp/empty-q.txt" \
   --budget 1000 --batch-sec 200 --cap 1)"
 assert_ok "empty backlog keeps scheduling new past half" \
   python3 -c '
 import sys
 rows = [line.split("\t", 2) for line in sys.argv[1].splitlines()]
-assert rows and all(r[0] == "new" for r in rows), rows
+assert rows and all(r[0] == "fresh" for r in rows), rows
 assert any(int(r[1]) >= 500 for r in rows), rows
 ' "$empty_old"
-
-capped="$(python3 "$PY" schedule --new "$tmp/new-q.txt" --old "$tmp/old-q.txt" \
-  --budget 1000 --batch-sec 200 --cap 1 --new-cap-used 1)"
-assert_ok "a used new cap does not schedule more new while backlog remains" \
-  python3 -c '
-import sys
-rows = [line.split("\t", 2) for line in sys.argv[1].splitlines()]
-assert rows and all(r[0] == "old" for r in rows), rows
-assert not any(r[0] == "new" for r in rows), rows
-' "$capped"
-
-kept="$(python3 "$PY" resume-old --list "$tmp/old-q.txt" --index 0 \
-  --name "crates/old/c.rs:3:1: replace a with b in o3")"
-assert_ok "a persisted backlog name that still exists is the resume point" \
-  test "$(printf '%s\n' "$kept" | head -n 1)" = "crates/old/c.rs:3:1: replace a with b in o3"
-
-missing="$(python3 "$PY" resume-old --list "$tmp/old-q.txt" --index 5 \
-  --name "crates/gone.rs:1:1: replace a with b in gone")"
-assert_ok "a missing backlog name resumes at the saved index modulo length" \
-  test "$(printf '%s\n' "$missing" | head -n 1)" = "crates/old/f.rs:6:1: replace a with b in o6"
-assert_ok "a missing backlog name does not resume at zero" \
-  test "$(printf '%s\n' "$missing" | head -n 1)" != "crates/old/a.rs:1:1: replace a with b in o1"
-
-printf '%s\n' '{"new_base":"abc","new_skip":0,"old_index":0,"old_name":"","new_cap_used":true,"run_id":"42"}' >"$tmp/night.json"
-python3 "$PY" night --cursor "$tmp/night.json" --run-id 42
-assert_ok "the same night keeps a consumed new cap" \
-  grep -q '"new_cap_used": true' "$tmp/night.json"
-python3 "$PY" night --cursor "$tmp/night.json" --run-id 99
-assert_ok "a new night clears the new cap" \
-  grep -q '"new_cap_used": false' "$tmp/night.json"
-assert_ok "a new night records its run id" \
-  grep -q '"run_id": "99"' "$tmp/night.json"
-
-printf '%s\n' '{"new_base":"","new_skip":0,"old_index":1,"old_name":"crates/old/c.rs:3:1: replace a with b in o3","new_cap_used":false,"run_id":""}' >"$tmp/split-cursor.json"
-cat >"$tmp/split-list.txt" <<'EOF'
-crates/new/a.rs:1:1: replace a with b in n1
-crates/old/a.rs:1:1: replace a with b in o1
-crates/old/b.rs:2:1: replace a with b in o2
-crates/old/c.rs:3:1: replace a with b in o3
-EOF
-cat >"$tmp/split-diff.txt" <<'EOF'
-diff --git a/crates/new/a.rs b/crates/new/a.rs
---- a/crates/new/a.rs
-+++ b/crates/new/a.rs
-@@ -0,0 +1 @@
-+fn new_line() {}
-EOF
-python3 "$PY" split --list "$tmp/split-list.txt" --diff "$tmp/split-diff.txt" \
-  --cursor "$tmp/split-cursor.json" --head feedface \
-  --out-new "$tmp/split-new.txt" --out-old "$tmp/split-old.txt" >/dev/null
-assert_ok "split resumes the old queue at the saved name" \
-  test "$(head -n 1 "$tmp/split-old.txt")" = "crates/old/c.rs:3:1: replace a with b in o3"
-assert_ok "split keeps the new mutant on the new side" \
-  test "$(cat "$tmp/split-new.txt")" = "crates/new/a.rs:1:1: replace a with b in n1"
-
-python3 "$PY" advance-side --cursor "$tmp/split-cursor.json" --side old \
-  --completed 1 --n-new 1 --n-old 3 --head def \
-  --old-queue "$tmp/split-old.txt" --old-offset 1 \
-  --elapsed 0 --budget 1000 --new-left 1 --old-left 2
-assert_ok "advancing the backlog stores the next mutant name" \
-  grep -q '"old_name": "crates/old/a.rs:1:1: replace a with b in o1"' "$tmp/split-cursor.json"
-
-# new_skip already covers the one new mutant. Those names are not walked,
-# and the new phase finishes so the next diff starts at HEAD.
-printf '%s\n' '{"new_base":"abc","new_skip":2,"old_index":0,"old_name":"","new_cap_used":false,"run_id":""}' >"$tmp/stuck.json"
-python3 "$PY" split --list "$tmp/split-list.txt" --diff "$tmp/split-diff.txt" \
-  --cursor "$tmp/stuck.json" --head feedface \
-  --out-new "$tmp/stuck-new.txt" --out-old "$tmp/stuck-old.txt" >/dev/null
-stuck_sched="$(python3 "$PY" schedule --new "$tmp/stuck-new.txt" --old "$tmp/stuck-old.txt" \
-  --budget 1000 --batch-sec 200 --cap 1)"
-assert_ok "a covered new_skip schedules none of the sliced-off new name" \
-  bash -c '! printf "%s\n" "$1" | grep -q "crates/new/a.rs:1:1: replace a with b in n1"' _ "$stuck_sched"
-assert_ok "a covered new_skip still schedules the backlog" \
-  grep -q "crates/old/" <<<"$stuck_sched"
-assert_ok "a covered new_skip moves new_base to HEAD" \
-  grep -q '"new_base": "feedface"' "$tmp/stuck.json"
-assert_ok "a covered new_skip clears the skip" \
-  grep -q '"new_skip": 0' "$tmp/stuck.json"
-
-# A finished backlog generation drops both cursors and rebuilds the
-# backlog as every listed mutant at HEAD. The night cap stays.
-printf '%s\n' '{"new_base":"abc","new_skip":4,"old_index":9,"old_name":"crates/old/c.rs:3:1: replace a with b in o3","new_cap_used":true,"run_id":"42","new_len":4,"old_len":9}' >"$tmp/roll.json"
-python3 "$PY" rollover --cursor "$tmp/roll.json" --list "$tmp/split-list.txt" \
-  --head deadbeef --out-new "$tmp/roll-new.txt" --out-old "$tmp/roll-old.txt" >/dev/null
-assert_ok "a finished backlog sets new_base to HEAD" \
-  grep -q '"new_base": "deadbeef"' "$tmp/roll.json"
-assert_ok "a finished backlog clears new_skip" \
-  grep -q '"new_skip": 0' "$tmp/roll.json"
-assert_ok "a finished backlog clears old_index" \
-  grep -q '"old_index": 0' "$tmp/roll.json"
-assert_ok "a finished backlog keeps the night cap" \
-  grep -q '"new_cap_used": true' "$tmp/roll.json"
-assert_ok "a finished backlog keeps the run id" \
-  grep -q '"run_id": "42"' "$tmp/roll.json"
-assert_ok "a fresh backlog has no new file" \
-  test ! -s "$tmp/roll-new.txt"
-assert_ok "a fresh backlog is the full list in order" \
-  cmp -s "$tmp/split-list.txt" "$tmp/roll-old.txt"
-assert_ok "a fresh backlog starts at the first listed mutant" \
-  test "$(head -n 1 "$tmp/roll-old.txt")" = "crates/new/a.rs:1:1: replace a with b in n1"
-assert_ok "a fresh backlog records its length" \
-  grep -q '"old_len": 4' "$tmp/roll.json"
-assert_ok "a fresh backlog records no new mutants" \
-  grep -q '"new_len": 0' "$tmp/roll.json"
-
-python3 "$PY" remember --cursor "$tmp/roll.json" \
-  --new-len 0 --old-len 4 --new-remaining 0 --old-remaining 2 \
-  --completed-new 4 --completed-old 9
-assert_ok "remember stores this job's old progress" \
-  grep -q '"completed_old": 9' "$tmp/roll.json"
-assert_ok "remember stores mutants still in the fresh backlog" \
-  grep -q '"old_remaining": 2' "$tmp/roll.json"
-
-printf '%s\n' '{"new_base":"abc","new_skip":0,"old_index":0,"old_name":"","new_cap_used":false,"run_id":"1"}' >"$tmp/neg.json"
-set +e
-python3 "$PY" remember --cursor "$tmp/neg.json" \
-  --new-len 0 --old-len 1 --new-remaining 0 --old-remaining 1 \
-  --completed-new -1 --completed-old 0 >/dev/null 2>&1
-neg_ec=$?
-set -e
-assert_ok "remember rejects a negative count" test "$neg_ec" -ne 0
-
-# Oldest first is not required: health sorts by at.
-cat >"$tmp/health-up.jsonl" <<'EOF'
-{"date":"2026-10-02","at":"2026-10-02T08:00:00Z","cursor":{"new_base":"aaa","new_remaining":4,"old_remaining":80,"completed_new":3,"completed_old":10,"old_index":4}}
-{"date":"2026-10-01","at":"2026-10-01T08:00:00Z","cursor":{"new_base":"aaa","new_remaining":10,"old_remaining":100,"completed_new":3,"completed_old":10,"old_index":2}}
-EOF
-health_up="$(python3 "$PY" health --jsonl "$tmp/health-up.jsonl")"
-assert_ok "new queue catching up names the catch rate" \
-  grep -q 'catch rate 3.0 mutants/night over 2 nights' <<<"$health_up"
-assert_ok "new queue catching up names outstanding" \
-  grep -q 'Outstanding 4.' <<<"$health_up"
-assert_ok "a shrinking new queue is catching up" \
-  grep -q 'catching up' <<<"$health_up"
-assert_ok "backlog days left uses the pace" \
-  grep -q 'about 8.0 days left' <<<"$health_up"
-
-cat >"$tmp/health-behind.jsonl" <<'EOF'
-{"date":"2026-10-01","at":"2026-10-01T08:00:00Z","cursor":{"new_base":"aaa","new_remaining":4,"old_remaining":50,"completed_new":2,"completed_old":0}}
-{"date":"2026-10-02","at":"2026-10-02T08:00:00Z","cursor":{"new_base":"aaa","new_remaining":20,"old_remaining":50,"completed_new":2,"completed_old":0}}
-EOF
-health_behind="$(python3 "$PY" health --jsonl "$tmp/health-behind.jsonl")"
-assert_ok "a growing new queue is falling behind" \
-  grep -q 'falling behind' <<<"$health_behind"
-assert_ok "zero backlog pace is not a day count" \
-  grep -q 'no recent backlog progress' <<<"$health_behind"
-
-cat >"$tmp/health-one.jsonl" <<'EOF'
-{"date":"2026-10-01","at":"2026-10-01T04:00:00Z","cursor":{"new_base":"aaa","new_remaining":9,"old_remaining":40,"completed_new":4,"completed_old":6}}
-{"date":"2026-10-01","at":"2026-10-01T12:00:00Z","cursor":{"new_base":"aaa","new_remaining":5,"old_remaining":30,"completed_new":6,"completed_old":4}}
-EOF
-health_one="$(python3 "$PY" health --jsonl "$tmp/health-one.jsonl")"
-assert_ok "two jobs in one night add their catches" \
-  grep -q 'catch rate 10.0 mutants/night over 1 night' <<<"$health_one"
-assert_ok "one night does not invent a trend" \
-  grep -q 'Trend needs another night.' <<<"$health_one"
-assert_ok "two jobs in one night add their backlog pace" \
-  grep -q 'pace 10.0 mutants/night over 1 night' <<<"$health_one"
-
-cat >"$tmp/health-reset.jsonl" <<'EOF'
-{"date":"2026-10-01","at":"2026-10-01T08:00:00Z","cursor":{"new_base":"aaa","new_remaining":8,"old_remaining":20,"completed_new":1,"completed_old":5,"old_index":3}}
-{"date":"2026-10-02","at":"2026-10-02T08:00:00Z","cursor":{"new_base":"bbb","new_remaining":0,"old_remaining":200,"completed_new":2,"completed_old":15,"old_index":0}}
-EOF
-health_reset="$(python3 "$PY" health --jsonl "$tmp/health-reset.jsonl")"
-assert_ok "a moved new_base is not catch-up" \
-  grep -q 'not comparable' <<<"$health_reset"
-assert_ok "a moved new_base is a generation restart" \
-  grep -q 'Generation restarted' <<<"$health_reset"
-
-cat >"$tmp/health-base.jsonl" <<'EOF'
-{"date":"2026-10-01","at":"2026-10-01T08:00:00Z","cursor":{"new_base":"aaa","new_remaining":6,"old_remaining":40,"completed_new":1,"completed_old":4,"old_index":3,"old_len":40}}
-{"date":"2026-10-02","at":"2026-10-02T08:00:00Z","cursor":{"new_base":"bbb","new_remaining":0,"old_remaining":30,"completed_new":2,"completed_old":4,"old_index":8,"old_len":40}}
-EOF
-health_base="$(python3 "$PY" health --jsonl "$tmp/health-base.jsonl")"
-assert_ok "finishing the new queue is not a backlog restart" \
-  bash -c '! printf "%s\n" "$1" | grep -q "Generation restarted"' _ "$health_base"
-assert_ok "finishing the new queue still refuses a catch-up claim" \
-  grep -q 'not comparable' <<<"$health_base"
-
-cat >"$tmp/health-old.jsonl" <<'EOF'
-{"date":"2026-10-01","at":"2026-10-01T08:00:00Z","cursor":{"new_base":"aaa","old_remaining":10}}
-EOF
-health_old="$(python3 "$PY" health --jsonl "$tmp/health-old.jsonl")"
-assert_ok "a cursor without completed_new is unknown" \
-  grep -q 'no measured catch rate' <<<"$health_old"
-
-printf '%s\n' '{"new_base":"abc","new_skip":0,"old_index":0,"old_name":"","new_cap_used":false,"run_id":"7"}' >"$tmp/cap.json"
-python3 "$PY" mark-cap --cursor "$tmp/cap.json" --elapsed 500 --budget 1000 --new-left 2 --old-left 2
-assert_ok "half the budget with both sides left consumes the new cap" \
-  grep -q '"new_cap_used": true' "$tmp/cap.json"
-python3 "$PY" mark-cap --cursor "$tmp/cap.json" --elapsed 0 --budget 1000 --new-left 2 --old-left 2
-assert_ok "a consumed new cap stays consumed for the rest of the night" \
-  grep -q '"new_cap_used": true' "$tmp/cap.json"
 
 cat >"$tmp/meta.json" <<'EOF'
 {
@@ -441,72 +448,21 @@ assert_ok "dependent timeout ceilings at 1200 seconds" \
 assert_fail "a non-positive measurement is not a timeout" \
   python3 "$PY" dependent-timeout --seconds 0
 
-req='crates/rbitcoin-net/src/a.rs:1:1: replace == with != in f'
-extra='crates/rbitcoin-net/src/a.rs:9:1: delete field x in Foo'
-caught_extra='crates/rbitcoin-net/src/a.rs:8:1: delete field y in Foo'
-kept='crates/rbitcoin-net/src/a.rs:2:1: replace > with == in g'
-caught_name='crates/rbitcoin-net/src/a.rs:3:1: replace || with && in h'
-timed='crates/rbitcoin-net/src/a.rs:4:1: replace wait with () in i'
-unviable_name='crates/rbitcoin-net/src/a.rs:6:1: replace arm with () in k'
-printf '%s\n' "$req" "$kept" "$caught_name" "$timed" "$unviable_name" >"$tmp/requested.txt"
-cat >"$tmp/phase1.log" <<EOF
-MISSED   $extra in 4s build + 8s test
-MISSED   $caught_extra in 4s build + 8s test
-MISSED   $req in 6s build + 12s test
-MISSED   $kept in 6s build + 12s test
-MISSED   $caught_name in 6s build + 12s test
-MISSED   $timed in 6s build + 12s test
-MISSED   $unviable_name in 6s build + 12s test
-caught   crates/rbitcoin-net/src/a.rs:5:1: replace x with y in j in 6s build + 12s test
-TIMEOUT  crates/rbitcoin-net/src/a.rs:7:1: delete field z in Foo in 6s build + 1200s test
+cat >"$tmp/phase1.log" <<'EOF'
+MISSED   rerun in 4s build + 8s test
+MISSED   carried in 4s build + 8s test
+MISSED   extra in 4s build + 8s test
+TIMEOUT  slow in 6s build + 1200s test
 EOF
-cat >"$tmp/phase2.log" <<EOF
-caught   $caught_name in 9s build + 40s test
-caught   $caught_extra in 9s build + 40s test
-TIMEOUT  $timed in 9s build + 400s test
-unviable $unviable_name in 9s build + 1s test
-MISSED   $req in 9s build + 40s test
-EOF
-python3 "$PY" reconcile-missed --phase1 "$tmp/phase1.log" --phase2 "$tmp/phase2.log" \
-  --slice "$tmp/requested.txt" >"$tmp/reconciled.txt"
-assert_ok "an unrequested struct-field miss is kept when phase 2 did not catch it" \
-  grep -q "$extra" "$tmp/reconciled.txt"
-assert_ok "a phase-2 catch of an unrequested delete is not a miss" \
-  bash -c '! grep -q "$1" "$2"' _ "$caught_extra" "$tmp/reconciled.txt"
-assert_ok "a phase-2 miss is kept" \
-  grep -q "$req" "$tmp/reconciled.txt"
-assert_ok "a requested miss that phase 2 did not run is kept" \
-  grep -q "$kept" "$tmp/reconciled.txt"
-assert_ok "a phase-2 catch is not a miss" \
-  bash -c '! grep -q "$1" "$2"' _ "$caught_name" "$tmp/reconciled.txt"
-assert_ok "a phase-2 timeout keeps the crate miss" \
-  grep -q "$timed" "$tmp/reconciled.txt"
-assert_ok "a phase-2 unviable keeps the crate miss" \
-  grep -q "$unviable_name" "$tmp/reconciled.txt"
-python3 "$PY" reconcile-missed --phase1 "$tmp/phase1.log" --slice "$tmp/requested.txt" \
-  >"$tmp/reconciled-open.txt"
-assert_ok "with no phase-2 log every phase-1 miss is kept" \
-  test "$(grep -c . "$tmp/reconciled-open.txt")" = 7
-rerun="$(python3 "$PY" requested-misses --phase1 "$tmp/phase1.log" --slice "$tmp/requested.txt")"
-assert_ok "only requested misses are rerun, in slice order" \
-  test "$rerun" = "$(printf '%s\n' "$req" "$kept" "$caught_name" "$timed" "$unviable_name")"
-printf '%s\n' 'already-caught' >"$tmp/caught.txt"
-python3 "$PY" hide-unrequested --phase1 "$tmp/phase1.log" --slice "$tmp/requested.txt" \
-  --caught "$tmp/caught.txt"
-assert_ok "hide keeps names already in caught.txt" \
-  grep -qx 'already-caught' "$tmp/caught.txt"
-assert_ok "hide adds the unrequested miss so iterate will skip it" \
-  grep -qx "$extra" "$tmp/caught.txt"
-assert_ok "hide adds the unrequested timeout so iterate will skip it" \
-  grep -qx 'crates/rbitcoin-net/src/a.rs:7:1: delete field z in Foo' "$tmp/caught.txt"
-assert_ok "hide does not add a requested miss" \
-  bash -c '! grep -qx "$1" "$2"' _ "$req" "$tmp/caught.txt"
-python3 "$PY" hide-unrequested --phase1 "$tmp/phase1.log" --slice "$tmp/requested.txt" \
+echo rerun >"$tmp/rerun.txt"
+echo already-caught >"$tmp/caught.txt"
+python3 "$PY" hide-unrequested --phase1 "$tmp/phase1.log" --rerun "$tmp/rerun.txt" --caught "$tmp/caught.txt"
+assert_ok "iterate skips every crate result except the misses to rerun" \
+  test "$(cat "$tmp/caught.txt")" = "$(printf '%s\n' already-caught carried extra slow)"
+python3 "$PY" hide-unrequested --phase1 "$tmp/phase1.log" --rerun "$tmp/rerun.txt" \
   --caught "$tmp/no-such-caught.txt"
 assert_ok "hide does not create a caught.txt the crate run never wrote" \
   test ! -f "$tmp/no-such-caught.txt"
-assert_ok "outcome-count is the number of result lines" \
-  test "$(python3 "$PY" outcome-count --log "$tmp/phase2.log")" = 5
 
 NIGHTLY="$ROOT/scripts/mutants-nightly.sh"
 TOML="$ROOT/.cargo/mutants.toml"
@@ -542,29 +498,19 @@ assert_ok "workflow_dispatch remains" \
 assert_ok "ci does not run the nightly mutants script" \
   bash -c '! grep -q mutants-nightly.sh "$1"' _ "$CI"
 assert_ok "nightly uses the queue regex helper" \
-  grep -q 'mutants_queue.py" re' "$NIGHTLY"
+  grep -q 'QUEUE_PY" re' "$NIGHTLY"
 assert_ok "nightly examines one file" \
   grep -q -- '--file' "$NIGHTLY"
 assert_ok "nightly batches by file" \
-  grep -q 'mutants_queue.py" file-batch' "$NIGHTLY"
+  grep -q 'QUEUE_PY" file-batch' "$NIGHTLY"
 assert_ok "nightly asks which side the next batch is" \
-  grep -q 'mutants_queue.py" next-side' "$NIGHTLY"
-assert_ok "nightly persists the new cap" \
-  grep -q 'mutants_queue.py" mark-cap' "$NIGHTLY"
-assert_ok "nightly advances one side" \
-  grep -q 'mutants_queue.py" advance-side' "$NIGHTLY"
-assert_ok "a finished backlog starts a fresh one at HEAD" \
-  grep -q 'mutants_queue.py" rollover' "$NIGHTLY"
-assert_ok "rollover runs only after the backlog file is consumed" \
-  grep -q 'old_len > 0 && old_off >= old_len' "$NIGHTLY"
-assert_ok "a finished backlog rolls over before a timeout stops the job" \
-  awk '/mutants_queue.py" rollover/{r=NR} /ec == 124/{t=NR} END{exit !(r && t && r<t)}' "$NIGHTLY"
-assert_ok "nightly records queue progress on the cursor" \
-  grep -q 'mutants_queue.py" remember' "$NIGHTLY"
-assert_ok "nightly progress ignores extra outcomes" \
-  grep -q 'mutants_queue.py" progress' "$NIGHTLY"
-assert_ok "same-file cursor copy is skipped" \
-  grep -q -- '-ef' "$NIGHTLY"
+  grep -q 'QUEUE_PY" next-side' "$NIGHTLY"
+assert_ok "nightly drops uncompiled mutants before it queues" \
+  awk '/mutants_cfg.py/{c=NR} /QUEUE_PY" queue/{q=NR} END{exit !(c && q && c<q)}' "$NIGHTLY"
+assert_ok "nightly keeps the names of the tests that caught" \
+  grep -q 'QUEUE_PY" catches' "$NIGHTLY"
+assert_ok "a batch cut by the deadline is recorded before the job stops" \
+  awk '/QUEUE_PY" record/{r=NR} /budget exhausted/{t=NR} END{exit !(r && t && r<t)}' "$NIGHTLY"
 assert_ok "crate run and dependent run are separate cargo mutants commands" \
   python3 -c '
 import pathlib, sys
@@ -598,16 +544,8 @@ assert "--output" in phase1 and "--output" in phase2, (phase1, phase2)
 assert "--test-workspace" not in phase2, phase2
 assert "${dep_args[@]}" in phase2, phase2
 assert "dep_args+=(--test-package" in text
-for needle in ("package-for", "dependents", "dependent-timeout", "reconcile-missed", "requested-misses", "hide-unrequested", "outcome-count"):
+for needle in ("package-for", "dependents", "dependent-timeout", "due", "record", "hide-unrequested"):
     assert needle in text, needle
-no_prog = text.find("dependents made no progress")
-advance = text.find("advance-side")
-assert 0 < no_prog < advance, (no_prog, advance)
-phase2 = text.find("reconcile-missed --phase1 \"$log\" --phase2")
-assert no_prog < phase2 < advance, (no_prog, phase2, advance)
-between = text[text.find("deps_started=0"):phase2]
-assert "deps_started == 1" in between
-assert "[[ -f \"$deps_log\" ]]" not in text
 assert "--test-workspace" not in text
 assert "workspace-baseline.log" in text
 assert "show_baseline_failure" in text
@@ -615,6 +553,107 @@ assert "grep -m 40" in text
 assert "tail -n 80 \"$OUT/workspace-baseline.log\"" in text
 assert "cat \"$OUT/workspace-baseline.log\"" not in text
 ' "$NIGHTLY"
+
+# The whole job against a stub cargo. The stub answers --list, metadata, the
+# baseline, and each mutants run from files, and logs the runs.
+job="$tmp/job"
+mkdir -p "$job/bin" "$job/repo/scripts" "$job/repo/crates/a/src" "$job/repo/crates/b/src"
+cp "$ROOT"/scripts/mutants-nightly.sh "$ROOT"/scripts/mutants_*.py "$job/repo/scripts/"
+printf '%s\n' 'a + a' 'b + b' 'c + c' '#[cfg(windows)]' 'fn w() { d + d }' >"$job/repo/crates/a/src/lib.rs"
+printf '%s\n' 'e + e' >"$job/repo/crates/b/src/lib.rs"
+git -C "$job/repo" init -q -b master
+git -C "$job/repo" add -A
+git -C "$job/repo" -c user.name=t -c user.email=t@example.com commit -q -m seed
+printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" unix "target_os=\"linux\""' >"$job/bin/rustc"
+cat >"$job/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  test) exit 0 ;;
+  metadata)
+    echo '{"packages":[{"name":"a","manifest_path":"/w/crates/a/Cargo.toml","dependencies":[]},
+      {"name":"b","manifest_path":"/w/crates/b/Cargo.toml","dependencies":[{"name":"a","kind":null}]}]}'
+    exit 0 ;;
+esac
+args=" $* "
+if [[ "$args" == *" --list "* ]]; then
+  for i in 1 2 3; do echo "crates/a/src/lib.rs:$i:3: replace + with - in f"; done
+  echo "crates/a/src/lib.rs:5:12: replace + with - in w"
+  echo "crates/b/src/lib.rs:1:3: replace + with - in g"
+  exit 0
+fi
+out="" regexes=()
+while (($#)); do
+  case "$1" in --output) out=$2 ;; --re) regexes+=("$2") ;; esac
+  shift
+done
+if [[ "$args" == *" --iterate "* ]]; then phase=deps; else phase=crate; fi
+mkdir -p "$out/mutants.out/log"
+: >>"$out/mutants.out/caught.txt"
+for re in "${regexes[@]}"; do
+  name="$(printf '%s' "${re:1:-1}" | sed 's/\\\(.\)/\1/g')"
+  echo "$phase $name" >>"$STUB/runs"
+  kind="$(awk -F'\t' -v p="$phase" -v n="$name" '$1 == p && index(n, $2) == 1 {print $3}' "$STUB/answers")"
+  [[ "$kind" == CUT ]] && touch "$STUB/cut" && exit 1
+  [[ -n "$kind" ]] && echo "$kind $name in 1s build + 1s test"
+  if [[ "$phase $kind" == "deps caught" ]]; then
+    echo 'test b::journey ... FAILED' >"$out/mutants.out/log/x.log"
+    printf '{"outcomes":[{"scenario":{"Mutant":{"name":"%s"}},"summary":"CaughtMutant","log_path":"log/x.log"}]}' \
+      "$name" >"$out/mutants.out/outcomes.json"
+  fi
+done
+exit 2
+EOF
+# timeout(1), with the deadline where the stub cargo says it is.
+cat >"$job/bin/timeout" <<'EOF'
+#!/usr/bin/env bash
+shift 3
+"$@"
+ec=$?
+if [[ -e "$STUB/cut" ]]; then rm "$STUB/cut"; exit 124; fi
+exit "$ec"
+EOF
+chmod +x "$job"/bin/*
+nightly() {
+  : >"$job/runs"
+  STUB="$job" PATH="$job/bin:$PATH" MUTANTS_BUDGET_SEC=1000 MUTANTS_OUT="$job/out" \
+    bash "$job/repo/scripts/mutants-nightly.sh" >"$job/log" 2>&1
+}
+statuses() { grep -v '^#' "$job/out/ledger.tsv" | cut -f2 | sort | tr '\n' ' '; }
+A=crates/a/src/lib.rs
+printf '%s\t%s\t%s\n' crate "$A:1:" caught crate "$A:2:" MISSED crate "$A:3:" MISSED \
+  crate crates/b/src/lib.rs:1: MISSED deps "$A:2:" caught deps "$A:3:" MISSED >"$job/answers"
+assert_ok "a whole job runs" nightly
+assert_ok "the job runs each compiled mutant once and reruns crate misses only" \
+  test "$(sort "$job/runs")" = "$(printf '%s\n' \
+    "crate $A:1:3: replace + with - in f" "crate $A:2:3: replace + with - in f" \
+    "crate $A:3:3: replace + with - in f" "crate crates/b/src/lib.rs:1:3: replace + with - in g" \
+    "deps $A:2:3: replace + with - in f" "deps $A:3:3: replace + with - in f")"
+assert_ok "the job lists the confirmed misses" \
+  test "$(cut -d' ' -f2 "$job/out/missed.txt")" = "$(printf '%s\n' "$A:3:3:" crates/b/src/lib.rs:1:3:)"
+assert_ok "the job names the test behind a dependent catch" \
+  grep -qx "$A:2:3: replace + with - in f"$'\t''b::journey' "$job/out/deps-catches.txt"
+assert_ok "a second job carries the known miss" nightly
+assert_ok "and does not run its dependents" bash -c '! grep -q "^deps .*:3:3:" "$1"' _ "$job/runs"
+assert_ok "and still lists it" grep -q ':3:3: .*(carried, dependents last ran ' "$job/out/missed.txt"
+
+# The deadline lands inside the dependent run.
+rm "$job/out/ledger.tsv"
+sed -i "/^deps\t.*:3:/s/MISSED/CUT/" "$job/answers"
+assert_ok "a job the deadline cuts still succeeds" nightly
+assert_ok "the finished dependent result is kept, the cut one is unverified, the rest wait" \
+  test "$(statuses)" = "caught caught untested unverified "
+assert_ok "the cut miss is not listed" test ! -s "$job/out/missed.txt"
+sed -i "s/CUT/MISSED/" "$job/answers"
+assert_ok "the next job runs" nightly
+assert_ok "and starts with the unverified miss" \
+  test "$(head -n 1 "$job/runs")" = "crate $A:3:3: replace + with - in f"
+assert_ok "and gives it a verdict" test "$(statuses)" = "caught caught missed missed "
+
+# A crate whose suite fails alone gives no results. The next file still runs.
+rm "$job/out/ledger.tsv"
+sed -i "\\#^crate\t$A#d" "$job/answers"
+assert_ok "a file with no results does not end the job" nightly
+assert_ok "the file after it has a verdict" test "$(statuses)" = "missed untested untested untested "
 
 awk '/^show_baseline_failure\(\) \{/,/^}$/' "$NIGHTLY" >"$tmp/show-baseline.sh"
 cat >"$tmp/baseline-driver.sh" <<'EOF'
@@ -682,7 +721,7 @@ for a, b in zip(starts, starts[1:]):
     assert 0 <= restore < run < publish, (restore, run, publish)
 ' "$WF"
 
-assert_ok "artifact download is not the only cursor restore" \
+assert_ok "artifact download is not the only ledger restore" \
   grep -q 'git fetch' "$ROOT/scripts/restore-mutants-state.sh"
 assert_ok "state branch is mutants-state" \
   grep -q 'mutants-state' "$ROOT/scripts/publish-mutants-state.sh"
@@ -698,8 +737,8 @@ assert_ok "state publish has contents write" \
   grep -q 'contents: write' "$WF"
 
 dry="$(MUTANTS_STATE_DRY_RUN=1 "$ROOT/scripts/publish-mutants-state.sh")"
-assert_ok "dry-run names the state branch and the cursor" \
-  grep -q 'mutants-state/cursor.json' <<<"$dry"
+assert_ok "dry-run names the state branch and the ledger" \
+  grep -q 'mutants-state/ledger.tsv' <<<"$dry"
 assert_ok "dry-run names the miss-list update" \
   grep -q 'missed.txt' <<<"$dry"
 assert_ok "dry-run does not push" \
@@ -716,22 +755,22 @@ assert_ok "dry-run refuses to publish master" test "$refuse_ec" -ne 0
 
 bare="$(mktemp -d)"
 git init --bare -q "$bare"
-printf '%s\n' '{"new_base":"abc","new_skip":1,"old_index":2,"old_name":"crates/old/a.rs:1:1: replace a with b in o1","new_cap_used":true,"run_id":"42"}' >"$tmp/pub-cursor.json"
+printf '%s\n' first >"$tmp/pub-ledger.tsv"
 printf '%s\n' 'MISSED crates/old/a.rs:1:1: replace a with b in o1' >"$tmp/pub-missed.txt"
 MUTANTS_STATE_PUBLISH=1 MUTANTS_STATE_PUSH_URL="$bare" MUTANTS_STATE_BRANCH=mutants-state \
   MUTANTS_RUN_ID=42 MUTANTS_PHASE=1 \
-  "$ROOT/scripts/publish-mutants-state.sh" "$tmp/pub-cursor.json" "$tmp/pub-missed.txt" \
+  "$ROOT/scripts/publish-mutants-state.sh" "$tmp/pub-ledger.tsv" "$tmp/pub-missed.txt" \
   >"$tmp/pub1.out"
 printf '%s\n' 'MISSED crates/old/b.rs:2:1: replace a with b in o2' >"$tmp/pub-missed-2.txt"
-printf '%s\n' '{"new_base":"abc","new_skip":1,"old_index":3,"old_name":"crates/old/b.rs:2:1: replace a with b in o2","new_cap_used":true,"run_id":"42"}' >"$tmp/pub-cursor-2.json"
+printf '%s\n' second >"$tmp/pub-ledger-2.tsv"
 MUTANTS_STATE_PUBLISH=1 MUTANTS_STATE_PUSH_URL="$bare" MUTANTS_STATE_BRANCH=mutants-state \
   MUTANTS_RUN_ID=42 MUTANTS_PHASE=2 \
-  "$ROOT/scripts/publish-mutants-state.sh" "$tmp/pub-cursor-2.json" "$tmp/pub-missed-2.txt" \
+  "$ROOT/scripts/publish-mutants-state.sh" "$tmp/pub-ledger-2.tsv" "$tmp/pub-missed-2.txt" \
   >"$tmp/pub2.out"
 pub_clone="$(mktemp -d)"
 git clone -q --branch mutants-state "$bare" "$pub_clone"
-assert_ok "published cursor is the second job cursor" \
-  grep -E -q '"old_index": ?3' "$pub_clone/cursor.json"
+assert_ok "published ledger is the second job ledger" \
+  grep -qx second "$pub_clone/ledger.tsv"
 assert_ok "miss lines from both jobs are on the branch" \
   bash -c 'grep -q "o1" "$1/missed.txt" && grep -q "o2" "$1/missed.txt"' _ "$pub_clone"
 assert_ok "publish did not create master" \
@@ -741,50 +780,35 @@ assert_ok "publish created mutants-state" \
 
 set +e
 MUTANTS_STATE_PUBLISH=1 MUTANTS_STATE_PUSH_URL="$tmp/not-a-remote" MUTANTS_STATE_BRANCH=mutants-state \
-  "$ROOT/scripts/publish-mutants-state.sh" "$tmp/pub-cursor.json" "$tmp/pub-missed.txt" \
+  "$ROOT/scripts/publish-mutants-state.sh" "$tmp/pub-ledger.tsv" "$tmp/pub-missed.txt" \
   >"$tmp/bad-push.out" 2>"$tmp/bad-push.err"
 bad_ec=$?
 set -e
 assert_ok "a failed state publish exits non-zero" test "$bad_ec" -ne 0
 
-# Branch cursor wins over a disagreeing artifact. Local origin remote, no network.
+# The branch ledger wins over a disagreeing artifact. Local origin, no network.
 src="$(mktemp -d)"
 git init -q -b master "$src"
-git -C "$src" config user.email "mutants-test@example.com"
-git -C "$src" config user.name "mutants-test"
-echo seed >"$src/README"
-git -C "$src" add README
-git -C "$src" commit -q -m seed
 git -C "$src" remote add origin "$bare"
-# The bare repo already has mutants-state from the publisher. Point a fresh
-# branch cursor at a different name than the artifact by cloning that history
-# and replacing the file is unnecessary: fetch the published branch.
-printf '%s\n' '{"old_index":1,"old_name":"from-artifact"}' >"$tmp/artifact-cursor.json"
-(
-  cd "$src"
-  MUTANTS_ARTIFACT_CURSOR="$tmp/artifact-cursor.json" \
-    "$ROOT/scripts/restore-mutants-state.sh" "$tmp/restored.json"
-)
+echo from-artifact >"$tmp/artifact.tsv"
+restore() { # artifact dest
+  (cd "$src" && MUTANTS_ARTIFACT_LEDGER="$1" "$ROOT/scripts/restore-mutants-state.sh" "$2")
+}
+restore "$tmp/artifact.tsv" "$tmp/restored.tsv"
 assert_ok "restore prefers the state branch over the artifact" \
-  grep -E -q '"old_index": ?3' "$tmp/restored.json"
-assert_ok "restore does not keep the disagreeing artifact cursor" \
-  bash -c '! grep -q from-artifact "$1"' _ "$tmp/restored.json"
+  test "$(cat "$tmp/restored.tsv")" = second
 
 git --git-dir="$bare" update-ref -d refs/heads/mutants-state
-(
-  cd "$src"
-  MUTANTS_ARTIFACT_CURSOR="$tmp/artifact-cursor.json" \
-    "$ROOT/scripts/restore-mutants-state.sh" "$tmp/restored-art.json"
-)
+restore "$tmp/artifact.tsv" "$tmp/restored-art.tsv"
 assert_ok "missing state branch falls back to the artifact" \
-  grep -q 'from-artifact' "$tmp/restored-art.json"
-(
-  cd "$src"
-  MUTANTS_ARTIFACT_CURSOR="$tmp/no-artifact.json" \
-    "$ROOT/scripts/restore-mutants-state.sh" "$tmp/restored-empty.json"
-)
-assert_ok "missing branch and artifact start from an empty cursor" \
-  grep -E -q '"old_index": ?0' "$tmp/restored-empty.json"
+  test "$(cat "$tmp/restored-art.tsv")" = from-artifact
+restore "$tmp/no-artifact.tsv" "$tmp/restored-empty.tsv"
+assert_ok "missing branch and artifact start from an empty ledger" \
+  bash -c 'test -f "$1" && test ! -s "$1"' _ "$tmp/restored-empty.tsv"
+# An empty ledger would be published over the real one at the end of the job.
+git -C "$src" remote set-url origin "$tmp/not-a-remote"
+assert_fail_quiet "an unreachable state branch fails instead of starting empty" \
+  restore "$tmp/artifact.tsv" "$tmp/restored-bad.tsv"
 
 assert_ok "crates do not depend on the mutants attribute crate" \
   bash -c '! grep -R -n --include="Cargo.toml" "mutants = { version" "$1"/crates' _ "$ROOT"

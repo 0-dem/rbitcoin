@@ -279,7 +279,7 @@ exec "$real_git" "\$@"
 SHIM
 chmod +x "$pub/bin/git"
 printf '%s\n' '{"message":"91%","sha":"abc","lh":91,"lf":100}' >"$pub/it's.json"
-printf '%s\n' '{"old_index":1}' >"$pub/cursor.json"
+echo row >"$pub/ledger.tsv"
 publish() {
   env PATH="$pub/bin:$PATH" GIT_CONFIG_GLOBAL="$pub/gitconfig" GITHUB_REPOSITORY=o/r \
     GITHUB_TOKEN=s3cret-token PUBLISH_COVERAGE_BADGE=1 MUTANTS_STATE_PUBLISH=1 "$@"
@@ -288,10 +288,10 @@ assert_ok "the badge publishes from a path with a quote" \
   publish "$ROOT/scripts/publish-coverage-badge.sh" "$pub/it's.json"
 assert_ok "the badge reaches the badges branch" \
   git --git-dir="$pub/repos/o/r.git" show badges:coverage.json
-assert_ok "the mutants cursor publishes" \
-  publish "$ROOT/scripts/publish-mutants-state.sh" "$pub/cursor.json" "$pub/none"
-assert_ok "the cursor reaches the state branch" \
-  git --git-dir="$pub/repos/o/r.git" show mutants-state:cursor.json
+assert_ok "the mutants ledger publishes" \
+  publish "$ROOT/scripts/publish-mutants-state.sh" "$pub/ledger.tsv" "$pub/none"
+assert_ok "the ledger reaches the state branch" \
+  git --git-dir="$pub/repos/o/r.git" show mutants-state:ledger.tsv
 assert_ok "no git argument holds the token" \
   bash -c '! grep -q s3cret-token "$1"' _ "$pub/argv"
 hdr="$(printf 'x-access-token:s3cret-token' | base64)"

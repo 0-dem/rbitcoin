@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Copy the mutants cursor from the state branch. That branch wins when an
-# artifact cursor is also present and they disagree. A missing branch
-# falls back to the artifact, then to an empty cursor.
+# Copy the mutants ledger from the state branch. That branch wins when an
+# artifact ledger is also present and they disagree. A branch with no
+# ledger falls back to the artifact, then to an empty ledger. A branch that
+# cannot be read is an error: the job would publish an empty ledger over it.
 # Owner: TESTING.md (Mutation testing).
 set -euo pipefail
 
-dest="${1:?cursor dest}"
+dest="${1:?ledger dest}"
 branch="${MUTANTS_STATE_BRANCH:-mutants-state}"
 remote="${MUTANTS_STATE_REMOTE:-origin}"
 
@@ -18,21 +19,23 @@ esac
 
 mkdir -p "$(dirname "$dest")"
 
-ref=""
-if GIT_TERMINAL_PROMPT=0 git fetch "$remote" \
-  "refs/heads/${branch}:refs/remotes/${remote}/${branch}" >/dev/null 2>&1; then
-  ref="refs/remotes/${remote}/${branch}"
-elif git show-ref --verify --quiet "refs/heads/${branch}"; then
-  ref="refs/heads/${branch}"
+ref="refs/remotes/${remote}/${branch}"
+found=0
+GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code "$remote" "refs/heads/${branch}" >/dev/null || found=$?
+if ((found == 0)); then
+  GIT_TERMINAL_PROMPT=0 git fetch --quiet "$remote" "+refs/heads/${branch}:${ref}"
+elif ((found != 2)); then
+  echo "restore-mutants-state: cannot read ${branch} from ${remote}" >&2
+  exit 1
 fi
 
-if [[ -n "$ref" ]] && git cat-file -e "${ref}:cursor.json" 2>/dev/null; then
-  git show "${ref}:cursor.json" >"$dest"
-  echo "restore-mutants-state: cursor from ${branch}"
-elif [[ -n "${MUTANTS_ARTIFACT_CURSOR:-}" && -f "${MUTANTS_ARTIFACT_CURSOR}" ]]; then
-  cp "${MUTANTS_ARTIFACT_CURSOR}" "$dest"
-  echo "restore-mutants-state: cursor from artifact"
+if ((found == 0)) && git cat-file -e "${ref}:ledger.tsv" 2>/dev/null; then
+  git show "${ref}:ledger.tsv" >"$dest"
+  echo "restore-mutants-state: ledger from ${branch}"
+elif [[ -n "${MUTANTS_ARTIFACT_LEDGER:-}" && -f "${MUTANTS_ARTIFACT_LEDGER}" ]]; then
+  cp "${MUTANTS_ARTIFACT_LEDGER}" "$dest"
+  echo "restore-mutants-state: ledger from artifact"
 else
-  printf '%s\n' '{"new_base":"","new_skip":0,"old_index":0,"old_name":"","new_cap_used":false,"run_id":""}' >"$dest"
-  echo "restore-mutants-state: empty cursor"
+  : >"$dest"
+  echo "restore-mutants-state: empty ledger"
 fi

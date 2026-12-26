@@ -2,7 +2,7 @@
 name: kill-nightly-mutants
 description: >-
   Kill every nightly cargo-mutants MISSED line since the last kill, and
-  report cursor health before editing. Use when the user says kill nightly
+  report queue health before editing. Use when the user says kill nightly
   mutants, kill the overnight misses, kill the latest missed mutants, or
   runs /kill-nightly-mutants.
 ---
@@ -11,8 +11,7 @@ description: >-
 
 The kill order and the hand-edit proof:
 [`TESTING.md`](../../../TESTING.md) (What a mutant kill looks like).
-The cargo-mutants row there owns the night schedule, the backlog
-reset, and the cursor fields. Red / Green, and cargo log redirect:
+The cargo-mutants row there owns the night schedule and the ledger. Red / Green, and cargo log redirect:
 [`docs/how-we-plan.md`](../../../docs/how-we-plan.md#agent-contract).
 Worktree, push, and poll:
 [ship-pr](../ship-pr/SKILL.md).
@@ -32,8 +31,7 @@ over the session worktree.
 ```bash
 git fetch https://github.com/rbitcoin-org/rbitcoin.git mutants-state
 git show FETCH_HEAD:missed.txt
-git show FETCH_HEAD:cursor.json
-git log -n 14 --format='%H%x09%cI' FETCH_HEAD -- cursor.json
+git show FETCH_HEAD:ledger.tsv > /tmp/mutants-ledger.tsv
 ```
 
 ```bash
@@ -76,29 +74,26 @@ names a run id, stop and say so.
 
 Read the lines against current `origin/master`.
 
-## Cursor health
+A line that ends `(carried, dependents last ran <date>)` passed its own
+crate's tests again that night. Its dependents did not run. A test another
+crate gained since that date may already kill it, so look there before
+adding one.
+
+## Queue health
 
 Print this before editing. Put the same report on the first
 pin pull of the invocation. When the batch has no
-pin pull, put the report on the through pull. The
-command owns the catch rate, the net, the backlog pace, and the days
-left. Field names live in `TESTING.md`.
+pin pull, put the report on the through pull.
 
 ```bash
-git fetch https://github.com/rbitcoin-org/rbitcoin.git mutants-state
-git log -n 14 --format='%H%x09%cI' FETCH_HEAD -- cursor.json > /tmp/mutants-cursors.list
-: > /tmp/mutants-health.jsonl
-while IFS=$'\t' read -r sha at; do
-  git show "$sha:cursor.json" | python3 -c 'import json,sys; c=json.load(sys.stdin); print(json.dumps({"date":sys.argv[1][:10],"at":sys.argv[1],"cursor":c}))' "$at"
-done < /tmp/mutants-cursors.list >> /tmp/mutants-health.jsonl
-python3 scripts/mutants_queue.py health --jsonl /tmp/mutants-health.jsonl
-base=$(git show FETCH_HEAD:cursor.json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("new_base",""))')
-git fetch https://github.com/rbitcoin-org/rbitcoin.git master
-git rev-list --count "${base}..FETCH_HEAD"
+python3 scripts/mutants_queue.py health --ledger /tmp/mutants-ledger.tsv --today "$(date -u +%F)"
 ```
 
-The `rev-list` count is how many commits `origin/master` is ahead of
-`new_base`. Do not check `mutants-state` out over the session worktree.
+It prints the mutants never tested and the age of the oldest, the
+unverified and missed counts, the pace, the days one full pass takes, and
+each stuck mutant. An oldest age that grows from one kill to the next means
+new code arrives faster than the job tests it. Do not check `mutants-state`
+out over the session worktree.
 
 ## Classify
 
