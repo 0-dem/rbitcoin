@@ -19,8 +19,9 @@ permanent non-goal.
 Address history needs `--sh-index`. Without it, Electrum scripthash
 methods return `scripthash index disabled` and Esplora `/address` and
 `/scripthash` return HTTP 503 with that phrase. Txid, block, header,
-broadcast, and fee calls work with the index off. Lightning channel
-watches use those, so they are documented in [`lightning.md`](./lightning.md).
+broadcast, and fee calls work with the index off. Most
+Lightning channel watches use only those. LDK over Electrum also needs the
+index ([`lightning.md`](./lightning.md)).
 
 Electrum is plain TCP (`--electrum-listen`). TLS terminates at a reverse
 proxy ([`operator/interfaces.md`](./operator/interfaces.md)). With

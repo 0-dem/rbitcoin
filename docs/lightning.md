@@ -18,7 +18,7 @@ Cookie file for TCP clients: [`wallets.md`](./wallets.md#tcp-rpc-cookie).
 | **CLN** `sauron` | Esplora HTTP | Channel watches use tip, tx, outspend, and broadcast. Point the plugin at `--esplora-listen`. No `--sh-index`. |
 | **ldk-node Esplora** | `--esplora-listen` REST | Tip, `/tx/*` (raw/status/outspend/merkleblock-proof), `/fee-estimates`, `POST /tx` work **without** `--sh-index`. Address/scripthash: 503 `scripthash index disabled`. |
 | **LDK gossip `UtxoLookup`** | `GET /block-height/{height}/tx/{index}/out/{vout}` | Served without `--sh-index`. Stock ldk-node, CLN, and LND do not call it. The application connector is [Gossip connector](#gossip-connector). |
-| **ldk-node Electrum** | `--electrum-listen` TCP | Headers, `transaction.get` / broadcast, `estimatefee` work **without** `--sh-index`. `blockchain.scripthash.*`: JSON-RPC `scripthash index disabled`. TLS is reverse-proxy only (**Q-63**). |
+| **ldk-node Electrum** | `--electrum-listen` TCP | Needs `--sh-index`, for channel sync as well as the wallet. Without it, headers, `transaction.get` / broadcast and `estimatefee` work, and `blockchain.scripthash.*` returns JSON-RPC `scripthash index disabled`. TLS is reverse-proxy only (**Q-63**). |
 | **ldk-node bitcoind REST** | `--rpc-listen --rest` `GET /rest/block/` | Block bytes, headers, and hash-by-height. TCP `/rest/` is unauthenticated and off unless `--rest` is set. The BDK wallet still needs Esplora or Electrum with `--sh-index`. |
 | **LND** `bitcoind` + `rpcpolling` | TCP JSON-RPC, cookie file | Chain, tx, fee, and broadcast methods exist. ZMQ is not required on this path. Taproot detection falls through to `getdeploymentinfo`, which already lists buried taproot. See [LND](#lnd). |
 | **LND** Neutrino | BIP157 to a peer | `--block-filter-index` serves basic filters and advertises `NODE_COMPACT_FILTERS` once they first reach the tip. Neutrino does not speak BIP324, so the public listener cannot serve it. A private `v1@` bind can. See [Neutrino](#neutrino). |
@@ -27,18 +27,20 @@ Cookie file for TCP clients: [`wallets.md`](./wallets.md#tcp-rpc-cookie).
 | **Zeus** embedded LND, Lightning Terminal, Loop, Pool, Faraday, tapd | Whatever LND is using | Same as the LND row they configure. |
 | **Phoenix, Breez** | Operator backends | The apps talk to their operators' Electrum and Lightning services. They have no home-node setting. |
 
-`--sh-index` is **not** required to start Electrum/Esplora or for channel
-watches (txid / outpoint). SH-only methods fail closed.
+`--sh-index` is **not** required to start Electrum/Esplora, or for channel
+watches by txid or outpoint: CLN, LND, and LDK over Esplora. LDK over
+Electrum watches by script and **needs** it. SH-only methods fail closed.
 
 ## `--sh-index` API matrix
 
 `--sh-index` defaults **off**. Class B scripthash is for address/history
-wallets (BDK, Electrum address lists), not for Lightning channel monitors.
+wallets (BDK, Electrum address lists) and for LDK channel sync over Electrum.
+No other Lightning channel monitor above uses it.
 
 | Surface | Works **without** `--sh-index` | Needs `--sh-index` (fail closed if off) |
 |---------|--------------------------------|------------------------------------------|
 | **RPC** | chain, `getblock` / `getrawtransaction`, `gettxout`, `sendrawtransaction`, fees, mempool | none for LN |
-| **Electrum** | `server.*`, headers / `blockchain.block.header`, `transaction.get` / `get_merkle` / `broadcast`, `estimatefee` / `relayfee` / `mempool.get_info`, `outpoint.*` | `blockchain.scripthash.*`, `blockchain.tweaks.subscribe`, `blockchain.silentpayments.*`, scripthash `asof:` |
+| **Electrum** | `server.*`, headers / `blockchain.block.header`, `transaction.get` / `get_merkle` / `broadcast`, `estimatefee` / `relayfee` / `mempool.get_info`, `outpoint.*`, `blockchain.tweaks.subscribe`, `blockchain.silentpayments.*` | `blockchain.scripthash.*`, scripthash `asof:` |
 | **Esplora REST** | tip, `/block/*`, `/tx/*` (raw / status / outspend / merkle*), `/mempool`, `/fee-estimates`, `POST /tx`, `GET /block-height/{height}/tx/{index}`, `GET /block-height/{height}/tx/{index}/out/{vout}`, `GET /tx/{txid}/out/{vout}`, `POST /block-heights/txs/outs` | `/address/*`, `/scripthash/*`, `POST /addresses/*`, `POST /scripthashes/*` |
 
 Fail closed (never empty history/utxo that looks like a new wallet):
@@ -108,6 +110,10 @@ BDK on-chain wallet still needs `/address/*` and `/scripthash/*` → **`--sh-ind
 ### Electrum (`ElectrumSyncClient` + BDK)
 
 `--electrum-listen` plain TCP. TLS at the reverse proxy.
+
+Channel sync needs **`--sh-index`**. `ElectrumSyncClient` finds watched
+transactions and spends with `blockchain.scripthash.get_history`. Without the
+index, a sync with anything to watch fails with `scripthash index disabled`.
 
 | Method | Spike |
 |--------|--------|
