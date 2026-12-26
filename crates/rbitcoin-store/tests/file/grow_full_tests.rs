@@ -238,3 +238,55 @@ fn rollback_len_retries_interrupted_and_surfaces_failure() {
     assert_eq!(e.raw_os_error(), Some(libc::EIO));
     assert_eq!(calls, 2);
 }
+
+/// Growing a table whose existing prefix is sparse reserves only `[before, target)`
+/// so `fallocate` never re-reserves the whole file (which makes OpenZFS return ENOSPC
+/// when the file length exceeds `avail * 100 / zfs_fallocate_reserve_percent`).
+#[test]
+fn grow_fallocates_only_new_tail_not_prefix() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = TempDir::new().unwrap();
+    if !crate::hashhead::fallocate_reserves(&dir.path) {
+        return;
+    }
+    let path = dir.path.join("sparse-prefix");
+    drop(TableFile::create(&path, TableKind::TxOut).unwrap());
+    let before = 8 * MIB;
+    let raw = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    raw.set_len(before).unwrap();
+    assert!(try_fallocate(&raw, 0, 0).is_ok());
+    drop(raw);
+    let init_alloc = std::fs::metadata(&path).unwrap().blocks() * 512;
+    assert!(
+        init_alloc < 128 * 1024,
+        "expected sparse prefix, got {init_alloc} allocated bytes"
+    );
+
+    let f = TableFile::open(&path, TableKind::TxOut).unwrap();
+    // Stale cap below EOF exercises the len == 0 / reached.max(before) path.
+    f.file_cap.store(MIB, std::sync::atomic::Ordering::Release);
+    f.grow_to_at_least(2 * MIB, 2 * MIB).unwrap();
+    assert_eq!(
+        f.file_cap.load(std::sync::atomic::Ordering::Acquire),
+        before
+    );
+    assert_eq!(disk_len(&f), before);
+
+    f.set_grow_tight(true);
+    let need = before + 4096;
+    f.ensure_capacity_grow(need).unwrap();
+    let md = std::fs::metadata(&path).unwrap();
+    let allocated = md.blocks() * 512;
+    let expected_len = need + MIB;
+    assert_eq!(md.len(), expected_len);
+    assert!(
+        allocated >= MIB + 4096,
+        "new tail must be allocated: {allocated} < {}",
+        MIB + 4096
+    );
+    assert!(
+        allocated < 4 * MIB,
+        "prefix before EOF was re-allocated: {allocated} >= {}",
+        4 * MIB
+    );
+}

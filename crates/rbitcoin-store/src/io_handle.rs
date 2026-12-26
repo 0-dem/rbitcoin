@@ -406,13 +406,14 @@ pub fn arm_fallocate_eintr(handle: IoHandle, n: u32) {
     arm_fail(handle, FaultOp::FallocateEintr, 0, n);
 }
 
-/// An armed fault for one `fallocate(handle, len)` call, if any. `real`
+/// An armed fault for one `fallocate(handle, offset, len)` call, if any. `real`
 /// performs the genuine syscall for the partial case.
 #[cfg(all(debug_assertions, target_os = "linux"))]
 pub(crate) fn injected_fallocate_fault(
     handle: IoHandle,
+    offset: u64,
     len: u64,
-    real: impl FnOnce(u64) -> std::io::Result<()>,
+    real: impl FnOnce(u64, u64) -> std::io::Result<()>,
 ) -> Option<std::io::Error> {
     if !has_faults() {
         return None;
@@ -422,11 +423,12 @@ pub(crate) fn injected_fallocate_fault(
         if take_fail_locked(&mut rules, handle, FaultOp::FallocateEintr) {
             return Some(std::io::Error::from_raw_os_error(libc::EINTR));
         }
+        let end = offset.saturating_add(len);
         rules.iter().find_map(|r| match r.action {
             FaultAction::FallocateLimit {
                 limit,
                 keep_partial,
-            } if r.handle == handle && r.op == FaultOp::FallocateLimit && len > limit => {
+            } if r.handle == handle && r.op == FaultOp::FallocateLimit && end > limit => {
                 Some((limit, keep_partial))
             }
             _ => None,
@@ -434,8 +436,11 @@ pub(crate) fn injected_fallocate_fault(
     };
     let (limit, keep_partial) = armed?;
     if keep_partial {
-        if let Err(e) = real(limit) {
-            return Some(e);
+        let partial = limit.saturating_sub(offset);
+        if partial > 0 {
+            if let Err(e) = real(offset, partial) {
+                return Some(e);
+            }
         }
     }
     Some(std::io::Error::from_raw_os_error(libc::ENOSPC))
