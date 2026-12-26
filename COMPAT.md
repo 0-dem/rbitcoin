@@ -487,9 +487,9 @@ A reorg (`TipNotify.reorg_from_height`) restatuses every watch even if the new b
 So does a height whose block cannot be read.
 Status preimage is the protocol's `txid:height:` for every row.
 Electrum desktop recomputes it from `get_history` and drops the history on a mismatch.
-A same-height replace that keeps every `(txid, height)` keeps the status.
+A same-height replace that keeps every `(txid, height)` in the same order keeps the status.
 The `chain_tip` stamp carries that A-B-A.
-Row **order** is confirmed height-asc then mempool tail, same as `get_history`.
+Row **order** is confirmed height-asc, by position within a block, then mempool tail, same as `get_history`.
 A script with no history has status `null` (subscribe reply and pushes), never `""`.
 Wallets read any non-null status as a used address.
 `unsubscribe` is implemented.
