@@ -12358,6 +12358,60 @@ fn submitpackage_trimmed_pass1_replacement_unindexes_all_side_tables() {
     );
 }
 
+/// A peer's parent that does not pay alone for the conflict it replaces is
+/// reconsidered with its child, and the pair replaces as Core's package RBF,
+/// whichever of the two arrives first. A pair that fails package RBF keeps
+/// the conflict and leaves the child parked.
+#[test]
+fn peer_pair_replaces_a_conflict_its_parent_cannot_alone() {
+    let (_store, q, cbs) = pad_cbs(3);
+    let (_mp_dir, hub) = open_relay_hub(Arc::clone(&q));
+
+    let conflict = spend_true(cbs[0], 5_000, op_true_script());
+    hub.admit(&conflict).expect("conflict");
+    let (parent, child) = cpfp_pair(cbs[0], 1_000, 20_000, false);
+    assert!(matches!(
+        peer_tx(&hub, &child, 7),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    peer_tx(&hub, &parent, 7).expect("the pair replaces the conflict");
+    assert!(hub.contains(&parent.compute_txid()) && hub.contains(&child.compute_txid()));
+    assert!(!hub.contains(&conflict.compute_txid()));
+    assert_eq!(hub.orphan_count(), 0);
+
+    let conflict = spend_true(cbs[1], 5_000, op_true_script());
+    hub.admit(&conflict).expect("conflict");
+    let (parent, child) = cpfp_pair(cbs[1], 1_000, 20_000, false);
+    assert!(matches!(
+        peer_tx(&hub, &parent, 7),
+        Err(AcceptError::RbfInsufficient)
+    ));
+    assert!(hub.try_reconsiderable_reject(&parent.compute_wtxid()));
+    assert!(matches!(
+        peer_tx(&hub, &child, 7),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    peer_tx(&hub, &parent, 7).expect("the resent parent pairs with its child");
+    assert!(hub.contains(&parent.compute_txid()) && hub.contains(&child.compute_txid()));
+    assert!(!hub.contains(&conflict.compute_txid()));
+
+    let conflict = spend_true(cbs[2], 30_000, op_true_script());
+    hub.admit(&conflict).expect("conflict");
+    let (parent, child) = cpfp_pair(cbs[2], 1_000, 20_000, false);
+    assert!(matches!(
+        peer_tx(&hub, &child, 7),
+        Err(AcceptError::Orphaned { .. })
+    ));
+    assert!(matches!(
+        peer_tx(&hub, &parent, 7),
+        Err(AcceptError::RbfInsufficient)
+    ));
+    assert!(hub.contains(&conflict.compute_txid()));
+    assert!(!hub.contains(&parent.compute_txid()));
+    assert!(hub.try_reconsiderable_reject(&package_hash(&parent, &child)));
+    assert_eq!(hub.orphan_count(), 1, "the child stays parked");
+}
+
 #[test]
 fn pair_child_is_not_charged_for_parents_replaced_conflict() {
     let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
