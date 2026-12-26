@@ -446,6 +446,7 @@ Cake isolate may still hardcode `electrs.cakewallet.com`.
 Unconfirmed rows appear when the mempool is attached.
 `get_history` takes optional BCH-style `from_height` / exclusive `to_height` (`-1` = tip + mempool).
 With 1 argument it is full history.
+Confirmed rows are ordered by height, then by position in the block. The subscribe status hashes them in that order.
 A `from_height` above 0 (at most 8,064 heights) reads every create and the spend slots of the script's outputs, not the window's blocks.
 That read takes the same `--max-sh-creates` refusal and heavy-join turn as open history.
 Unconfirmed `get_history` rows include `fee` (same as `get_mempool`).
@@ -486,9 +487,9 @@ A reorg (`TipNotify.reorg_from_height`) restatuses every watch even if the new b
 So does a height whose block cannot be read.
 Status preimage is the protocol's `txid:height:` for every row.
 Electrum desktop recomputes it from `get_history` and drops the history on a mismatch.
-A same-height replace that keeps every `(txid, height)` keeps the status.
+A same-height replace that keeps every `(txid, height)` in the same order keeps the status.
 The `chain_tip` stamp carries that A-B-A.
-Row **order** is confirmed height-asc then mempool tail, same as `get_history`.
+Row **order** is confirmed height-asc, by position within a block, then mempool tail, same as `get_history`.
 A script with no history has status `null` (subscribe reply and pushes), never `""`.
 Wallets read any non-null status as a used address.
 `unsubscribe` is implemented.
@@ -841,6 +842,7 @@ A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
 `limit` is 1 to **1000** on `/txs` and `/txs/chain` and 1 to **5000** on `/txs/summary`; without it a page is 25 rows.
 A page of more than 25 confirmed full transactions holds at most 4000000 bytes of reply, prevouts and the mempool rows of `/txs` included; above that it is **400** `the page's transactions are over 4000000 bytes, use a smaller limit`.
 `order=desc` is newest first, the default; `order=asc` is oldest first, the exact reverse, and a cursor gives the rows after that tx in that order.
+Rows of one block follow their position in the block, as in mempool/electrs (`TxHistoryKey.tx_position`): last first with `desc`, on the `POST` routes too.
 With `order=asc` a txid confirmed twice (BIP30, two on mainnet) has a row for each; as a cursor it stands for the later one, so a walk ends, and a page that ends at the first passes over the rows between the two.
 Anything else is **400** `limit must be an integer from 1 to <max>` or `order must be asc or desc`.
 On `/txs`, `order=asc` pages the confirmed history only (the mempool rows are on `/txs/mempool`), and with `order=desc` `limit` sets the confirmed part; the mempool part stays up to 50.
@@ -964,7 +966,7 @@ The public routes on the socket keep the cap.
 An unused scripthash such as 64 zeros is 200 with zero counters, so a client can probe for the route.
 `GET /internal/address/:address/history` and `GET /internal/scripthash/:hash/history` are served.
 `:hash` is `sha256(scriptPubKey)` hex in digest order, not Electrum's reversed scripthash, same as public `/scripthash/:hash`.
-The body is one JSON array of `{"tx_hash", "height"}` objects, one object per confirmed transaction. Order is Electrum `get_history`: height, then txid bytes.
+The body is one JSON array of `{"tx_hash", "height"}` objects, one object per confirmed transaction. Order is Electrum `get_history`: height, then position in the block.
 There is one row per confirmed instance, so a BIP30 duplicate coinbase is listed at both heights, as the stats' `tx_count` counts it, where `get_history` keeps only the first.
 The route accepts `?asof=` and the stats' chain-tip headers.
 It has no mempool rows.

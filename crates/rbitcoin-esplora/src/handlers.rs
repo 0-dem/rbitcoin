@@ -2636,14 +2636,19 @@ enum BulkPage<T> {
 /// A row of a merged multi-script page: its order key and how a second
 /// script's row of the same tx folds into it.
 trait BulkRow {
-    /// Height and internal txid: newest first, deduplicated by txid.
-    fn key(&self) -> (i64, [u8; 32]);
+    /// Height, then position in the block.
+    fn key(&self) -> (i64, u64);
+    fn txid(&self) -> [u8; 32];
     fn merge(&mut self, other: &Self);
 }
 
 impl BulkRow for rbitcoin_query::scripthash::ScriptHashHistoryItem {
-    fn key(&self) -> (i64, [u8; 32]) {
-        (self.height, self.txid)
+    fn key(&self) -> (i64, u64) {
+        self.chain_key()
+    }
+
+    fn txid(&self) -> [u8; 32] {
+        self.txid
     }
 
     /// The full-tx page keeps the first row: the tx JSON is the same for
@@ -2652,8 +2657,12 @@ impl BulkRow for rbitcoin_query::scripthash::ScriptHashHistoryItem {
 }
 
 impl BulkRow for ScriptHashTxSummary {
-    fn key(&self) -> (i64, [u8; 32]) {
-        (self.height, self.txid)
+    fn key(&self) -> (i64, u64) {
+        self.chain_key()
+    }
+
+    fn txid(&self) -> [u8; 32] {
+        self.txid
     }
 
     /// One row per tx, its value summed over every posted script, as
@@ -2694,7 +2703,7 @@ fn collect_bulk_pages<T: BulkRow>(
             return Ok(BulkPage::CursorMissing);
         };
         for item in items {
-            match seen.entry(item.key().1) {
+            match seen.entry(item.txid()) {
                 std::collections::hash_map::Entry::Occupied(at) => rows[*at.get()].merge(&item),
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert(rows.len());
@@ -2711,11 +2720,7 @@ fn collect_bulk_pages<T: BulkRow>(
     if !saw_cursor {
         return Ok(BulkPage::CursorMissing);
     }
-    rows.sort_by(|a, b| {
-        let (ha, ta) = a.key();
-        let (hb, tb) = b.key();
-        hb.cmp(&ha).then_with(|| tb.cmp(&ta))
-    });
+    rows.sort_by_key(|row| std::cmp::Reverse(row.key()));
     rows.truncate(filter.limit.unwrap_or(25));
     Ok(BulkPage::Rows(rows))
 }
@@ -3545,7 +3550,7 @@ pub const HISTORY_SUMMARY_MAX_LIMIT: usize = 5000;
 pub struct PageSpec {
     /// `None` is Esplora's 25.
     pub limit: Option<usize>,
-    /// Oldest first (height, then txid ascending): the exact reverse of
+    /// Oldest first (height, then position in the block): the exact reverse of
     /// the default newest first.
     pub asc: bool,
 }

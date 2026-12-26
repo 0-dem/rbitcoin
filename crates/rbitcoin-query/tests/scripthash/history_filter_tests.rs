@@ -8,7 +8,7 @@ fn item(height: i64, txid0: u8) -> ScriptHashHistoryItem {
     ScriptHashHistoryItem {
         height,
         txid,
-        tx_fk: Fk::NULL,
+        tx_fk: Fk(u64::from(txid0)),
         fee: None,
     }
 }
@@ -68,7 +68,7 @@ fn after_txid_skips_through_cursor_then_limit() {
         after_txid: Some(after),
         order: HistoryOrder::NewestFirst,
         after_absent_keeps_older: false,
-        after_height: None,
+        after_at: None,
     };
     let got = apply_history_filter(&items, &f);
     assert!(!got.cursor_missing);
@@ -90,7 +90,7 @@ fn after_txid_missing_is_not_the_first_page() {
         after_txid: Some([0xff; 32]),
         order: HistoryOrder::NewestFirst,
         after_absent_keeps_older: false,
-        after_height: None,
+        after_at: None,
     };
     let got = apply_history_filter(&items, &f);
     assert!(got.cursor_missing);
@@ -115,7 +115,7 @@ fn limit_truncates_after_window() {
         after_txid: None,
         order: HistoryOrder::HeightAsc,
         after_absent_keeps_older: false,
-        after_height: None,
+        after_at: None,
     };
     let got = apply_history_filter(&items, &f);
     assert_eq!(got.rows.len(), 3);
@@ -124,7 +124,7 @@ fn limit_truncates_after_window() {
 }
 
 /// A cursor that is not this scripthash keeps rows strictly older than
-/// `after_height`. Same-height txids after the cursor stay out.
+/// `after_at`. Later rows of the cursor's block stay out.
 #[test]
 fn after_absent_keeps_older_than_the_cursor_height() {
     let items = vec![item(10, 1), item(10, 3), item(11, 4), item(9, 5)];
@@ -137,7 +137,7 @@ fn after_absent_keeps_older_than_the_cursor_height() {
         after_txid: Some(after),
         order: HistoryOrder::HeightAsc,
         after_absent_keeps_older: true,
-        after_height: Some(10),
+        after_at: Some((10, Fk(2))),
     };
     let got = apply_history_filter(&items, &f);
     assert!(got.cursor_missing);
@@ -161,7 +161,7 @@ fn limit_equal_to_len_keeps_every_row() {
         after_txid: None,
         order: HistoryOrder::HeightAsc,
         after_absent_keeps_older: false,
-        after_height: None,
+        after_at: None,
     };
     let got = apply_history_filter(&items, &f);
     assert_eq!(got.rows.len(), 3);
@@ -220,7 +220,7 @@ fn history_items_from_joined_neighborhood() {
         after_txid: None,
         order: HistoryOrder::HeightAsc,
         after_absent_keeps_older: false,
-        after_height: None,
+        after_at: None,
     };
     let got = history_items_from_joined(&[a, later, high, skipped], &f);
     assert_eq!(
@@ -266,7 +266,7 @@ fn history_page_full_sees_after_on_the_unfiltered_join() {
         after_txid: Some(newest.out.txid),
         order: HistoryOrder::NewestFirst,
         after_absent_keeps_older: false,
-        after_height: None,
+        after_at: None,
     };
     assert!(Query::history_page_full(
         &[newest.clone(), mid.clone(), old.clone()],

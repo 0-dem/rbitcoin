@@ -443,7 +443,8 @@ pub const NEWEST_TAIL_CHUNK: usize = 256;
 #[doc(hidden)]
 pub struct NewestPageScan {
     pub high: u32,
-    pub strict: bool,
+    /// The cursor's transaction, confirmed at `high`.
+    pub after: Option<Fk>,
 }
 
 #[doc(hidden)]
@@ -503,6 +504,15 @@ pub struct ScriptHashHistoryItem {
     pub fee: Option<i64>,
 }
 
+impl ScriptHashHistoryItem {
+    /// Height, then position in the block: a block's rows are stored in
+    /// block order.
+    #[must_use]
+    pub fn chain_key(&self) -> (i64, u64) {
+        (self.height, self.tx_fk.0)
+    }
+}
+
 /// Light history row (mempool.space `/txs/summary` shape without `time`
 /// or `tx_position`; those are filled when the row is serialized).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -514,13 +524,21 @@ pub struct ScriptHashTxSummary {
     pub tx_fk: rbitcoin_primitives::Fk,
 }
 
+impl ScriptHashTxSummary {
+    /// See [`ScriptHashHistoryItem::chain_key`].
+    #[must_use]
+    pub fn chain_key(&self) -> (i64, u64) {
+        (self.height, self.tx_fk.0)
+    }
+}
+
 /// Sort order for [`apply_history_filter`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum HistoryOrder {
-    /// Electrum: ascending height.
+    /// Electrum: ascending height, then position in the block.
     #[default]
     HeightAsc,
-    /// Esplora chain pages: newest first (height desc, then txid desc for stability).
+    /// Esplora chain pages: newest first, the exact reverse of `HeightAsc`.
     NewestFirst,
 }
 
@@ -549,10 +567,10 @@ pub struct HistoryFilter {
     /// stays set so the caller can see this scripthash did not contain it.
     /// Single-address pages leave this false.
     pub after_absent_keeps_older: bool,
-    /// Confirmed height of `after_txid`. The newest-page walk fills this
-    /// when `after_absent_keeps_older` is set. `None` keeps every row the
-    /// walk already bounded.
-    pub after_height: Option<i64>,
+    /// Confirmed height and fk of `after_txid`. The newest-page walk fills
+    /// this when `after_absent_keeps_older` is set. `None` keeps every row
+    /// the walk already bounded.
+    pub after_at: Option<(i64, Fk)>,
 }
 
 impl Default for HistoryFilter {
@@ -564,7 +582,7 @@ impl Default for HistoryFilter {
             after_txid: None,
             order: HistoryOrder::HeightAsc,
             after_absent_keeps_older: false,
-            after_height: None,
+            after_at: None,
         }
     }
 }
@@ -583,7 +601,7 @@ impl HistoryFilter {
             after_txid: None,
             order: HistoryOrder::HeightAsc,
             after_absent_keeps_older: false,
-            after_height: None,
+            after_at: None,
         }
     }
 
@@ -596,7 +614,7 @@ impl HistoryFilter {
             after_txid,
             order: HistoryOrder::NewestFirst,
             after_absent_keeps_older: false,
-            after_height: None,
+            after_at: None,
         }
     }
 }
@@ -641,10 +659,10 @@ pub fn apply_history_filter(
 
     match filter.order {
         HistoryOrder::HeightAsc => {
-            out.sort_by(|a, b| a.height.cmp(&b.height).then_with(|| a.txid.cmp(&b.txid)));
+            out.sort_by_key(ScriptHashHistoryItem::chain_key);
         }
         HistoryOrder::NewestFirst => {
-            out.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.txid.cmp(&a.txid)));
+            out.sort_by_key(|i| std::cmp::Reverse(i.chain_key()));
         }
     }
 
@@ -663,8 +681,8 @@ pub fn apply_history_filter(
             // so a merged page can still use them. `cursor_missing` tells
             // the caller the cursor itself was absent.
             cursor_missing = true;
-            if let Some(high) = filter.after_height {
-                out.retain(|i| i.height < high || (i.height == high && i.txid < after));
+            if let Some((height, fk)) = filter.after_at {
+                out.retain(|i| i.chain_key() < (height, fk.0));
             }
         } else {
             // Not this history. Empty, not the first page: a wallet that
@@ -1945,10 +1963,7 @@ impl Query {
             high = high.min(cap);
         }
         let Some(txid) = filter.after_txid else {
-            return Ok(Some(NewestPageScan {
-                high,
-                strict: false,
-            }));
+            return Ok(Some(NewestPageScan { high, after: None }));
         };
         let Some((fk, h)) = self.store.get_fk_by_txid_tip_height(&txid)? else {
             return Ok(None);
@@ -1966,7 +1981,7 @@ impl Query {
         }
         Ok(Some(NewestPageScan {
             high: h,
-            strict: true,
+            after: Some(fk),
         }))
     }
 
@@ -2259,8 +2274,13 @@ impl Query {
         let postings = self.stable_sh_create_fks(scripthash)?;
         // A publish between the count and the list can grow it past the page.
         scan.recheck_over(postings.len(), over)?;
-        let window =
-            self.newest_create_window(&postings, k, scan_plan.high, scan_plan.strict, view)?;
+        let window = self.newest_create_window(
+            &postings,
+            k,
+            scan_plan.high,
+            scan_plan.after.is_some(),
+            view,
+        )?;
         let window_height: HashMap<Fk, u32> =
             window.creates.iter().map(|&(h, fk)| (fk, h)).collect();
         let mut net: HashMap<Fk, i64> = HashMap::new();
@@ -2318,8 +2338,8 @@ impl Query {
         let row_fks: Vec<Fk> = net.keys().copied().collect();
         let items = self.resolve_history_rows(&height_of, &row_fks)?;
         let mut applied = filter.clone();
-        if applied.after_absent_keeps_older && scan_plan.strict {
-            applied.after_height = Some(i64::from(scan_plan.high));
+        if applied.after_absent_keeps_older {
+            applied.after_at = scan_plan.after.map(|fk| (i64::from(scan_plan.high), fk));
         }
         let filtered = apply_history_filter(&items, &applied);
         let rows = filtered
@@ -2922,7 +2942,7 @@ impl Query {
 }
 
 /// The confirmed history of one script as of a pinned view, handed out in
-/// `get_history` order (height, then txid bytes) one create wave at a time,
+/// `get_history` order (height, then position in the block) one create wave at a time,
 /// so a caller can write rows while later waves are still unread.
 ///
 /// The first step reads the script's creates and sorts them by height
@@ -2942,7 +2962,7 @@ pub struct ShHistoryWalk {
     creates: Option<Vec<(u32, Fk)>>,
     next: usize,
     decoded_outputs: u64,
-    held: BTreeMap<(u32, [u8; 32]), Fk>,
+    held: BTreeMap<(u32, u64), [u8; 32]>,
     done: bool,
 }
 
@@ -3002,10 +3022,12 @@ impl ShHistoryWalk {
         // outputs than the budget, which the walk does not refuse and decodes
         // alone.
         for rec in scan.join_creates(&fks, ShJoinNeed::HISTORY)? {
-            self.held
-                .insert((rec.out.create_height, rec.out.txid), rec.out.create_tx_fk);
+            self.held.insert(
+                (rec.out.create_height, rec.out.create_tx_fk.0),
+                rec.out.txid,
+            );
             for sp in rec.spenders {
-                self.held.insert((sp.height, sp.txid), sp.fk);
+                self.held.insert((sp.height, sp.fk.0), sp.txid);
             }
         }
         if !self.view.still_live(q)? {
@@ -3013,7 +3035,7 @@ impl ShHistoryWalk {
         }
         let rows = match frontier {
             Some(frontier) => {
-                let later = self.held.split_off(&(frontier, [0u8; 32]));
+                let later = self.held.split_off(&(frontier, 0));
                 std::mem::replace(&mut self.held, later)
             }
             None => {
@@ -3023,10 +3045,10 @@ impl ShHistoryWalk {
         };
         Ok(Some(
             rows.into_iter()
-                .map(|((height, txid), tx_fk)| ScriptHashHistoryItem {
+                .map(|((height, fk), txid)| ScriptHashHistoryItem {
                     height: i64::from(height),
                     txid,
-                    tx_fk,
+                    tx_fk: Fk(fk),
                     fee: None,
                 })
                 .collect(),

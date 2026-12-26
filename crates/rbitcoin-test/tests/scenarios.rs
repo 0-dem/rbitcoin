@@ -2305,7 +2305,7 @@ fn pin_scripthash_views_on_pad(
         after_txid: None,
         order: HistoryOrder::NewestFirst,
         after_absent_keeps_older: false,
-        after_height: None,
+        after_at: None,
     };
     assert_eq!(heights(&newest), [top, top]);
 

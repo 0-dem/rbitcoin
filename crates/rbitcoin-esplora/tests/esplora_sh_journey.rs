@@ -385,29 +385,39 @@ fn same_height_pay(mark: u8, second: u8, spk: bitcoin::ScriptBuf) -> TxApply {
     pay
 }
 
-/// Same-height rows are ordered by internal txid, the key the next page
-/// uses. Display hex would put a different row last and repeat the others.
+/// The rows of one block are listed last first, by position and not by
+/// txid, over two scripts and across a page boundary. Each cursor is missing
+/// from one script, whose later row of the block must not come back.
 #[tokio::test]
-async fn multi_page_same_height_follows_internal_txid() {
-    let (_a, spk) = regtest_p2wpkh();
-    let sh = hex_encode(script_hash(spk.as_bytes()));
+async fn multi_page_same_height_follows_block_order() {
+    let (_a, spk_a) = regtest_p2wpkh();
+    let (_b, spk_b) = regtest_p2wpkh_sk(9);
+    let shs = [&spk_a, &spk_b].map(|spk| hex_encode(script_hash(spk.as_bytes())));
     let (_dir, q) = temp_query("same-height-page");
     let (h0, cb0) = coinbase(0, Fk::NULL, None);
     let prev = q.connect_block(Height(0), &h0, &[cb0]).unwrap();
-    let w = same_height_pay(0x10, 0x00, spk.clone());
-    let c = same_height_pay(0x02, 0x00, spk.clone());
-    let v = same_height_pay(0x01, 0xff, spk);
-    let ids = [w.tx.txid, c.tx.txid, v.tx.txid].map(|id| block_hash_hex(&id));
+    let pays = [
+        same_height_pay(0x10, 0x00, spk_a.clone()),
+        same_height_pay(0x02, 0x00, spk_b.clone()),
+        same_height_pay(0x01, 0xff, spk_a),
+        same_height_pay(0x07, 0x00, spk_b),
+    ];
+    let mut newest: Vec<String> = pays.iter().map(|p| block_hash_hex(&p.tx.txid)).collect();
+    newest.reverse();
+    let newest: Vec<&str> = newest.iter().map(String::as_str).collect();
     let (h1, cb1) = coinbase(1, prev, Some(h0.hash));
-    q.connect_block(Height(1), &h1, &[cb1, w, c, v]).unwrap();
+    let block: Vec<TxApply> = std::iter::once(cb1).chain(pays).collect();
+    q.connect_block(Height(1), &h1, &block).unwrap();
     let q = Arc::new(q);
     let app = app_with_join(q, Arc::new(Mutex::new(JoinCache::default())), true);
-    let body = serde_json::to_vec(&json!([sh])).unwrap();
+    let body = serde_json::to_vec(&json!(shs)).unwrap();
     for path in ["/scripthashes/txs", "/scripthashes/txs/summary"] {
         let rows = post_wallet_rows(&app, path, &body, None).await;
-        assert_eq!(row_txids(&rows), ids.iter().map(String::as_str).collect::<Vec<_>>(), "{path}");
-        let rows = post_wallet_rows(&app, path, &body, Some(&ids[2])).await;
-        assert!(row_txids(&rows).is_empty(), "{path} page 2: {rows:?}");
+        assert_eq!(row_txids(&rows), newest, "{path}");
+        for (at, cursor) in newest.iter().enumerate() {
+            let rows = post_wallet_rows(&app, path, &body, Some(cursor)).await;
+            assert_eq!(row_txids(&rows), newest[at + 1..], "{path} after row {at}");
+        }
     }
 }
 

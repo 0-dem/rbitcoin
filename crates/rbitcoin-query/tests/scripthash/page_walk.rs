@@ -182,7 +182,7 @@ fn page_without_full_slot_follows_the_create_cap() {
 }
 
 /// A cursor on another scripthash still bounds this page to older rows.
-/// The same-height create of this script is dropped only when `after_height`
+/// The later create in the cursor's block is dropped only when `after_at`
 /// is filled. Deleting the inner `if` would keep it.
 #[test]
 fn newest_page_keeps_older_rows_when_the_cursor_is_absent() {
@@ -207,7 +207,7 @@ fn newest_page_keeps_older_rows_when_the_cursor_is_absent() {
     assert_eq!(
         got.rows.iter().map(|r| r.height).collect::<Vec<_>>(),
         vec![0],
-        "strict after_height must drop the same-height create"
+        "after_at must drop the later create in the cursor's block"
     );
 }
 
@@ -263,7 +263,7 @@ fn newest_page_scan_splits_the_pin_from_the_upper_bound() {
     view.height = Height(0);
     let mut at_pin = HistoryFilter::esplora_chain_page(Some(txids[0]));
     let scan = q.newest_page_scan(&at_pin, &view).unwrap().expect("at pin");
-    assert!(scan.strict);
+    assert!(scan.after.is_some());
     assert_eq!(scan.high, 0);
     let above = HistoryFilter::esplora_chain_page(Some(txids[1]));
     assert!(q.newest_page_scan(&above, &view).unwrap().is_none());
