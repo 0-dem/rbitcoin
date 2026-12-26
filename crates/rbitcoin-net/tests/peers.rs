@@ -3339,10 +3339,13 @@ fn forwarded_eviction_skips_loopback_pause_and_noban_bypasses_discouragement() {
 
     // A manual ban lets in a peer that was granted noban, as in Core. The
     // hub-wide noban does not lift a ban.
-    for ip in ["10.0.3.1", "10.0.4.1"] {
+    for ip in ["10.0.3.1", "10.0.4.1", "127.0.0.1"] {
         let target = parse_ban_target(ip).unwrap();
         hub.ban_add_relative(target, 3_600, true).unwrap();
     }
     assert!(!hub.inbound_endpoint_banned(&endpoint(clear, ordinary)));
     assert!(hub.inbound_endpoint_banned(&endpoint(other, ordinary)));
+    // Forwarded Tor on the ordinary listener does not get the whitelist grant.
+    assert!(hub.inbound_endpoint_banned(&endpoint(lo_sock, ordinary)));
+    assert!(!hub.inbound_endpoint_banned(&endpoint(lo_sock, wallet)));
 }
