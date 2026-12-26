@@ -124,6 +124,18 @@ our own `getdata` carries the same argument (we asked for it), whereas a peer th
 an invalid block and announced it by header is a different case. When in doubt, the safe
 default for a block relay path is to reject the block and keep the peer.
 
+## Follow-up: full blocks (#2967)
+
+The fix above kept the session for every invalid block. Core still disconnects a peer that
+sends an invalid block as a full `block` message, and rbitcoin does the same now. Compact
+blocks (`cmpctblock`, `blocktxn`) are still not punished. Neither is a body that waited for
+its parent: it can have come either way.
+
+That is safe only if an honest node never sends a full block it has not validated. rbitcoin
+relays a compact block before it validates it, and used to answer a full-block `getdata` from
+the same staged body. It now waits for the verdict first, up to 10 seconds, and sends the
+block only once it is connected. `getblocktxn` is still answered at once.
+
 ## Secondary observation: differing rejection reason
 
 Core and rbitcoin reject the same block for different reasons:

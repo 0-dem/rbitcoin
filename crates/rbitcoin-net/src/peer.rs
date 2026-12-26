@@ -269,6 +269,8 @@ pub async fn accept_received_from_peer(
     }
     if drop_servable_after_accept(hub, &announced, &r) {
         hub.cache.drop_servable(&announced);
+    } else {
+        hub.cache.settle_servable(&announced);
     }
     let credited = match &r {
         Ok(AcceptOutcome::Accepted { .. }) => true,
@@ -5793,16 +5795,17 @@ enum BodyGate {
     Read,
 }
 
-fn body_is_staged(cache: &BlockCache, query: &Query, hash: &BlockHash) -> bool {
+/// A body whose block passed validation.
+fn body_is_validated(cache: &BlockCache, query: &Query, hash: &BlockHash) -> bool {
     cache.has_body(hash)
-        || cache.has_servable(hash)
         || query
             .is_block_archived(&hash.to_byte_array())
             .unwrap_or(false)
 }
 
+/// The gate for `getblocktxn`, which may read a staged body (BIP 152).
 fn body_gate(cache: &BlockCache, query: &Query, hash: &BlockHash) -> BodyGate {
-    let staged = body_is_staged(cache, query, hash);
+    let staged = cache.has_servable(hash) || body_is_validated(cache, query, hash);
     if header_outside_relay_window(query, hash) {
         return if staged {
             BodyGate::Withheld
@@ -5817,6 +5820,43 @@ fn body_gate(cache: &BlockCache, query: &Query, hash: &BlockHash) -> BodyGate {
     }
 }
 
+/// How long a `getdata` waits for a relayed block's verdict. A requester
+/// gives up on its ask after the same time.
+const VERDICT_WAIT: Duration = BLOCK_GETDATA_TIMEOUT;
+
+/// The gate for a block `getdata`, and whether the hash is unknown. A block
+/// is relayed as a compact block before it is validated, and a requester
+/// drops the sender of an invalid full block. So this waits until the accept
+/// of a staged body ends (Core `ProcessGetBlockData` runs `ActivateBestChain`
+/// first) and never offers the staged body itself.
+async fn validated_body_gate(
+    hub: &ChainHub,
+    hash: BlockHash,
+) -> Result<(BodyGate, bool), NetError> {
+    let deadline = tokio::time::Instant::now() + VERDICT_WAIT;
+    loop {
+        let verdict = hub.cache.next_verdict();
+        let query = Arc::clone(&hub.query);
+        let cache = Arc::clone(&hub.cache);
+        let (waits, gate, unknown) = tokio::task::spawn_blocking(move || {
+            let _g = crate::reactor::BlockingRegion::enter();
+            // Read before the body: a connect adds the body, then unstages.
+            let waits = cache.awaits_verdict(&hash);
+            let have = body_is_validated(&cache, &query, &hash);
+            let gate = match body_gate(&cache, &query, &hash) {
+                BodyGate::Read if !have => BodyGate::Absent,
+                gate => gate,
+            };
+            (waits && !have, gate, compact_hash_unknown(&query, &hash))
+        })
+        .await
+        .map_err(|_| NetError::Protocol("serve gate join failed"))?;
+        if !waits || tokio::time::timeout_at(deadline, verdict).await.is_err() {
+            return Ok((gate, unknown));
+        }
+    }
+}
+
 /// A compact miss is an unknown hash. A stored header we will not serve is not one.
 fn compact_hash_unknown(query: &Query, hash: &BlockHash) -> bool {
     matches!(query.get_header_by_hash(&hash.to_byte_array()), Ok(None))
@@ -5828,15 +5868,8 @@ pub async fn serve_getdata_full_block(
     h: &bitcoin::BlockHash,
     witness: bool,
 ) -> Result<FullBlockReply, NetError> {
-    let query = Arc::clone(&hub.query);
-    let cache = Arc::clone(&hub.cache);
     let hash = *h;
-    let gate = tokio::task::spawn_blocking(move || {
-        let _g = crate::reactor::BlockingRegion::enter();
-        body_gate(cache.as_ref(), query.as_ref(), &hash)
-    })
-    .await
-    .map_err(|_| NetError::Protocol("serve reconstruct join failed"))?;
+    let (gate, _) = validated_body_gate(hub, hash).await?;
     let served = match gate {
         BodyGate::Withheld => FullBlockServe::Withheld,
         BodyGate::Absent => FullBlockServe::Missing,
@@ -5955,18 +5988,7 @@ pub async fn serve_getdata_compact(
     follow: &mut PeerFollowState,
     h: &bitcoin::BlockHash,
 ) -> Result<CompactServe, NetError> {
-    let cache = Arc::clone(&hub.cache);
-    let query = Arc::clone(&hub.query);
-    let hash = *h;
-    let gate = tokio::task::spawn_blocking(move || {
-        let _region = crate::reactor::BlockingRegion::enter();
-        let gate = body_gate(cache.as_ref(), query.as_ref(), &hash);
-        let unknown = compact_hash_unknown(query.as_ref(), &hash);
-        (gate, unknown)
-    })
-    .await
-    .map_err(|_| NetError::Protocol("compact serve join failed"))?;
-    match gate {
+    match validated_body_gate(hub, *h).await? {
         (BodyGate::Read, _) => {}
         (_, true) => return Ok(CompactServe::Unknown),
         _ => return Ok(CompactServe::Missing),
@@ -8592,6 +8614,15 @@ pub async fn on_block_accept(
     .await
 }
 
+/// Whether a full block's reject is a broken consensus rule (Core
+/// `MaybePunishNodeForBlock`, `BLOCK_CONSENSUS`). A future timestamp is not.
+/// The accept reports only the offered block's own verdict
+/// ([`ChainHub::apply_held_for`]). A block that came as a compact block does
+/// not get here: its sender may relay it before validating it (BIP 152).
+fn full_block_breaks_a_rule(e: &NetError) -> bool {
+    e.consensus_rules().is_some() && !crate::chain::accept_err_is_temporary_time(e)
+}
+
 fn accept_mutated_log_reason(e: &NetError) -> &'static str {
     let reason = match e {
         NetError::Mutated(s) | NetError::Consensus(s) => s.clone(),
@@ -8655,8 +8686,11 @@ async fn finish_block_accept(
             on_mutated_block(hub, out_tx, follow, session, ask, reason).await
         }
         Err(e) => {
-            rbitcoin_log::warn!("p2p: accept dropped {hash} (invalid — keep session): {e}");
+            rbitcoin_log::warn!("p2p: accept dropped {hash} (invalid): {e}");
             hub.settle_rejected_ask(ask, hash, &e);
+            if full_block_breaks_a_rule(&e) {
+                misbehaving(&mut follow.ban_score, session);
+            }
             Ok(())
         }
     }
@@ -11605,9 +11639,9 @@ pub async fn drain_pending_once(
                 Err(e) if net_error_needs_parent(&e) => {
                     follow.pending_blocks.insert(h, block, ask);
                 }
-                // Invalid body: reject the block, keep the peer. BIP-152
-                // high-bandwidth can deliver PoW-valid-but-invalid blocks
-                // from honest Core peers that have not validated yet
+                // Invalid body: reject the block, keep the peer. A parked
+                // body may have come as a compact block, which an honest peer
+                // relays before validating it
                 // (docs/external_findings/001-disconnect-on-invalid-block.md).
                 Err(e) if net_error_is_store_not_found(&e) => {
                     rbitcoin_log::warn!(
@@ -11752,26 +11786,25 @@ pub fn encode_served_block(
     cache.note_body_load();
     crate::reactor::assert_not_reactor("getdata reconstruct");
     let t0 = std::time::Instant::now();
-    let (tx_count, contents) =
-        if let Some(block) = cache.get_block(hash).or_else(|| cache.servable(hash)) {
-            let tx_count = block.txdata.len() as u32;
-            (
-                tx_count,
-                crate::v2::encode_v2_contents(NetworkMessage::Block(block))?,
-            )
-        } else {
-            match query.witness_block_bytes_by_hash(&hash.to_byte_array()) {
-                Ok(Some(payload)) => {
-                    let mut contents = Vec::with_capacity(1 + payload.len());
-                    contents.push(2);
-                    contents.extend_from_slice(&payload);
-                    (payload_tx_count(&payload), contents)
-                }
-                Ok(None) => return Ok(None),
-                Err(rbitcoin_store::StoreError::Pruned { .. }) => return Ok(None),
-                Err(e) => return Err(NetError::Consensus(e.to_string())),
+    let (tx_count, contents) = if let Some(block) = cache.get_block(hash) {
+        let tx_count = block.txdata.len() as u32;
+        (
+            tx_count,
+            crate::v2::encode_v2_contents(NetworkMessage::Block(block))?,
+        )
+    } else {
+        match query.witness_block_bytes_by_hash(&hash.to_byte_array()) {
+            Ok(Some(payload)) => {
+                let mut contents = Vec::with_capacity(1 + payload.len());
+                contents.push(2);
+                contents.extend_from_slice(&payload);
+                (payload_tx_count(&payload), contents)
             }
-        };
+            Ok(None) => return Ok(None),
+            Err(rbitcoin_store::StoreError::Pruned { .. }) => return Ok(None),
+            Err(e) => return Err(NetError::Consensus(e.to_string())),
+        }
+    };
     let contents = if witness {
         contents
     } else {

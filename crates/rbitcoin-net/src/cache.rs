@@ -21,6 +21,8 @@ pub struct BlockCache {
     pub inner: RwLock<Inner>,
     /// Max full bodies in `by_hash` (hashes in `chain` are always kept).
     pub body_depth: usize,
+    /// Wakes a full-block `getdata` that waits for a staged body's verdict.
+    verdicts: tokio::sync::Notify,
     /// Times a serve path entered a full-body read. One getdata must not
     /// read a body it already knows it will not send.
     #[cfg(debug_assertions)]
@@ -34,6 +36,8 @@ struct Staged {
     block: Block,
     owners: usize,
     gen: u64,
+    /// Its accept ended and left the body unconnected.
+    settled: bool,
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +70,7 @@ impl BlockCache {
         Self {
             inner: RwLock::new(Inner::default()),
             body_depth: body_depth.max(1),
+            verdicts: tokio::sync::Notify::new(),
             #[cfg(debug_assertions)]
             body_loads: AtomicU64::new(0),
         }
@@ -143,6 +148,8 @@ impl BlockCache {
         g.by_hash.clear();
         g.chain.clear();
         g.servable.clear();
+        drop(g);
+        self.verdicts.notify_waiters();
     }
 
     /// Park a body so `getblocktxn` can serve it before connect. Best-chain
@@ -156,6 +163,7 @@ impl BlockCache {
         if let Some(s) = g.servable.get_mut(&hash) {
             s.block = block;
             s.owners += 1;
+            s.settled = false;
             return s.gen;
         }
         g.servable_gen += 1;
@@ -166,6 +174,7 @@ impl BlockCache {
                 block,
                 owners: 1,
                 gen,
+                settled: false,
             },
         );
         gen
@@ -180,9 +189,30 @@ impl BlockCache {
             .map(|s| s.block.clone())
     }
 
+    /// Whether a staged body's accept has not ended yet.
+    pub(crate) fn awaits_verdict(&self, hash: &BlockHash) -> bool {
+        let g = self.inner.read().unwrap();
+        g.servable.get(hash).is_some_and(|s| !s.settled)
+    }
+
+    /// The accept of a staged body ended without connecting it. The body
+    /// stays for `getblocktxn`.
+    pub(crate) fn settle_servable(&self, hash: &BlockHash) {
+        if let Some(s) = self.inner.write().unwrap().servable.get_mut(hash) {
+            s.settled = true;
+        }
+        self.verdicts.notify_waiters();
+    }
+
+    /// Resolves at the next verdict on any staged body, counted from this call.
+    pub(crate) fn next_verdict(&self) -> tokio::sync::futures::Notified<'_> {
+        self.verdicts.notified()
+    }
+
     /// Drop the staged body for every owner.
     pub fn drop_servable(&self, hash: &BlockHash) {
         self.inner.write().unwrap().servable.remove(hash);
+        self.verdicts.notify_waiters();
     }
 
     /// Drop staging `gen` for every owner. A later staging of the hash stays.
@@ -191,6 +221,8 @@ impl BlockCache {
         if g.servable.get(hash).is_some_and(|s| s.gen == gen) {
             g.servable.remove(hash);
         }
+        drop(g);
+        self.verdicts.notify_waiters();
     }
 
     /// One owner of staging `gen` is done. The body goes with the last
@@ -207,6 +239,8 @@ impl BlockCache {
         if last {
             g.servable.remove(hash);
         }
+        drop(g);
+        self.verdicts.notify_waiters();
     }
 
     /// Record `block` as the best-chain block at `height`.
