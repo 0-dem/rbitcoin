@@ -129,7 +129,7 @@ let
   commonArgs = {
     inherit src;
     pname = "rbitcoin";
-    version = "0.10.4";
+    version = "0.10.5";
     strictDeps = true;
     nativeBuildInputs = [
       pkg-config
