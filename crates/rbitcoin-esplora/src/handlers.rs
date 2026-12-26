@@ -1163,7 +1163,7 @@ pub(crate) async fn finish_outspends_reply(
 
 /// The txid, the view an `asof` names, and the slots one reply covers.
 #[allow(clippy::result_large_err)] // public error enum
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity)] // four plain values with one caller
 fn resolve_tx_outspends_plan(
     st: &AppState,
     txid_hex: &str,
