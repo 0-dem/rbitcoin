@@ -1,12 +1,11 @@
 # Nightly workspace mutants. Not a required check.
 # Two jobs share an 8 hour mutant budget. Each job times one green workspace
 # suite, then runs each file's crate tests (cargo-mutants' own 5× baseline).
-# A miss is rerun against packages that link that crate. Each job runs new
-# mutants until half of its own budget has elapsed, then the backlog. The
-# second job resumes the cursor and does not open another new window. The cursor and
-# MISSED lines live on the mutants-state branch, which outlives the
-# 14-day artifact. MISSED is not a failure. A failed push of that branch
-# fails the run. Owner: TESTING.md (What a mutant kill looks like).
+# A miss is rerun against packages that link that crate. Each job runs
+# unfinished misses and new mutants until half of its own budget has elapsed,
+# then the backlog. The ledger and the MISSED lines live on the mutants-state
+# branch, which outlives the 14-day artifact. MISSED is not a failure. A
+# failed push of that branch fails the run. Owner: TESTING.md (What a mutant kill looks like).
 #
 # 00:47 UTC is 17:47 Pacific during PDT and 16:47 during PST. Minute 47
 # avoids the top-of-hour schedule queue. Three hours earlier than the
@@ -20,7 +19,7 @@ on:
   workflow_dispatch:
 
 # One writer for the state branch. A queued night waits; it does not
-# cancel the run that is publishing the cursor.
+# cancel the run that is publishing the ledger.
 concurrency:
   group: mutants-nightly
   cancel-in-progress: false
@@ -58,7 +57,7 @@ jobs:
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-mutants@27.1.0
-      - name: previous artifact cursor
+      - name: previous artifact ledger
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -68,7 +67,7 @@ jobs:
             --json databaseId,status,conclusion \
             --jq '[.[] | select(.status=="completed")][0].databaseId')"
           if [[ -n "${run_id}" && "${run_id}" != "null" ]]; then
-            for name in mutants-cursor-2 mutants-cursor-1 mutants-cursor; do
+            for name in mutants-ledger-2 mutants-ledger-1; do
               if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
                 --name "$name" --dir mutants-artifact; then
                 break
@@ -79,12 +78,12 @@ jobs:
         run: |
           set -euo pipefail
           art=""
-          if [[ -f mutants-artifact/cursor.json ]]; then
-            art=mutants-artifact/cursor.json
-          elif [[ -f mutants-artifact/mutants-nightly/cursor.json ]]; then
-            art=mutants-artifact/mutants-nightly/cursor.json
+          if [[ -f mutants-artifact/ledger.tsv ]]; then
+            art=mutants-artifact/ledger.tsv
+          elif [[ -f mutants-artifact/mutants-nightly/ledger.tsv ]]; then
+            art=mutants-artifact/mutants-nightly/ledger.tsv
           fi
-          MUTANTS_ARTIFACT_CURSOR="$art" ./scripts/restore-mutants-state.sh mutants-nightly/cursor.json
+          MUTANTS_ARTIFACT_LEDGER="$art" ./scripts/restore-mutants-state.sh mutants-nightly/ledger.tsv
       - name: nightly queue
         run: ./scripts/mutants-nightly.sh
       - name: publish state branch
@@ -92,25 +91,26 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MUTANTS_STATE_PUBLISH: "1"
-        run: ./scripts/publish-mutants-state.sh mutants-nightly/cursor.json mutants-nightly/missed.txt
+        run: ./scripts/publish-mutants-state.sh mutants-nightly/ledger.tsv mutants-nightly/missed.txt
       - name: summary
         if: always()
         run: |
           {
             echo "### mutants nightly (1/2)"
             echo "Not required. Crate tests, then dependents for a miss. New code until half this job's budget, then the backlog."
-            if [[ -f mutants-nightly/missed.txt ]]; then
+            for part in health missed; do
+              [[ -f "mutants-nightly/$part.txt" ]] || continue
               echo
               echo '```'
-              cat mutants-nightly/missed.txt
+              cat "mutants-nightly/$part.txt"
               echo '```'
-            fi
+            done
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: mutants-cursor-1
-          path: mutants-nightly/cursor.json
+          name: mutants-ledger-1
+          path: mutants-nightly/ledger.tsv
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -144,7 +144,7 @@ jobs:
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-mutants@27.1.0
-      - name: previous artifact cursor
+      - name: previous artifact ledger
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -154,7 +154,7 @@ jobs:
             --json databaseId,status,conclusion \
             --jq '[.[] | select(.status=="completed")][0].databaseId')"
           if [[ -n "${run_id}" && "${run_id}" != "null" ]]; then
-            for name in mutants-cursor-2 mutants-cursor-1 mutants-cursor; do
+            for name in mutants-ledger-2 mutants-ledger-1; do
               if gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
                 --name "$name" --dir mutants-artifact; then
                 break
@@ -165,12 +165,12 @@ jobs:
         run: |
           set -euo pipefail
           art=""
-          if [[ -f mutants-artifact/cursor.json ]]; then
-            art=mutants-artifact/cursor.json
-          elif [[ -f mutants-artifact/mutants-nightly/cursor.json ]]; then
-            art=mutants-artifact/mutants-nightly/cursor.json
+          if [[ -f mutants-artifact/ledger.tsv ]]; then
+            art=mutants-artifact/ledger.tsv
+          elif [[ -f mutants-artifact/mutants-nightly/ledger.tsv ]]; then
+            art=mutants-artifact/mutants-nightly/ledger.tsv
           fi
-          MUTANTS_ARTIFACT_CURSOR="$art" ./scripts/restore-mutants-state.sh mutants-nightly/cursor.json
+          MUTANTS_ARTIFACT_LEDGER="$art" ./scripts/restore-mutants-state.sh mutants-nightly/ledger.tsv
       - name: nightly queue
         run: ./scripts/mutants-nightly.sh
       - name: publish state branch
@@ -178,25 +178,26 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MUTANTS_STATE_PUBLISH: "1"
-        run: ./scripts/publish-mutants-state.sh mutants-nightly/cursor.json mutants-nightly/missed.txt
+        run: ./scripts/publish-mutants-state.sh mutants-nightly/ledger.tsv mutants-nightly/missed.txt
       - name: summary
         if: always()
         run: |
           {
             echo "### mutants nightly (2/2)"
-            echo "Not required. Resumes the state branch. No second new-mutant window after the first job used its half."
-            if [[ -f mutants-nightly/missed.txt ]]; then
+            echo "Not required. Crate tests, then dependents for a miss. New code until half this job's budget, then the backlog."
+            for part in health missed; do
+              [[ -f "mutants-nightly/$part.txt" ]] || continue
               echo
               echo '```'
-              cat mutants-nightly/missed.txt
+              cat "mutants-nightly/$part.txt"
               echo '```'
-            fi
+            done
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: mutants-cursor-2
-          path: mutants-nightly/cursor.json
+          name: mutants-ledger-2
+          path: mutants-nightly/ledger.tsv
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

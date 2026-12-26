@@ -11,7 +11,7 @@ dispositioned.
 Core functional inventory: [`core-functional.md`](./core-functional.md).
 Findings index: [`external_findings/README.md`](./external_findings/README.md).
 Nightly fuzz **21** jobs. Nightly mutants,
-8 hour budget split between new code and the backlog, cursor on the
+8 hour budget split between new code and the backlog, ledger on the
 `mutants-state` branch (not required; owner [`TESTING.md`](../TESTING.md)). Previous:
 2026-09-15.
 

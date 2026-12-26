@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Time-boxed workspace mutants. New lines since the cursor first, then a
-# rotating backlog. One job spends the first half of its budget on new
-# mutants when both queues still have work, then the backlog. A later job
-# in the same night does not open another new window. When the backlog
-# walk finishes, both cursors reset at HEAD and the full list is the next
-# backlog; the job keeps walking that list for whatever budget remains.
+# Time-boxed workspace mutants. The ledger says what happened to each one
+# last time. A job spends the first half of its budget on unfinished misses
+# and new mutants, then takes the backlog, least recently tested first.
 # MISSED is written for humans; it does not fail the run.
 # Owner: TESTING.md (Mutation testing).
 set -euo pipefail
@@ -34,39 +31,13 @@ BUDGET_SEC="${MUTANTS_BUDGET_SEC:-14400}"
 # retests every such delete. --file keeps that repeat inside this file.
 # The cap is how many queued names from that file one process may take.
 BATCH="${MUTANTS_BATCH:-200}"
-CURSOR="${MUTANTS_CURSOR:-mutants-nightly/cursor.json}"
 OUT="${MUTANTS_OUT:-mutants-nightly}"
+LEDGER="${MUTANTS_LEDGER:-$OUT/ledger.tsv}"
+QUEUE_PY="$ROOT/scripts/mutants_queue.py"
+# One date for the whole job, so a run past midnight UTC is one night.
+TODAY="$(date -u +%F)"
 
 mkdir -p "$OUT"
-if [[ ! -f "$CURSOR" ]]; then
-  printf '%s\n' '{"new_base":"","new_skip":0,"old_index":0,"old_name":"","new_cap_used":false,"run_id":""}' >"$CURSOR"
-fi
-python3 "$ROOT/scripts/mutants_queue.py" night --cursor "$CURSOR" --run-id "${MUTANTS_RUN_ID:-}"
-
-new_base="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("new_base",""))' "$CURSOR")"
-new_skip="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("new_skip",0)))' "$CURSOR")"
-old_index="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("old_index",0)))' "$CURSOR")"
-
-if [[ -z "$new_base" ]] || ! git rev-parse --verify "${new_base}^{commit}" >/dev/null 2>&1; then
-  new_base="$(git rev-list -n 1 --before="24 hours ago" HEAD || true)"
-  if [[ -z "$new_base" ]]; then
-    new_base="$(git rev-parse HEAD)"
-  fi
-  new_skip=0
-  python3 - "$CURSOR" "$new_base" <<'PY'
-import json, sys
-path, base = sys.argv[1], sys.argv[2]
-cur = json.load(open(path))
-cur["new_base"] = base
-cur["new_skip"] = 0
-json.dump(cur, open(path, "w"), indent=2)
-open(path, "a").write("\n")
-PY
-fi
-
-head_sha="$(git rev-parse HEAD)"
-git diff "$new_base"..HEAD --unified=0 -- crates >"$OUT/new.diff" || true
-
 echo "mutants-nightly: listing workspace mutants"
 # Test harnesses, optional bench client, write probe, main trampolines, and
 # logical && <-> || swaps are excluded (kept explicit here alongside
@@ -80,30 +51,37 @@ EXCLUDE_ARGS=(
   --exclude-re 'replace && with \|\|'
   --exclude-re 'replace \|\| with &&'
 )
-cargo mutants --features mutants --workspace "${EXCLUDE_ARGS[@]}" --list >"$OUT/all.txt"
+cargo mutants --features mutants --workspace "${EXCLUDE_ARGS[@]}" --list >"$OUT/listed.txt"
+# --list includes code under a cfg this host does not compile. A mutant
+# there changes nothing, so no test can fail.
+rustc --print cfg >"$OUT/rustc.cfg"
+python3 "$ROOT/scripts/mutants_cfg.py" --list "$OUT/listed.txt" --rustc-cfg "$OUT/rustc.cfg" \
+  >"$OUT/all.txt"
 
-read -r n_new n_old < <(python3 "$ROOT/scripts/mutants_queue.py" split \
-  --list "$OUT/all.txt" --diff "$OUT/new.diff" \
-  --cursor "$CURSOR" --head "$head_sha" \
-  --out-new "$OUT/new.txt" --out-old "$OUT/old.txt")
-new_skip="$(python3 "$ROOT/scripts/mutants_queue.py" show --cursor "$CURSOR" --key new_skip)"
-old_index="$(python3 "$ROOT/scripts/mutants_queue.py" show --cursor "$CURSOR" --key old_index)"
-new_cap="$(python3 "$ROOT/scripts/mutants_queue.py" show --cursor "$CURSOR" --key new_cap_used)"
+# With no ledger, the last week's lines are new and the rest is backlog.
+diff_args=()
+if [[ ! -s "$LEDGER" ]]; then
+  base="$(git rev-list -n 1 --before="7 days ago" HEAD)"
+  git diff "${base:-HEAD}" HEAD --unified=0 -- crates >"$OUT/new.diff"
+  diff_args=(--diff "$OUT/new.diff")
+fi
+read -r fresh_len backlog_len < <(python3 "$QUEUE_PY" queue \
+  --list "$OUT/all.txt" --ledger "$LEDGER" --today "$TODAY" "${diff_args[@]}" \
+  --out-fresh "$OUT/fresh.txt" --out-backlog "$OUT/backlog.txt" --out-keys "$OUT/keys.tsv")
 
-echo "mutants-nightly: new=$n_new skip=$new_skip old=$n_old index=$old_index budget=${BUDGET_SEC}s new_cap=$new_cap"
+echo "mutants-nightly: fresh=$fresh_len backlog=$backlog_len budget=${BUDGET_SEC}s"
 
 : >"$OUT/missed.txt"
-: >"$OUT/ran.txt"
+: >"$OUT/deps-catches.txt"
 completed_total=0
-completed_new=0
-completed_old=0
-
-new_len="$(grep -c . "$OUT/new.txt" || true)"
-old_len="$(grep -c . "$OUT/old.txt" || true)"
-new_off=0
-old_off=0
+batches=0
+silent=0
+fresh_off=0
+backlog_off=0
 start=$SECONDS
 deadline=$((start + BUDGET_SEC))
+# timeout(1) exits 124, or 137 when it had to send KILL.
+hit_deadline() { (($1 == 124 || $1 == 137)); }
 
 # One green workspace run per job. It does not warm the mutants scratch
 # tree. Phase 2's timeout is five times the test half of this run.
@@ -143,7 +121,7 @@ fi
 if ((measured < 1)); then
   measured=1
 fi
-DEP_TIMEOUT="$(python3 "$ROOT/scripts/mutants_queue.py" dependent-timeout --seconds "$measured")"
+DEP_TIMEOUT="$(python3 "$QUEUE_PY" dependent-timeout --seconds "$measured")"
 echo "mutants-nightly: workspace tests took ${measured}s; dependent timeout ${DEP_TIMEOUT}s"
 cargo metadata --format-version 1 >"$OUT/metadata.json"
 while ((SECONDS < deadline)); do
@@ -151,45 +129,32 @@ while ((SECONDS < deadline)); do
   if ((remain < 60)); then
     break
   fi
-  elapsed=$((SECONDS - start))
-  new_left=$((new_len - new_off))
-  old_left=$((old_len - old_off))
-  python3 "$ROOT/scripts/mutants_queue.py" mark-cap \
-    --cursor "$CURSOR" --elapsed "$elapsed" --budget "$BUDGET_SEC" \
-    --new-left "$new_left" --old-left "$old_left"
-  new_cap="$(python3 "$ROOT/scripts/mutants_queue.py" show --cursor "$CURSOR" --key new_cap_used)"
-  side="$(python3 "$ROOT/scripts/mutants_queue.py" next-side \
-    --elapsed "$elapsed" --budget "$BUDGET_SEC" \
-    --new-left "$new_left" --old-left "$old_left" \
-    --new-cap-used "$new_cap")"
+  side="$(python3 "$QUEUE_PY" next-side \
+    --elapsed "$((SECONDS - start))" --budget "$BUDGET_SEC" \
+    --fresh-left "$((fresh_len - fresh_off))" --backlog-left "$((backlog_len - backlog_off))")"
   if [[ -z "$side" ]]; then
     break
   fi
-  if [[ "$side" == "new" ]]; then
-    queue="$OUT/new.txt"
-    offset=$new_off
+  if [[ "$side" == "fresh" ]]; then
+    offset=$fresh_off
   else
-    queue="$OUT/old.txt"
-    offset=$old_off
+    offset=$backlog_off
   fi
-  slice="$OUT/batch-$side-$offset.names"
-  python3 "$ROOT/scripts/mutants_queue.py" file-batch \
-    --queue "$queue" --offset "$offset" --cap "$BATCH" >"$slice"
-  requested="$(grep -c . "$slice" || true)"
-  if ((requested == 0)); then
-    break
-  fi
+  batch="$OUT/batch-$(printf %04d "$batches")-$side"
+  batches=$((batches + 1))
+  slice="$batch.names"
+  python3 "$QUEUE_PY" file-batch \
+    --queue "$OUT/$side.txt" --offset "$offset" --cap "$BATCH" >"$slice"
+  requested="$(grep -c . "$slice")"
   file="$(head -n 1 "$slice" | cut -d: -f1)"
   cleanup_cm
   cm_parent="$(mktemp -d)"
   RE_ARGS=(--file "$file")
   while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    escaped="$(python3 "$ROOT/scripts/mutants_queue.py" re "$line")"
-    RE_ARGS+=(--re "$escaped")
+    RE_ARGS+=(--re "$(python3 "$QUEUE_PY" re "$line")")
   done <"$slice"
-  pkg="$(python3 "$ROOT/scripts/mutants_queue.py" package-for --metadata "$OUT/metadata.json" --path "$file")"
-  log="$OUT/batch-$side-$offset.log"
+  pkg="$(python3 "$QUEUE_PY" package-for --metadata "$OUT/metadata.json" --path "$file")"
+  log="$batch.log"
   echo "mutants-nightly: batch side=$side at $offset ($requested mutants in $file, package $pkg, ${remain}s left)"
   # This crate only. cargo-mutants runs the unmutated suite once and times out at 5× that.
   set +e
@@ -202,126 +167,80 @@ while ((SECONDS < deadline)); do
       >"$log" 2>&1
   ec=$?
   set -e
-  # A clean exit consumed the slice. A killed process counts only the
-  # requested names that printed an outcome, in order. Unfiltered
-  # struct-field deletes in this file do not advance the cursor.
-  if ((ec == 0)); then
-    step=$requested
-  else
-    step="$(python3 "$ROOT/scripts/mutants_queue.py" progress --log "$log" --slice "$slice")"
-    if ((step > requested)); then
-      step=$requested
-    fi
-    if ((step == 0)); then
-      python3 "$ROOT/scripts/mutants_queue.py" reconcile-missed --phase1 "$log" --slice "$slice" \
-        >>"$OUT/missed.txt"
-      echo "mutants-nightly: batch made no progress (exit $ec); same queue next night"
-      break
-    fi
+
+  record_args=()
+  python3 "$QUEUE_PY" dependents --metadata "$OUT/metadata.json" --package "$pkg" >"$batch.deps"
+  if [[ -s "$batch.deps" ]]; then
+    record_args+=(--has-dependents)
   fi
+  # Crate misses, less the known ones whose dependents ran recently.
+  python3 "$QUEUE_PY" due --ledger "$LEDGER" --keys "$OUT/keys.tsv" --today "$TODAY" \
+    --slice "$slice" --phase1 "$log" >"$batch.misses"
   deps_ec=0
-  deps_started=0
-  deps_log="$OUT/batch-$side-$offset-deps.log"
-  if ((ec != 124)); then
-    remain=$((deadline - SECONDS))
-    python3 "$ROOT/scripts/mutants_queue.py" requested-misses --phase1 "$log" --slice "$slice" \
-      >"$OUT/batch-$side-$offset.misses"
-    python3 "$ROOT/scripts/mutants_queue.py" dependents --metadata "$OUT/metadata.json" --package "$pkg" \
-      >"$OUT/batch-$side-$offset.deps"
-    if ((remain >= 60)) && [[ -s "$OUT/batch-$side-$offset.misses" && -s "$OUT/batch-$side-$offset.deps" ]]; then
-      dep_args=()
-      while IFS= read -r dep; do
-        [[ -z "$dep" ]] && continue
-        dep_args+=(--test-package "$dep")
-      done <"$OUT/batch-$side-$offset.deps"
-      miss_re=(--file "$file")
-      while IFS= read -r line; do
-        [[ -z "$line" ]] && continue
-        escaped="$(python3 "$ROOT/scripts/mutants_queue.py" re "$line")"
-        miss_re+=(--re "$escaped")
-      done <"$OUT/batch-$side-$offset.misses"
-      if ((${#dep_args[@]} > 0)); then
-        # 27.1.0 still runs `..` struct-field deletes under --file. --iterate
-        # skips names in caught.txt. Add every phase-1 name that is not a
-        # requested miss so those deletes are not run again.
-        python3 "$ROOT/scripts/mutants_queue.py" hide-unrequested \
-          --phase1 "$log" --slice "$slice" \
-          --caught "$cm_parent/mutants.out/caught.txt"
-        echo "mutants-nightly: dependents for $pkg ($(wc -l <"$OUT/batch-$side-$offset.misses") misses, ${remain}s left)"
-        set +e
-        timeout --signal=TERM --kill-after=60s "$remain" \
-          cargo mutants --features mutants --workspace "${EXCLUDE_ARGS[@]}" \
-            --baseline=skip --timeout "$DEP_TIMEOUT" --caught --unviable \
-            --output "$cm_parent" --iterate \
-            -j 1 "${dep_args[@]}" \
-            "${miss_re[@]}" \
-            >"$deps_log" 2>&1
-        deps_ec=$?
-        deps_started=1
-        set -e
-      fi
-    fi
+  remain=$((deadline - SECONDS))
+  if ! hit_deadline "$ec" && ((remain >= 60)) && [[ -s "$batch.misses" && -s "$batch.deps" ]]; then
+    dep_args=()
+    while IFS= read -r dep; do
+      dep_args+=(--test-package "$dep")
+    done <"$batch.deps"
+    miss_re=(--file "$file")
+    while IFS= read -r line; do
+      miss_re+=(--re "$(python3 "$QUEUE_PY" re "$line")")
+    done <"$batch.misses"
+    # 27.1.0 still runs `..` struct-field deletes under --file. --iterate
+    # skips names in caught.txt. Add every phase-1 name that is not in the
+    # rerun list so those deletes and the carried misses are not run again.
+    python3 "$QUEUE_PY" hide-unrequested --phase1 "$log" --rerun "$batch.misses" \
+      --caught "$cm_parent/mutants.out/caught.txt"
+    # So that a run that ends before its first result leaves no report.
+    rm -f "$cm_parent/mutants.out/outcomes.json"
+    echo "mutants-nightly: dependents for $pkg ($(wc -l <"$batch.misses") misses, ${remain}s left)"
+    set +e
+    timeout --signal=TERM --kill-after=60s "$remain" \
+      cargo mutants --features mutants --workspace "${EXCLUDE_ARGS[@]}" \
+        --baseline=skip --timeout "$DEP_TIMEOUT" --caught --unviable \
+        --output "$cm_parent" --iterate \
+        -j 1 "${dep_args[@]}" \
+        "${miss_re[@]}" \
+        >"$batch-deps.log" 2>&1
+    deps_ec=$?
+    set -e
+    record_args+=(--phase2 "$batch-deps.log")
   fi
-  if ((deps_started == 1)); then
-    deps_outcomes="$(python3 "$ROOT/scripts/mutants_queue.py" outcome-count --log "$deps_log")"
-    if ((deps_outcomes == 0)); then
-      echo "mutants-nightly: dependents made no progress (exit $deps_ec); same queue next night"
-      break
-    fi
-    python3 "$ROOT/scripts/mutants_queue.py" reconcile-missed --phase1 "$log" --phase2 "$deps_log" \
-      --slice "$slice" >>"$OUT/missed.txt"
-  else
-    python3 "$ROOT/scripts/mutants_queue.py" reconcile-missed --phase1 "$log" --slice "$slice" \
-      >>"$OUT/missed.txt"
+  if hit_deadline "$ec" || hit_deadline "$deps_ec"; then
+    record_args+=(--cut)
   fi
-  if [[ "$side" == "new" ]]; then
-    new_off=$((new_off + step))
-    completed_new=$((completed_new + step))
-  else
-    old_off=$((old_off + step))
-    completed_old=$((completed_old + step))
+  finished="$(python3 "$QUEUE_PY" record --ledger "$LEDGER" --keys "$OUT/keys.tsv" --today "$TODAY" \
+    --slice "$slice" --phase1 "$log" "${record_args[@]}" --missed "$OUT/missed.txt")"
+  completed_total=$((completed_total + finished))
+  if [[ -f "$batch-deps.log" ]]; then
+    # The per-mutant logs go with cm_parent. Keep which test caught it.
+    python3 "$QUEUE_PY" catches --dir "$cm_parent/mutants.out" >>"$OUT/deps-catches.txt"
   fi
-  now=$((SECONDS - start))
-  python3 "$ROOT/scripts/mutants_queue.py" advance-side \
-    --cursor "$CURSOR" --side "$side" --completed "$step" \
-    --n-new "$n_new" --n-old "$n_old" --head "$head_sha" \
-    --old-queue "$OUT/old.txt" --old-offset "$old_off" \
-    --elapsed "$now" --budget "$BUDGET_SEC" \
-    --new-left "$((new_len - new_off))" --old-left "$((old_len - old_off))"
-  completed_total=$((completed_total + step))
-  if ((old_len > 0 && old_off >= old_len)); then
-    echo "mutants-nightly: backlog finished; fresh backlog at ${head_sha}"
-    read -r n_new n_old < <(python3 "$ROOT/scripts/mutants_queue.py" rollover \
-      --cursor "$CURSOR" --list "$OUT/all.txt" --head "$head_sha" \
-      --out-new "$OUT/new.txt" --out-old "$OUT/old.txt")
-    new_len="$(grep -c . "$OUT/new.txt" || true)"
-    old_len="$(grep -c . "$OUT/old.txt" || true)"
-    new_off=0
-    old_off=0
-    if ((new_len == 0 && old_len == 0)); then
-      break
-    fi
-  fi
-  if ((ec == 124 || deps_ec == 124)); then
+  if hit_deadline "$ec" || hit_deadline "$deps_ec"; then
     echo "mutants-nightly: budget exhausted after $completed_total mutants"
     break
   fi
+  if [[ "$side" == "fresh" ]]; then
+    fresh_off=$((fresh_off + requested))
+  else
+    backlog_off=$((backlog_off + requested))
+  fi
+  # One file whose crate suite fails alone must not end the night. Five
+  # batches in a row with no result is the runner, not the file.
+  if ((finished > 0)); then
+    silent=0
+  else
+    silent=$((silent + 1))
+    echo "mutants-nightly: batch gave no result (exit $ec)"
+    if ((silent >= 5)); then
+      echo "mutants-nightly: $silent batches in a row gave no result; stopping"
+      break
+    fi
+  fi
 done
 
-python3 "$ROOT/scripts/mutants_queue.py" mark-cap \
-  --cursor "$CURSOR" --elapsed "$((SECONDS - start))" --budget "$BUDGET_SEC" \
-  --new-left "$((new_len - new_off))" --old-left "$((old_len - old_off))"
-python3 "$ROOT/scripts/mutants_queue.py" remember \
-  --cursor "$CURSOR" \
-  --new-len "$n_new" --old-len "$n_old" \
-  --new-remaining "$((new_len - new_off))" \
-  --old-remaining "$((old_len - old_off))" \
-  --completed-new "$completed_new" --completed-old "$completed_old"
-
-# The default cursor path already lives in the artifact directory.
-if [[ ! "$CURSOR" -ef "$OUT/cursor.json" ]]; then
-  cp "$CURSOR" "$OUT/cursor.json"
-fi
+python3 "$QUEUE_PY" health --ledger "$LEDGER" --today "$TODAY" | tee "$OUT/health.txt"
 echo "mutants-nightly: completed=$completed_total missed=$(grep -c . "$OUT/missed.txt" || true)"
 if [[ -s "$OUT/missed.txt" ]]; then
   echo "mutants-nightly: MISSED (not a failure; extend a journey or delete the expression)"

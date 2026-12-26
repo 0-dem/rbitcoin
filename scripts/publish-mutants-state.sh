@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Push the mutants cursor and append MISSED lines to the long-lived
+# Push the mutants ledger and append MISSED lines to the long-lived
 # `mutants-state` branch. Does not touch master. A failed push fails
 # the caller. MISSED text itself is not a failure.
 # Owner: TESTING.md (Mutation testing).
@@ -7,7 +7,7 @@ set -euo pipefail
 
 REPO="${GITHUB_REPOSITORY:-rbitcoin-org/rbitcoin}"
 BRANCH="${MUTANTS_STATE_BRANCH:-mutants-state}"
-CURSOR_SRC="${1:-cursor.json}"
+LEDGER_SRC="${1:-ledger.tsv}"
 MISSED_SRC="${2:-missed.txt}"
 
 case "$BRANCH" in
@@ -18,7 +18,7 @@ case "$BRANCH" in
 esac
 
 if [[ "${MUTANTS_STATE_DRY_RUN:-}" == "1" ]]; then
-  echo "publish-mutants-state: ${REPO} ${BRANCH}/cursor.json + missed.txt"
+  echo "publish-mutants-state: ${REPO} ${BRANCH}/ledger.tsv + missed.txt"
   echo "publish-mutants-state: miss-list append from ${MISSED_SRC}"
   echo "publish-mutants-state: dry-run (no push, no checkout)"
   exit 0
@@ -29,8 +29,8 @@ if [[ "${MUTANTS_STATE_PUBLISH:-}" != "1" ]]; then
   exit 0
 fi
 
-if [[ ! -f "$CURSOR_SRC" ]]; then
-  echo "publish-mutants-state: missing cursor ${CURSOR_SRC}" >&2
+if [[ ! -s "$LEDGER_SRC" ]]; then
+  echo "publish-mutants-state: missing or empty ledger ${LEDGER_SRC}" >&2
   exit 1
 fi
 
@@ -59,7 +59,7 @@ else
   git -C "$work" remote add origin "$url"
 fi
 
-cp "$CURSOR_SRC" "$work/cursor.json"
+cp "$LEDGER_SRC" "$work/ledger.tsv"
 python3 - "$MISSED_SRC" "$work/missed.txt" "${MUTANTS_RUN_ID:-}" "${MUTANTS_PHASE:-}" "${GITHUB_SHA:-}" <<'PY'
 import sys
 from pathlib import Path
@@ -81,7 +81,7 @@ if incoming:
 hist_path.write_text(hist, encoding="utf-8")
 PY
 
-git -C "$work" add cursor.json missed.txt
+git -C "$work" add ledger.tsv missed.txt
 if git -C "$work" diff --cached --quiet; then
   echo "publish-mutants-state: unchanged"
   exit 0
@@ -91,6 +91,6 @@ sha="${GITHUB_SHA:-unknown}"
 git -C "$work" \
   -c user.name="github-actions[bot]" \
   -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-  commit -m "mutants: cursor ${MUTANTS_RUN_ID:-local} phase ${MUTANTS_PHASE:-0} (${sha:0:12})"
+  commit -m "mutants: ledger ${MUTANTS_RUN_ID:-local} phase ${MUTANTS_PHASE:-0} (${sha:0:12})"
 git -C "$work" push origin "HEAD:${BRANCH}"
-echo "publish-mutants-state: pushed cursor and miss list to ${BRANCH}"
+echo "publish-mutants-state: pushed ledger and miss list to ${BRANCH}"
