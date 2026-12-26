@@ -856,7 +856,7 @@ fn connect_error_to_net(
         }
         rbitcoin_query::ConfirmError::Store(se) => {
             rbitcoin_log::warn!("tip connect {hash} @ {height}: store fault: {se}");
-            hub.chain_write_error(se)
+            hub.chain_store_error(se)
         }
     }
 }
@@ -1188,7 +1188,8 @@ pub struct ChainHub {
     /// Set once shutdown begins draining tip accepts or flushes the store so no
     /// queued or late connect mutates the chain after the final checkpoint.
     shutdown_closed: AtomicBool,
-    /// Told of a disk failure under a chain write. The node stops on it.
+    /// Told of a disk failure under a tip move or a header append. The node
+    /// stops on it.
     on_disk_failure: std::sync::OnceLock<DiskFailureHook>,
     /// Debug-only counter of `lock_connect_with_contention_note` calls that
     /// found `connect_lock` held (used by contention tests).
@@ -2295,7 +2296,7 @@ impl ChainHub {
         Ok(guard)
     }
 
-    /// Call `hook` with the error when a chain write meets a disk failure
+    /// Call `hook` with the error when a tip move or a header append meets a disk failure
     /// ([`rbitcoin_store::StoreError::is_disk_failure`]). Set once.
     pub fn set_on_disk_failure(
         &self,
@@ -2304,10 +2305,11 @@ impl ChainHub {
         let _ = self.on_disk_failure.set(DiskFailureHook(Box::new(hook)));
     }
 
-    /// The error of a failed header append, connect or disconnect. A disk
-    /// failure goes to [`Self::set_on_disk_failure`]'s hook first: the file
-    /// may refuse every later write, so the tip would stay where it is.
-    fn chain_write_error(&self, e: rbitcoin_store::StoreError) -> NetError {
+    /// The error of a failed header append, connect or disconnect, with the
+    /// commit lock and the body reads before it. A disk failure goes to
+    /// [`Self::set_on_disk_failure`]'s hook first: the file may refuse every
+    /// later write, so the tip would stay where it is.
+    fn chain_store_error(&self, e: rbitcoin_store::StoreError) -> NetError {
         let net = NetError::store(&e);
         if e.is_disk_failure() {
             if let Some(hook) = self.on_disk_failure.get() {
@@ -3030,7 +3032,7 @@ impl ChainHub {
         let fk = self
             .query
             .ensure_header(&rec)
-            .map_err(|e| self.chain_write_error(e))?;
+            .map_err(|e| self.chain_store_error(e))?;
         self.note_header_tip(header);
         Ok(fk)
     }
@@ -3103,7 +3105,7 @@ impl ChainHub {
             let got = self
                 .query
                 .ensure_headers(&only)
-                .map_err(|e| self.chain_write_error(e))?;
+                .map_err(|e| self.chain_store_error(e))?;
             for ((i, _), fk) in recs.iter().zip(got) {
                 out[*i] = fk;
             }
@@ -5084,13 +5086,13 @@ impl ChainHub {
         let _commit = self
             .query
             .lock_tip_commit()
-            .map_err(|e| NetError::Store(e.to_string()))?;
+            .map_err(|e| self.chain_store_error(e))?;
         let Some(fh) = fork_height else {
             self.refuse_disconnect_through_prune(None)?;
             while self.query.tip_height().is_some() {
                 self.query
                     .disconnect_tip_in_commit()
-                    .map_err(|e| self.chain_write_error(e))?;
+                    .map_err(|e| self.chain_store_error(e))?;
             }
             self.cache.clear();
             return Ok(());
@@ -5330,7 +5332,7 @@ impl ChainHub {
         let _commit = if wait {
             self.query
                 .lock_tip_commit()
-                .map_err(|e| NetError::Store(e.to_string()))?
+                .map_err(|e| self.chain_store_error(e))?
         } else if let Some(g) = self.query.try_lock_tip_commit() {
             g
         } else {
@@ -6323,7 +6325,7 @@ impl ChainHub {
         let _commit = self
             .query
             .lock_tip_commit()
-            .map_err(|e| NetError::Store(e.to_string()))?;
+            .map_err(|e| self.chain_store_error(e))?;
         self.disconnect_to_in_commit(keep_height)?;
         drop(template_hold);
         Ok(())
@@ -6390,7 +6392,7 @@ impl ChainHub {
             if let Some(mp) = &mp {
                 mp.truncate_fee_history(now);
             }
-            res.map_err(|e| self.chain_write_error(e))?;
+            res.map_err(|e| self.chain_store_error(e))?;
         }
         if let Some(mp) = mp {
             mp.clear_recent_confirmed();
@@ -6539,7 +6541,7 @@ impl ChainHub {
             Err(e) if e.to_string().contains("not found") || e.to_string().contains("NotFound") => {
                 Ok(None)
             }
-            Err(e) => Err(NetError::store(e)),
+            Err(e) => Err(self.chain_store_error(e)),
         }
     }
 

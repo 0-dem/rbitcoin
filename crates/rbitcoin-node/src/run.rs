@@ -2121,7 +2121,7 @@ pub fn stop_on_store_fault(hub: &rbitcoin_net::ChainHub, shutdown: &Arc<Shutdown
         // The archive's own hook ([`node_shutdown`]) can have stopped the node
         // already. It does not know the file, so this line names it.
         if !logged.swap(true, Ordering::Relaxed) {
-            error!("node: a chain write failed, stopping: {e}");
+            error!("node: a chain store failure, stopping: {e}");
         }
         shutdown.fail(NodeError::Store(e));
     });

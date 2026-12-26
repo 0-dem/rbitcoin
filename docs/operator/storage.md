@@ -336,7 +336,7 @@ A spill whose magic is not `SHKSP01` or `SHPST01` is Corrupt — wipe `store/scr
 | Complete head, no marks, no extract | Soft-migrate: write `.packed`. Missing `include_hwm` is set from the create count. |
 | Kill-9 mid pack | Unfinished shard is redone. Open follows [`docs/crash-recovery.md`](../crash-recovery.md). |
 | Write-behind IO error (disk full) | The process exits non-zero after the shutdown flush. Free space and restart the same datadir; write-behind continues. If that start exits with the "torn write" error, the failed write left `store/scripthash.dirty`, which the clean shutdown does not remove: start once with `RBITCOIN_SH_FORCE_REBUILD=1`. |
-| Tip connect or header write IO error (disk full), with or without `--sh-index` | The log has `node: a chain write failed, stopping:` with the error, and the process exits non-zero. Free space and restart the same datadir; it follows the chain from its last block. |
+| Tip connect, reorg or header write IO error (disk full), with or without `--sh-index` | The log has `node: a chain store failure, stopping:` with the error, and the process exits non-zero. Free space and restart the same datadir; it follows the chain from its last block. |
 | Corrupt SH (mixed body, refuse line) | Wipe `store/scripthash*` only, keep Class A, rematerialize with `--sh-index`. Leftover live OA is removed on open. |
 
 Electrum waits until SH is tip-ready. Do **not** `rm -rf store/` for an SH abort.
