@@ -2420,12 +2420,44 @@ fn split_store_refuses_another_datadirs_cold_store_untouched() {
         assert!(root.join(cold).join("cold.owner").is_file());
     }
 
+    // The older release was killed in an append, after `txid.body` and before
+    // the cold files that follow it.
+    build("killed", "killed-cold", 2);
+    let later = ["txstat.body", "input.loc", "input.off", "input.body"]
+        .map(|name| root.join("killed-cold").join(name))
+        .map(|path| (std::fs::read(&path).unwrap(), path));
+    let s = Store::open_layout(layout("killed", "killed-cold")).unwrap();
+    let item = coinbase_item([3; 32], vec![OutputRecord::unspent(1, vec![0x51])]);
+    s.txs
+        .put_full_batch_indexed(std::slice::from_ref(&item), true)
+        .unwrap();
+    drop(s);
+    for (bytes, path) in later {
+        std::fs::write(path, bytes).unwrap();
+    }
+    std::fs::remove_file(root.join("killed-cold/cold.owner")).unwrap();
+    let s = Store::open_layout(layout("killed", "killed-cold")).unwrap();
+    assert_eq!(s.txs.count(), 2);
+    assert!(root.join("killed-cold/cold.owner").is_file());
+    drop(s);
+
     // An unmounted volume is an empty directory, also for a split store that
     // has archived nothing yet.
     std::fs::create_dir(root.join("empty-cold")).unwrap();
     refused_as("small", "empty-cold", "no store files");
     build("fresh", "fresh-cold", 0);
     refused_as("fresh", "empty-cold", "no store files");
+
+    // Another datadir's pruned cold store: an empty locator matches a datadir
+    // that has archived nothing, and `txstat.body` still counts its creates.
+    build("pruned", "pruned-cold", 5);
+    std::fs::remove_file(root.join("pruned-cold/cold.owner")).unwrap();
+    std::fs::copy(
+        root.join("fresh-cold/seqsigwit.loc"),
+        root.join("pruned-cold/seqsigwit.loc"),
+    )
+    .unwrap();
+    refused_as("fresh", "pruned-cold", "holds 5 transactions");
 
     // A first start neither wipes nor claims a cold store that has an owner,
     // whether or not the owner has archived a transaction.

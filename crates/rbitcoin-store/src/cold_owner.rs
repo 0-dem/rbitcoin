@@ -64,6 +64,19 @@ fn cold_creates(cold: &Path) -> Result<Option<u64>, StoreError> {
     Ok(None)
 }
 
+/// An append writes the witness locator, then the hot `txid.body`, then
+/// `txstat.body`. A kill before the last leaves the first two at `ours`.
+/// A pruned store writes no locator, so nothing shows its cold files are its
+/// own and it stays refused.
+fn cut_short(cold: &Path, ours: u64, theirs: u64) -> Result<bool, StoreError> {
+    let loc = cold.join("seqsigwit.loc");
+    if theirs >= ours || !loc.exists() {
+        return Ok(false);
+    }
+    let len = TableFile::open(loc, TableKind::DeltaLoc)?.logical_len();
+    Ok(len.saturating_sub(FILE_HEADER_LEN as u64) / LOC_ENTRY_LEN == ours)
+}
+
 /// Record `layout.dir` as the owner of its cold store.
 fn record(layout: &StoreLayout) -> Result<(), StoreError> {
     let secret = StoreSecret::load_existing(&layout.dir)?;
@@ -160,8 +173,8 @@ pub(crate) fn clear_creation(layout: &StoreLayout) -> Result<(), StoreError> {
 /// Refuse a cold store that belongs to another datadir, before any repair.
 ///
 /// A cold store with no record predates [`COLD_OWNER_NAME`]. It is recorded
-/// when it holds as many creates as the hot store, which any stop between
-/// two appends leaves true.
+/// when it holds as many creates as the hot store. An older release killed
+/// inside an append can leave `txstat.body` behind, see [`cut_short`].
 pub(crate) fn check_or_adopt(layout: &StoreLayout) -> Result<(), StoreError> {
     if !layout.is_split() {
         return Ok(());
@@ -191,7 +204,7 @@ pub(crate) fn check_or_adopt(layout: &StoreLayout) -> Result<(), StoreError> {
         && !TxStat::body_path(cold).exists()
         && hot.join("seqsigwit.prune").is_file();
     let theirs = theirs.unwrap_or(0);
-    if theirs != ours && !pruned {
+    if theirs != ours && !pruned && !cut_short(cold, ours, theirs)? {
         return Err(StoreError::Layout(format!(
             "{} holds {theirs} transactions and {} holds {ours}, so it looks like another \
              datadir's cold store; pass the --datadir-cold this datadir \
