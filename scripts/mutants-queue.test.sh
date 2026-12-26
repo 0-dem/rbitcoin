@@ -85,6 +85,13 @@ assert_ok "an edited line is new" \
 assert_ok "the row of the text that was edited away is dropped" \
   test "$(grep -vc '^#' "$tmp/l.tsv")" -eq 7
 
+# A list with no mutants is a broken listing, not a finished ledger.
+cp "$tmp/l.tsv" "$tmp/before.tsv"
+echo 'nothing here' >"$tmp/no-list.txt"
+assert_fail_quiet "a list with no mutants is refused" queue "$tmp/no-list.txt" "$tmp/l.tsv" 2026-01-03
+assert_ok "and the ledger is unchanged" cmp -s "$tmp/before.tsv" "$tmp/l.tsv"
+queue "$tmp/list2.txt" "$tmp/l.tsv" 2026-01-03 >/dev/null
+
 # Outcomes. Names: z a crate catch, one a dependent catch, two a dependent
 # miss, d1 a dependent timeout, d2 no dependent line, l1 a crate timeout.
 one="$E:2:14: replace + with - in one"
@@ -270,6 +277,19 @@ struct S {
     p: T,
     q: [u8; 1 + 1],
 }
+struct W(
+    #[cfg(windows)]
+    pub unsafe extern "C" fn(u32, u32) -> u32,
+    [u8; 1 + 1],
+);
+const P: [usize; 1] = [
+    #[cfg(windows)]
+    const { 2 },
+    1 + 1,
+];
+#[cfg(windows)]
+pub const Q: Pair<A, B> =
+    1 + 1;
 EOF
 echo '1 + 1' | tee "$c/only_win.rs" "$c/both.rs" "$c/win/deep.rs" >/dev/null
 echo 'mod deep;' >"$c/win/mod.rs"
@@ -281,10 +301,11 @@ kept="$(python3 "$CFG" --list "$tmp/cfg-list.txt" --rustc-cfg "$tmp/rustc.cfg" -
   sed 's/:3: .*//; s,crates/a/src/,,' | tr '\n' ' ')"
 # lib.rs keeps unix f (7), the unix block (19), g's tail (21), testutil (26),
 # debug (30), an unknown cfg (32), n (35), and the field after a dropped
-# one (43).
+# one (43). A function type and a const block are not items: what follows
+# them is kept (48, 53).
 assert_ok "only code a false cfg removes is dropped" \
-  test "$kept" = "both.rs:1 lib.rs:7 lib.rs:19 lib.rs:21 lib.rs:26 lib.rs:30 lib.rs:32 lib.rs:35 lib.rs:43 "
-assert_ok "the dropped count is logged" grep -q 'dropped 9 of 18' "$tmp/cfg.err"
+  test "$kept" = "both.rs:1 lib.rs:7 lib.rs:19 lib.rs:21 lib.rs:26 lib.rs:30 lib.rs:32 lib.rs:35 lib.rs:43 lib.rs:48 lib.rs:53 "
+assert_ok "the dropped count is logged" grep -q 'dropped 10 of 21' "$tmp/cfg.err"
 
 angled='crates/rbitcoin-esplora/src/handlers.rs:1504:5: replace sat_vb -> Option<f64> with None'
 re_out="$(python3 "$PY" re "$angled")"

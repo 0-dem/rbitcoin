@@ -560,7 +560,11 @@ def main(argv: list[str]) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "queue":
-        keys = mutant_keys(_names(args.list), args.root)
+        mutants = _names(args.list)
+        if not mutants:
+            # Syncing to it would drop every row.
+            raise SystemExit(f"mutants_queue: no mutants in {args.list}")
+        keys = mutant_keys(mutants, args.root)
         changed = changed_lines(args.diff.read_text()) if args.diff else set()
         rows = sync_ledger(read_ledger(args.ledger), keys, changed, args.today)
         fresh, backlog = build_queue(rows, keys)

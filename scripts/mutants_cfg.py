@@ -29,11 +29,14 @@ _TOKEN = re.compile(
 )
 _ATTR = re.compile(r"\s*#\[")
 # An item or `let` ends at `;` or its braces. A `,` in it is in a generic
-# list, such as `Result<T, E>`. Fields, arms, and arguments end at a `,`.
+# list, such as `Result<T, E>`. Fields, arms, and arguments end at a `,`, and
+# so do a `fn(u8) -> u8` type and a `const { }` block: an item has a name.
 _ITEM = re.compile(
-    r"(?:pub\b\s*(?:\([^)]*\)\s*)?)?(?:(?:default|async|unsafe|extern|const)\s+)*"
-    r"(?:fn|impl|struct|enum|union|trait|mod|use|type|static|let|macro_rules)\b"
-    r"|(?:pub\b\s*(?:\([^)]*\)\s*)?)?const\s"
+    r"(?:pub\b\s*(?:\([^)]*\)\s*)?)?(?:"
+    r"(?:(?:default|async|unsafe|extern|const)\s+)*fn\s+\w"
+    r"|(?:unsafe\s+)?(?:struct|enum|union|trait|mod|type)\s+\w"
+    r"|(?:unsafe\s+)?impl\b|use\s|let\s|macro_rules\s*!"
+    r"|(?:const|static(?:\s+mut)?)\s+\w+\s*:)"
 )
 _BLOCK_EDGE = re.compile(r"/\*|\*/")
 
