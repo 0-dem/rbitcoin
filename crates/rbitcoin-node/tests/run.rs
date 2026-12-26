@@ -2423,7 +2423,7 @@ async fn a_full_disk_at_tip_connect_stops_the_node() {
 
 /// Catch-up can end on a store that already failed. The next tip move can be
 /// a reorg, which meets the failure before it writes anything.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test]
 async fn a_reorg_on_a_failed_store_stops_the_node() {
     use bitcoin::hashes::Hash;
