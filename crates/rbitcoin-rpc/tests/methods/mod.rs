@@ -4199,6 +4199,25 @@ fn pin_maxfeerate_json_shapes(ctx: &RpcContext) {
         (json!("0.000000001"), ERR_TYPE_ERROR, invalid),
         (json!("1e-9"), ERR_TYPE_ERROR, invalid),
         (json!(" 0.1"), ERR_TYPE_ERROR, invalid),
+        // Core `ParseFixedPoint` holds 18 digits. One that fits is only out
+        // of range, and one that does not is not an amount.
+        (json!("9.99999999999999999e9"), ERR_TYPE_ERROR, range),
+        (json!("9999999999.9999999"), ERR_TYPE_ERROR, range),
+        (json!("1.000000000000000001e10"), ERR_TYPE_ERROR, invalid),
+        (json!("99999999999"), ERR_TYPE_ERROR, invalid),
+        (json!("1".repeat(22)), ERR_TYPE_ERROR, invalid),
+        // Every exponent digit is read, up to the same 18 digits.
+        (json!("1e10"), ERR_TYPE_ERROR, invalid),
+        (
+            json!(format!("0.{}1e100", "0".repeat(99))),
+            ERR_INVALID_PARAMETER,
+            too_high,
+        ),
+        (
+            json!(format!("1e{}", "1".repeat(22))),
+            ERR_TYPE_ERROR,
+            invalid,
+        ),
         (
             json!({}),
             ERR_TYPE_ERROR,
@@ -6824,9 +6843,24 @@ fn check_setban_core_errors_and_bantime(ctx: &mut RpcContext) {
     assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
     assert_eq!(rows[0]["ban_duration"], json!(86_400), "{rows}");
     rpc_ok0(ctx, "clearbanned");
-    rpc_ok(ctx, "setban", vec![json!("10.0.0.0/8"), json!("add")]);
-    let covered = rpc_err(ctx, "setban", vec![json!("10.1.2.3"), json!("add")]);
-    assert_eq!(covered["code"], ERR_ALREADY_BANNED, "{covered}");
+    rpc_ok(
+        ctx,
+        "setban",
+        vec![json!("10.0.0.0/8"), json!("add"), json!(0)],
+    );
+    let rows = rpc_ok0(ctx, "listbanned");
+    assert_eq!(rows[0]["ban_duration"], json!(86_400), "{rows}");
+    rpc_ok(ctx, "setban", vec![json!("2001:db8::/32"), json!("add")]);
+    // Already banned is asked before the bantime, which is in the past here.
+    for banned in ["10.1.2.3", "2001:db8::7", "10.0.0.0/8"] {
+        let again = rpc_err(
+            ctx,
+            "setban",
+            vec![json!(banned), json!("add"), json!(1), json!(true)],
+        );
+        assert_eq!(again["code"], ERR_ALREADY_BANNED, "{banned}: {again}");
+    }
+    rpc_ok(ctx, "setban", vec![json!("2001:db8::/32"), json!("remove")]);
     rpc_ok(ctx, "setban", vec![json!("10.1.2.3/32"), json!("add")]);
     assert_eq!(rpc_ok0(ctx, "listbanned").as_array().map(Vec::len), Some(2));
     rpc_ok0(ctx, "clearbanned");

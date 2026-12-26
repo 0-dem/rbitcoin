@@ -596,27 +596,139 @@ fn fd_only_confirmed(dir: &Path, n: u32) -> rbitcoin_store::chain::ConfirmedTabl
     t
 }
 
-/// Two far-apart overwrites in one fd write image their own two pages, not
-/// every page between them.
+/// Crash cases of the write-ahead image. Each write stops at its last sync,
+/// with every live byte written and the mark still armed. Garbage in every
+/// page it wrote stands for a torn write. Restore must give the bytes a table
+/// that never crashed has, from images of those pages and no others.
 #[cfg(debug_assertions)]
 #[test]
-fn sparse_fd_write_images_only_its_pages() {
-    use rbitcoin_primitives::Height;
-    let dir = rbitcoin_store::testutil::TempDir::labeled("c-fd-sparse").unwrap();
-    let t = fd_only_confirmed(&dir.path, 5000);
-    let h_arr = t.arr.file.io_handle();
-    let _g = rbitcoin_store::io_handle::FaultGuard::handle(h_arr);
-    rbitcoin_store::io_handle::arm_fail_pwrite(h_arr, 1);
+fn every_page_a_crash_tears_is_restored_byte_for_byte() {
+    use rbitcoin_store::array_table::with_class_c_inram_max_bytes;
+    use rbitcoin_store::chain::ConfirmedTable;
+    use rbitcoin_store::io_handle::{arm_fail_flush, arm_fail_pwrite, arm_fail_sync, FaultGuard};
+    use rbitcoin_store::page_guard::{restore_store_group, CLASS_C_MARK};
+    use std::collections::BTreeSet;
+
+    const PAGE: usize = 4096;
+    // The header is 16 bytes, so page 0 ends with slot 509.
+    let page_of = |slot: u64| (16 + slot as usize * 8) / PAGE;
+    let old = |slot: u64| 0x0101_0101_0101_0101 * (slot % 200 + 1);
     let write = rbitcoin_store::ClassCWrite::new();
-    // Slot 10 is on page 0 and slot 4000 on page 7.
-    assert!(t
-        .set_many(&write, &[(Height(10), Fk(7)), (Height(4000), Fk(8))])
-        .is_err());
-    let mark = std::fs::metadata(class_c_mark(&dir.path)).unwrap().len();
-    assert!(
-        mark < 3 * 4096,
-        "two slots armed {mark} bytes of page images"
-    );
+
+    // (slots before, a gap is zeroed, slots written)
+    let rows: &[(u64, bool, &[u64])] = &[
+        (1200, false, &[509]),
+        (1200, false, &[510]),
+        (1200, false, &[509, 510]),
+        (5000, false, &[4000]),
+        (5000, false, &[4000, 10]),
+        (0, false, &[0]),
+        (507, false, &[507, 508, 509]),
+        (510, false, &[510]),
+        (508, false, &[3, 508, 509, 510, 511]),
+        (505, true, &[505]),
+        (505, true, &[509]),
+        (505, true, &[1600]),
+        (1600, true, &[2700]),
+        (600, true, &[3, 2100]),
+        // The gap is more than the 1 MiB one write of zeros takes.
+        (505, true, &[140_000]),
+    ];
+    for in_ram in [false, true] {
+        for &(before, zero_gap, slots) in rows {
+            let label = format!("in_ram={in_ram} before={before} slots={slots:?}");
+            let after = before.max(slots.iter().max().unwrap() + 1);
+            let pairs: Vec<(u64, u64)> = slots.iter().map(|&s| (s, !old(s))).collect();
+            let mut model: Vec<u64> = (0..before).map(old).collect();
+            model.resize(after as usize, 0);
+            for &(slot, value) in &pairs {
+                model[slot as usize] = value;
+            }
+            let clean = rbitcoin_store::testutil::TempDir::labeled("torn-clean").unwrap();
+            let t = ConfirmedTable::create(&clean.path).unwrap();
+            let all: Vec<(u64, u64)> = (0..).zip(model.iter().copied()).collect();
+            t.arr.set_many(&write, &all).unwrap();
+            t.flush().unwrap();
+            let handle = t.arr.file.io_handle();
+            let fault = FaultGuard::handle(handle);
+            arm_fail_pwrite(handle, 1);
+            t.flush()
+                .expect("a flush with nothing dirty writes nothing");
+            drop(fault);
+            drop(t);
+            let mut want = std::fs::read(clean.path.join("confirmed.body")).unwrap();
+            want.truncate(16 + model.len() * 8);
+
+            // A reorg cut the table to `before`, so old bytes can follow it.
+            let dir = rbitcoin_store::testutil::TempDir::labeled("torn").unwrap();
+            let body = dir.path.join("confirmed.body");
+            {
+                let t = ConfirmedTable::create(&dir.path).unwrap();
+                let all: Vec<(u64, u64)> = (0..after + 600).map(|s| (s, old(s))).collect();
+                t.arr.set_many(&write, &all).unwrap();
+                t.flush().unwrap();
+            }
+            let cap = if in_ram { u64::MAX } else { 0 };
+            let t = with_class_c_inram_max_bytes(cap, || ConfirmedTable::open(&dir.path).unwrap());
+            assert_eq!(t.arr.l2_resident_bytes() > 0, in_ram, "{label}");
+            t.arr.truncate(&write, before).unwrap();
+            t.flush().unwrap();
+
+            let unwritten = std::fs::read(&body).unwrap();
+            let handle = t.arr.file.io_handle();
+            let fault = FaultGuard::handle(handle);
+            let set = || match zero_gap {
+                true => t.arr.set_many_zero_gap(&write, &pairs),
+                false => t.arr.set_many(&write, &pairs),
+            };
+            let mut torn: BTreeSet<usize> = BTreeSet::new();
+            if in_ram {
+                set().unwrap();
+                arm_fail_flush(handle, 1);
+                assert!(t.flush().is_err(), "{label}");
+                // A flush rewrites everything from the first dirty slot.
+                let first = *slots.iter().min().unwrap();
+                let first = if zero_gap { first.min(before) } else { first };
+                torn.insert(0);
+                torn.extend(page_of(first)..=page_of(after - 1));
+            } else {
+                arm_fail_sync(handle, 1);
+                assert!(set().is_err(), "{label}");
+                torn.extend(slots.iter().map(|&s| page_of(s)));
+                if after > before {
+                    torn.insert(0);
+                }
+                if zero_gap {
+                    torn.extend(page_of(before)..=page_of(after - 1));
+                }
+            }
+            // Before the close: another test can be given the same handle.
+            drop(fault);
+            drop(t);
+            let live = std::fs::read(&body).unwrap();
+            assert!(live[..want.len()] == want, "{label}: live bytes");
+            for (i, was) in unwritten.chunks(PAGE).enumerate() {
+                let now = &live[i * PAGE..][..was.len()];
+                assert!(torn.contains(&i) || now == was, "{label}: page {i}");
+            }
+            let mark = std::fs::metadata(dir.path.join(CLASS_C_MARK)).unwrap();
+            let record = 2 + "confirmed.body".len() + 8 + PAGE;
+            assert_eq!(mark.len() as usize / record, torn.len(), "{label}: images");
+
+            let mut file = std::fs::OpenOptions::new().write(true).open(&body).unwrap();
+            for page in &torn {
+                file.seek(SeekFrom::Start((page * PAGE) as u64)).unwrap();
+                file.write_all(&[0xA5; PAGE]).unwrap();
+            }
+            file.sync_all().unwrap();
+            drop(file);
+            assert!(restore_store_group(&dir.path, CLASS_C_MARK).unwrap());
+            let restored = std::fs::read(&body).unwrap();
+            assert!(restored[..want.len()] == want, "{label}: restored bytes");
+            let t = ConfirmedTable::open(&dir.path).unwrap();
+            assert_eq!(t.arr.len(), after, "{label}");
+        }
+    }
 }
 
 /// An fd-only truncate refuses while a mark is armed and after a failed

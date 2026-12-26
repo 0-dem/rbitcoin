@@ -3776,6 +3776,61 @@ fn gbt_longpoll_poll_does_not_hold_pool_or_budget() {
     });
 }
 
+/// Core reads the counter after the tip in a `longpollid` with
+/// `LocaleIndependentAtoi`. The call waits when that is the current counter
+/// and answers at once when it is not.
+#[test]
+fn gbt_longpollid_counter_reads_as_core_atoi() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (ctx, _dir, mp) = gbt_prev_ctx();
+        let tip = rbitcoin_rpc::methods::tip_hash_height(&ctx).unwrap().0;
+        let call = |suffix: &str| {
+            let body = serde_json::json!({
+                "jsonrpc": "1.0",
+                "id": 1,
+                "method": "getblocktemplate",
+                "params": [{ "rules": ["segwit"], "longpollid": format!("{tip}{suffix}") }]
+            });
+            tokio::spawn(rpc_post(
+                State(gbt_app(Arc::clone(&ctx))),
+                axum::extract::Request::new(Body::from(body.to_string())),
+            ))
+        };
+        let digits = "9".repeat(20);
+        let (over, under) = (format!("+{digits}"), format!("-{digits}"));
+        // No digits, `+-`, and the low 32 bits of the least i64 are all 0.
+        let zero = ["", "0", "x", "+-1", under.as_str()];
+        for (counter, waits, answers) in [
+            (0, &zero[..], &["1", "+1", "-1", over.as_str()][..]),
+            (1, &["1", "+1", " 1", "1x"], &["", "-1", "+-1", "11"]),
+        ] {
+            assert_eq!(mp.template_updates(), counter);
+            let parked: Vec<_> = waits.iter().map(|s| (s, call(s))).collect();
+            for suffix in answers {
+                let response = timeout(Duration::from_secs(10), call(suffix))
+                    .await
+                    .unwrap_or_else(|_| panic!("counter {counter}: {suffix:?} waited"))
+                    .expect("join");
+                assert_eq!(response.status(), StatusCode::OK, "{suffix:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for (suffix, call) in parked {
+                assert!(
+                    !call.is_finished(),
+                    "counter {counter}: {suffix:?} did not wait"
+                );
+                call.abort();
+            }
+            mp.note_template_update();
+        }
+    });
+}
+
 /// The tip can move while a template waits for the store permit. The build
 /// has to name the tip it actually reads, not the one sampled before the wait.
 #[test]

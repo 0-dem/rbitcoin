@@ -25,6 +25,8 @@ fn bip30_and_immature_coinbase_reject_from_facts() {
         matches!(forward, ConsensusError::MissingPrevout),
         "{forward:?}"
     );
+    // An output made earlier in the same block is spendable.
+    assert!(reject_one_create(10, 100, Some(10), false).is_ok());
     let immature = reject_one_create(10, 100, Some(1), true).unwrap_err();
     assert!(
         matches!(immature, ConsensusError::BadTx(s) if s.contains("immature")),
