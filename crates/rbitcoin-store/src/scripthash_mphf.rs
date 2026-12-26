@@ -335,17 +335,41 @@ impl MphfHead {
         pwrite_file(&self.val_file, off, bytes).map_err(|e| StoreError::io(val_path(&self.base), e))
     }
 
+    /// Visit every non-empty `.val` word. Reads [`VAL_WALK_WORDS`] words per
+    /// `pread`. Keys are not stored, so `f` gets a zero key.
+    ///
+    /// A slab or extent word names body space a writer frees right after it
+    /// publishes a replacement, and writers run beside this walk under the
+    /// shard's read lock. Such a word is re-read from `.val` just before `f`
+    /// sees it, so `f` gets the same word a one-slot read would have given,
+    /// not one sampled up to a chunk earlier. Inline and empty words name no
+    /// body space and come from the chunk.
     pub fn for_each_occupied(
         &self,
         mut f: impl FnMut(ShHeadKey, ShHeadValue) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         let n = self.mphf.n() as u64;
         let dummy = [0u8; SH_HEAD_KEY_LEN];
-        for slot in 0..n {
-            let v = self.read_val(slot)?;
-            if !v.is_empty() {
-                f(dummy, v)?;
+        let cap = usize::try_from(n).unwrap_or(usize::MAX).min(VAL_WALK_WORDS);
+        let mut buf = vec![0u8; cap * 8];
+        let mut slot = 0u64;
+        while slot < n {
+            let m = usize::try_from(n - slot)
+                .unwrap_or(usize::MAX)
+                .min(VAL_WALK_WORDS);
+            let chunk = &mut buf[..m * 8];
+            pread_file_exact(&self.val_file, slot * 8, chunk)
+                .map_err(|e| StoreError::io(val_path(&self.base), e))?;
+            for (i, w) in chunk.as_chunks::<8>().0.iter().enumerate() {
+                let mut v = unpack8(u64::from_le_bytes(*w))?;
+                if matches!(v, ShHeadValue::Slab { .. } | ShHeadValue::Extent { .. }) {
+                    v = self.read_val(slot + i as u64)?;
+                }
+                if !v.is_empty() {
+                    f(dummy, v)?;
+                }
             }
+            slot += m as u64;
         }
         Ok(())
     }
@@ -374,6 +398,10 @@ impl MphfHead {
         unpack8(u64::from_le_bytes(buf))
     }
 }
+
+/// `.val` words read per `pread` in [`MphfHead::for_each_occupied`] (1 MiB).
+#[doc(hidden)]
+pub const VAL_WALK_WORDS: usize = (1 << 20) / 8;
 
 /// Patch a whole `.val` in RAM up to this size. Above it, windowed RMW.
 #[doc(hidden)]

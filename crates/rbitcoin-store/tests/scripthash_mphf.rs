@@ -434,3 +434,74 @@ fn sh_mphf_opens_legacy_footerless_and_rejects_bad_footer() {
         Err(StoreError::Corrupt(m)) if m.contains("tag length")
     ));
 }
+
+#[test]
+fn mphf_walk_crosses_the_val_chunk_boundary() {
+    let dir = tmp("sh-mphf-walk");
+    let base = dir.path.join("l1");
+    let n = (VAL_WALK_WORDS + 1_000) as u32;
+    let k32 = |i: u32| {
+        let mut k = [0u8; SH_HEAD_KEY_LEN];
+        k[0..4].copy_from_slice(&i.to_le_bytes());
+        k[8..12].copy_from_slice(&i.wrapping_mul(0x9e37_79b9).to_le_bytes());
+        k
+    };
+    let recs: Vec<(ShHeadKey, u64)> = (0..n)
+        .map(|i| {
+            let v = if i % 5 == 2 {
+                ShHeadValue::Empty
+            } else {
+                ShHeadValue::inline_one(Fk(u64::from(i) + 1))
+            };
+            (k32(i), pack8(&v).unwrap())
+        })
+        .collect();
+    let h = MphfHead::write_pack8(&base, &recs).unwrap();
+    let mut seen = Vec::new();
+    h.for_each_occupied(|k, v| {
+        assert_eq!(k, [0u8; SH_HEAD_KEY_LEN]);
+        seen.push(v.inline_fks()[0].0);
+        Ok(())
+    })
+    .unwrap();
+    seen.sort_unstable();
+    let want: Vec<u64> = (0..n)
+        .filter(|i| i % 5 != 2)
+        .map(|i| u64::from(i) + 1)
+        .collect();
+    assert_eq!(seen, want);
+}
+
+#[test]
+fn mphf_walk_rereads_slab_words_replaced_mid_chunk() {
+    // Both slots sit in one walk chunk. While `f` handles whichever comes
+    // first, a writer replaces the other slab (and could free the old one).
+    // The walk must hand `f` the replacement, not the word sampled with the
+    // chunk, or it would read body space the writer has released.
+    for replacement in [ShHeadValue::slab(1, 3, 12288), ShHeadValue::Empty] {
+        let dir = tmp("sh-mphf-reread");
+        let base = dir.path.join("00");
+        let a = ShHeadValue::slab(0, 2, 4096);
+        let b = ShHeadValue::slab(0, 2, 8192);
+        let h = MphfHead::write_pack8(
+            &base,
+            &[(key(1), pack8(&a).unwrap()), (key(2), pack8(&b).unwrap())],
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        h.for_each_occupied(|_, v| {
+            if seen.is_empty() {
+                let other = if v == a { key(2) } else { key(1) };
+                assert!(h.update_value(&other, &replacement).unwrap());
+            }
+            seen.push(v);
+            Ok(())
+        })
+        .unwrap();
+        let mut want = vec![seen[0].clone()];
+        if replacement != ShHeadValue::Empty {
+            want.push(replacement.clone());
+        }
+        assert_eq!(seen, want, "replacement {replacement:?}");
+    }
+}
