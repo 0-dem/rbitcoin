@@ -9056,6 +9056,9 @@ fn own_orphans_promote_inline_up_to_cap() {
         .unwrap();
     rt.block_on(async {
         let mut follow = PeerFollowState::new();
+        // The background pass starts before `on_tx` returns. Held out until
+        // each check is done, it cannot admit what the inline pass left.
+        let turn = mp.orphan_turn.lock().await;
         on_tx(&hub, &out_tx, &mut follow, Some(&peer), &mixed_parent)
             .await
             .unwrap();
@@ -9064,6 +9067,7 @@ fn own_orphans_promote_inline_up_to_cap() {
             !mp.contains(&pay_y.compute_txid()),
             "other peer's paying sibling must not run inline"
         );
+        drop(turn);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while !mp.contains(&pay_y.compute_txid()) && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -9073,6 +9077,7 @@ fn own_orphans_promote_inline_up_to_cap() {
             "deferred low-fee co-announced orphan and its paying sibling must both enter"
         );
 
+        let turn = mp.orphan_turn.lock().await;
         on_tx(&hub, &out_tx, &mut follow, Some(&peer), &t_parent)
             .await
             .unwrap();
@@ -9081,6 +9086,7 @@ fn own_orphans_promote_inline_up_to_cap() {
             !mp.contains(&t_child.compute_txid()),
             "untrusted peer must not promote a trusted co-announced orphan inline"
         );
+        drop(turn);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while !mp.contains(&t_child.compute_txid()) && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -9092,6 +9098,7 @@ fn own_orphans_promote_inline_up_to_cap() {
         mp.set_trusted_session(None);
         hub.query.set_trust_peer(false);
 
+        let turn = mp.orphan_turn.lock().await;
         on_tx(&hub, &out_tx, &mut follow, Some(&peer), &cap_parent)
             .await
             .unwrap();
@@ -9107,6 +9114,7 @@ fn own_orphans_promote_inline_up_to_cap() {
             "expected exactly MAX_PACKAGE_COUNT (14 children + 11 grandchildren) inline promotions"
         );
         assert!(mp.orphan_count() > 0, "overflow must stay deferred");
+        drop(turn);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while mp.orphan_count() > 0 && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
