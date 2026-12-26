@@ -293,13 +293,6 @@ impl StrongTxTable {
         ones
     }
 
-    fn store_byte(words: &[AtomicU64], index: usize, value: u8) {
-        let w = &words[index / 8];
-        let shift = (index % 8) * 8;
-        let update = |cur: u64| Some((cur & !(0xffu64 << shift)) | (u64::from(value) << shift));
-        let _ = w.try_update(Ordering::Relaxed, Ordering::Relaxed, update);
-    }
-
     fn copy_bytes_in(words: &[AtomicU64], src: &[u8]) {
         for (i, chunk) in src.chunks(8).enumerate() {
             let mut buf = [0u8; 8];
@@ -330,8 +323,8 @@ impl StrongTxTable {
             if bit >= n {
                 return Some(false);
             }
-            let words = self.table.slots.try_slots((bit / 64) as usize + 1)?;
-            let word = words[(bit / 64) as usize].load(Ordering::Relaxed);
+            let words = self.table.slots.try_slots()?;
+            let word = words.get((bit / 64) as usize)?.load(Ordering::Relaxed);
             Some((word >> (bit % 64)) & 1 == 1)
         }))
     }
@@ -355,13 +348,6 @@ impl StrongTxTable {
     #[doc(hidden)]
     pub fn committed_bytes(&self) -> u64 {
         self.table.slots.committed_bytes()
-    }
-
-    /// Set one live body byte without the sequence counter. Flush tests use
-    /// this to show the persist reads the image the writer would read.
-    #[doc(hidden)]
-    pub fn poke_live_byte(&self, index: usize, value: u8) {
-        Self::store_byte(self.table.slots.slots(Ordering::Acquire), index, value);
     }
 
     pub fn set_strong(
@@ -458,10 +444,12 @@ impl StrongTxTable {
         }
         Ok(seq_read(&self.table.seq, || {
             let n = self.n_bits.load(Ordering::Relaxed);
-            let words = if n == 0 {
-                &[][..]
-            } else {
-                self.table.slots.try_slots(((n - 1) / 64) as usize + 1)?
+            let words = match n {
+                0 => &[][..],
+                _ => {
+                    let words = self.table.slots.try_slots()?;
+                    words.get(..n.div_ceil(64) as usize)?
+                }
             };
             Some(fks.iter().copied().map(|fk| bit_on(words, n, fk)).collect())
         }))
@@ -497,7 +485,8 @@ impl StrongTxTable {
             if end <= start_bit {
                 return Some(0);
             }
-            let words = self.table.slots.try_slots(((end - 1) / 64) as usize + 1)?;
+            let words = self.table.slots.try_slots()?;
+            let words = words.get(..end.div_ceil(64) as usize)?;
             Some(Self::count_word_ones(words, start_bit, end))
         }))
     }
@@ -515,8 +504,8 @@ impl StrongTxTable {
                 return Some(());
             }
             let take = dst.len().min(n - start);
-            let last = start + take - 1;
-            let words = self.table.slots.try_slots(last / 8 + 1)?;
+            let words = self.table.slots.try_slots()?;
+            let words = words.get(..(start + take).div_ceil(8))?;
             copy_bit_bytes(words, start, &mut dst[..take]);
             dst[take..].fill(0);
             Some(())

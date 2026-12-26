@@ -559,13 +559,7 @@ pub fn pread_grouped_peeks(
     // The buffers are read and written below. Only the results outlive `ops`.
     let results: Vec<i32> = ops.into_iter().map(|op| op.result).collect();
     for (g, ((page_off, _, members), result)) in groups.iter().zip(results).enumerate() {
-        if result < 0 {
-            return Err(StoreError::io(
-                body_path,
-                std::io::Error::from_raw_os_error(-result),
-            ));
-        }
-        let got = result as usize;
+        let got = crate::uring_session::cqe_len(result, body_path)?;
         if let [wi] = members.as_slice() {
             let d = &dests[*wi];
             if got < d.len {

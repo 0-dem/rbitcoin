@@ -613,6 +613,8 @@ fn spill_seq_fk_merge_and_chunk_ranges() {
     merge_sorted_unique_fks(&mut only_src, vec![1, 1, 2]);
     assert_eq!(only_src, vec![1, 2]);
 
+    let chunk_ranges =
+        |lo, hi, n| rbitcoin_store::txid_body::chunk_ranges(lo, hi, n).collect::<Vec<_>>();
     assert!(chunk_ranges(5, 4, 10).is_empty());
     assert_eq!(chunk_ranges(5, 5, 10), vec![(5, 5)]);
     assert_eq!(chunk_ranges(1, 10, CLASS_A_CHUNK_FKS), vec![(1, 10)]);

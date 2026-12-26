@@ -19,12 +19,11 @@ use crate::store::Store;
 use crate::tx_table::{
     apply_spent_buf, apply_spent_overrides, span_outs_from_raw, spent_run_end, SpanCreate,
 };
-use crate::txid_body::TxidBody;
+use crate::txid_body::{chunk_ranges, TxidBody, READ_FKS};
 use crate::uring_session::{self, UringSession};
 use rbitcoin_primitives::Fk;
 use std::fs::File;
 
-const CHUNK: u64 = 65_536;
 const CHUNK_OUTS: u64 = 16_384;
 const SPENT_SLICE: u64 = 4 * 1024 * 1024;
 const MAX_IN_FLIGHT: usize = 64 * 1024 * 1024;
@@ -128,10 +127,8 @@ where
         return Ok(());
     }
     let priv_fd = open_priv(store)?;
-    let mut fk = first;
-    while fk <= last {
+    for (fk, end) in chunk_ranges(first, last, READ_FKS) {
         check_cancel(cancel)?;
-        let end = last.min(fk.saturating_add(CHUNK - 1));
         let locs = load_locs(store, fk, end)?;
         let mut i = 0usize;
         while i < locs.len() {
@@ -150,7 +147,6 @@ where
             }
             i += n;
         }
-        fk = end.saturating_add(1);
     }
     Ok(())
 }
@@ -589,16 +585,7 @@ fn read_exact_pread(
     path: &std::path::Path,
 ) -> Result<(), StoreError> {
     let rc = fd.pread_full(off, buf);
-    if rc < 0 {
-        return Err(StoreError::io(path, std::io::Error::from_raw_os_error(-rc)));
-    }
-    if rc as usize != buf.len() {
-        return Err(StoreError::io(
-            path,
-            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "positional short read"),
-        ));
-    }
-    Ok(())
+    crate::uring_session::require_full_cqe(rc, buf.len(), path)
 }
 
 fn load_locs(store: &Store, first: u64, last: u64) -> Result<Vec<CreateLocPair>, StoreError> {

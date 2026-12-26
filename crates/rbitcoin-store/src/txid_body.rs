@@ -16,6 +16,18 @@ use rbitcoin_primitives::{Fk, TableKind};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// Rows one read of a whole-table walk takes.
+pub(crate) const READ_FKS: u64 = 65_536;
+
+/// `first..=last` as inclusive ranges of `chunk` rows, at least 1. The
+/// last may be short.
+#[doc(hidden)]
+pub fn chunk_ranges(first: u64, last: u64, chunk: u64) -> impl Iterator<Item = (u64, u64)> {
+    (first..=last)
+        .step_by(chunk as usize)
+        .map(move |lo| (lo, lo.saturating_add(chunk - 1).min(last)))
+}
+
 /// Bytes before first txid entry (TableFile header 16 + pad to 32).
 pub const TXID_BODY_HEADER: u64 = 32;
 /// One create identity.
@@ -168,16 +180,7 @@ impl TxidBody {
         }
         let off = Self::entry_offset(id)?;
         let mut buf = [0u8; 32];
-        let rc = crate::bulk_io::pread_single(self.file.read_fd(), off, &mut buf);
-        if rc < 0 {
-            return Err(StoreError::io(
-                self.file.path(),
-                std::io::Error::from_raw_os_error(-rc),
-            ));
-        }
-        if (rc as usize) != 32 {
-            self.file.pread_at(off, &mut buf)?;
-        }
+        self.file.read_bulk(off, &mut buf)?;
         Ok(buf)
     }
 
@@ -193,16 +196,7 @@ impl TxidBody {
         let count = (last - first + 1) as usize;
         let off = Self::entry_offset(first)?;
         let mut blob = vec![0u8; count * 32];
-        let rc = crate::bulk_io::pread_single(self.file.read_fd(), off, &mut blob);
-        if rc < 0 {
-            return Err(StoreError::io(
-                self.file.path(),
-                std::io::Error::from_raw_os_error(-rc),
-            ));
-        }
-        if (rc as usize) != blob.len() {
-            self.file.pread_at(off, &mut blob)?;
-        }
+        self.file.read_bulk(off, &mut blob)?;
         let (rows, _) = blob.as_chunks::<32>();
         Ok(rows.to_vec())
     }

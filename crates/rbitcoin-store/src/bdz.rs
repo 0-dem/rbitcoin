@@ -650,13 +650,11 @@ pub fn pread_exact(
     let mut done = 0usize;
     while done < buf.len() {
         let n = h.pread(offset + done as u64, &mut buf[done..]);
-        if n < 0 {
-            return Err(StoreError::io(path, std::io::Error::from_raw_os_error(-n)));
-        }
+        let n = crate::uring_session::cqe_len(n, path)?;
         if n == 0 {
             return Err(StoreError::Corrupt("bdz mphf: short pread"));
         }
-        done += n as usize;
+        done += n;
     }
     Ok(())
 }
@@ -818,13 +816,7 @@ pub fn stream_g_pages(
                 in_flight = in_flight.saturating_sub(1);
                 let page = page_ids[pi];
                 let need = g_page_need(n_bytes, page);
-                if res < 0 {
-                    return Err(StoreError::io(
-                        path,
-                        std::io::Error::from_raw_os_error(-res),
-                    ));
-                }
-                let mut n = res as usize;
+                let mut n = crate::uring_session::cqe_len(res, path)?;
                 if n < need {
                     load_g_page(file, path, g_off, n_bytes, page, &mut bufs[slot])?;
                     n = need;

@@ -36,6 +36,7 @@
 use crate::durability::Durable as _;
 use crate::error::StoreError;
 use crate::io_handle::IoHandle;
+use crate::uring_session::cqe_len;
 use rbitcoin_primitives::{le_u64, schema_file_openable, TableKind, SCHEMA_VERSION, STORE_MAGIC};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -546,16 +547,14 @@ pub fn handle_pwrite_all(
     let mut done = 0usize;
     while done < bytes.len() {
         let rc = handle.pwrite(offset + done as u64, &bytes[done..]);
-        if rc < 0 {
-            return Err(StoreError::io(path, std::io::Error::from_raw_os_error(-rc)));
-        }
-        if rc == 0 {
+        let n = cqe_len(rc, path)?;
+        if n == 0 {
             return Err(StoreError::io(
                 path,
                 std::io::Error::new(std::io::ErrorKind::WriteZero, "pwrite returned 0"),
             ));
         }
-        done += rc as usize;
+        done += n;
     }
     Ok(())
 }
@@ -576,16 +575,14 @@ pub fn handle_pread_all(
     let mut done = 0usize;
     while done < buf.len() {
         let rc = handle.pread(offset + done as u64, &mut buf[done..]);
-        if rc < 0 {
-            return Err(StoreError::io(path, std::io::Error::from_raw_os_error(-rc)));
-        }
-        if rc == 0 {
+        let n = cqe_len(rc, path)?;
+        if n == 0 {
             return Err(StoreError::io(
                 path,
                 std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "pread short"),
             ));
         }
-        done += rc as usize;
+        done += n;
     }
     Ok(())
 }
@@ -1308,6 +1305,17 @@ impl TableFile {
 
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
         self.pread_at(offset, buf)
+    }
+
+    /// Fill `buf` through the bulk backend. The caller has checked the range
+    /// against its own count. A short completion is read again with
+    /// [`Self::pread_at`], which fails when the file ends early.
+    pub(crate) fn read_bulk(&self, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
+        let rc = crate::bulk_io::pread_single(self.read_fd(), offset, buf);
+        if cqe_len(rc, &self.path)? != buf.len() {
+            self.pread_at(offset, buf)?;
+        }
+        Ok(())
     }
 
     /// Publish bytes below the committed end only when this file has no live

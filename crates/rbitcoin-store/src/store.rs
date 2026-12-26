@@ -7,6 +7,7 @@ use crate::point_table::{self, PointRecord};
 use crate::scripthash::ScriptHashTable;
 use crate::spender_table::SpenderTable;
 use crate::tx_table::{InputRecord, OutputRecord, TxRecord, TxTable};
+use crate::txid_body::{chunk_ranges, READ_FKS};
 use rbitcoin_primitives::{
     schema_file_openable, DisjointBits, Fk, Height, SCHEMA_VERSION, STORE_MAGIC,
 };
@@ -1040,23 +1041,19 @@ impl Store {
         sorted: &[[u8; 32]],
         stop: impl Fn() -> bool,
     ) -> Result<Vec<([u8; 32], Fk)>, StoreError> {
-        const CHUNK: u64 = 65_536;
         debug_assert!(sorted.is_sorted(), "binary_search needs a sorted slice");
         let fence = self.height_fence_snapshot();
         let last = self.txs.count();
-        let mut cur = from_fk.max(1);
         let mut out = Vec::new();
-        while cur <= last {
+        for (cur, end) in chunk_ranges(from_fk.max(1), last, READ_FKS) {
             if stop() {
                 return Err(StoreError::Cancelled("tx.head unsynced scan"));
             }
-            let end = cur.saturating_add(CHUNK - 1).min(last);
             for (fk, txid) in (cur..=end).zip(self.txs.body_txid_range(cur, end)?) {
                 if sorted.binary_search(&txid).is_ok() && fence.height_of(Fk(fk)).is_some() {
                     out.push((txid, Fk(fk)));
                 }
             }
-            cur = end + 1;
         }
         Ok(out)
     }
