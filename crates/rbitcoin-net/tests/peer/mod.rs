@@ -2798,8 +2798,32 @@ async fn full_getdata_of_a_relayed_block_waits_for_its_verdict() {
         .expect("the verdict answers the getdata");
         assert_eq!(reply.unwrap(), want);
         assert_eq!(rx.try_recv().is_ok(), want == FullBlockReply::Queued);
+        let mut follow = PeerFollowState::new();
+        follow.cmpct_version = 2;
+        let compact = serve_getdata_compact(&hub, &mut follow, &hash)
+            .await
+            .unwrap();
+        assert_eq!(
+            matches!(compact, CompactServe::Cmpct(_)),
+            want == FullBlockReply::Queued,
+            "compact getdata follows the same verdict"
+        );
     }
     assert_eq!(hub.tip_hash(), Some(good.block_hash()));
+
+    // A second relay of the settled sibling that ends without an accept does
+    // not leave a getdata waiting.
+    let (again, hash) = (Arc::clone(&hub), sibling.block_hash());
+    rbitcoin_net::off_pool(move || {
+        let gen = again.cache.stage_servable(sibling);
+        again.cache.release_servable(&hash, gen);
+    })
+    .await;
+    assert!(hub.cache.has_servable(&hash));
+    let (tx, _rx) = peer_out_channel();
+    let reply = serve_getdata_full_block(&hub, &tx, &hash, true);
+    let reply = tokio::time::timeout(Duration::from_secs(5), reply).await;
+    assert_eq!(reply.expect("no wait").unwrap(), FullBlockReply::NotFound);
 }
 
 /// An invalid block beside the tip is held unvalidated until a child makes
@@ -11053,7 +11077,8 @@ fn hb_announce_stays_servable_when_the_parent_is_invalid() {
 
 /// The lost compact block is still the requested transactions while it is
 /// near the tip. Once the winning chain is more than ten blocks past its
-/// height, `getblocktxn` and compact `getdata` are the full block.
+/// height, `getblocktxn` and compact `getdata` would be the full block, which
+/// is not sent for a block that was never validated.
 #[test]
 fn hb_announce_ages_out_of_the_compact_window() {
     let f = HbAnnounceFixture::open("hb-announce-ages", 0);
@@ -11081,7 +11106,7 @@ fn hb_announce_ages_out_of_the_compact_window() {
         f.getblocktxn(hash),
         Some(GetBlockTxnServe::Txns(_))
     ));
-    assert!(matches!(f.compact_serve(hash), CompactServe::Full(_)));
+    assert!(matches!(f.compact_serve(hash), CompactServe::Missing));
     while f.hub.tip_height().unwrap() < MAX_GETBLOCKTXN_DEPTH + 1 {
         f.hub.accept_block(hb_tip_child(&f.hub)).unwrap();
     }
@@ -11093,17 +11118,15 @@ fn hb_announce_ages_out_of_the_compact_window() {
     f.hub.accept_block(hb_tip_child(&f.hub)).unwrap();
     assert_eq!(f.hub.tip_height().unwrap(), 12);
     assert!(!f.hub.has_block(&hash));
-    assert!(matches!(
-        f.getblocktxn(hash),
-        Some(GetBlockTxnServe::Block(_))
-    ));
-    assert!(matches!(f.compact_serve(hash), CompactServe::Full(_)));
+    // It lost to the sibling, so its scripts were never checked.
+    assert!(f.getblocktxn(hash).is_none(), "not sent in full");
+    assert!(matches!(f.compact_serve(hash), CompactServe::Missing));
 }
 
 /// A one-block reorg disconnects the announced block's parent. The served
 /// height is still two (confirmed genesis plus two steps). That stays a
 /// transaction reply at tip 11 and tip 12, where height 0 and height 1
-/// would already be the full block, and becomes the full block at tip 13.
+/// would already be past the depth, and gets no reply at tip 13.
 #[test]
 fn hb_announce_ages_after_its_parent_is_disconnected() {
     let f = HbAnnounceFixture::open("hb-announce-reorg-age", 1);
@@ -11153,10 +11176,7 @@ fn hb_announce_ages_after_its_parent_is_disconnected() {
     ));
     f.hub.accept_block(hb_tip_child(&f.hub)).unwrap();
     assert_eq!(f.hub.tip_height().unwrap(), 13);
-    assert!(matches!(
-        f.getblocktxn_at(hash, 13),
-        Some(GetBlockTxnServe::Block(_))
-    ));
+    assert!(f.getblocktxn_at(hash, 13).is_none(), "not sent in full");
 }
 
 /// The confirmed ancestor of this side body is past the walk cap, and the
@@ -13551,10 +13571,15 @@ mod peer_session_pins {
             .enable_all()
             .build()
             .unwrap();
+        let t0 = std::time::Instant::now();
         let served = rt
             .block_on(serve_getdata_full_block(&hub, &tx, &hash, false))
             .expect("serve");
         assert_eq!(served, FullBlockReply::Withheld);
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "no verdict to wait for"
+        );
     }
 
     fn open_pool(

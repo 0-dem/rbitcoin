@@ -5843,11 +5843,11 @@ async fn validated_body_gate(
             // Read before the body: a connect adds the body, then unstages.
             let waits = cache.awaits_verdict(&hash);
             let have = body_is_validated(&cache, &query, &hash);
-            let gate = match body_gate(&cache, &query, &hash) {
-                BodyGate::Read if !have => BodyGate::Absent,
-                gate => gate,
+            let (waits, gate) = match body_gate(&cache, &query, &hash) {
+                BodyGate::Read if !have => (waits, BodyGate::Absent),
+                gate => (false, gate),
             };
-            (waits && !have, gate, compact_hash_unknown(&query, &hash))
+            (waits, gate, compact_hash_unknown(&query, &hash))
         })
         .await
         .map_err(|_| NetError::Protocol("serve gate join failed"))?;
@@ -5951,9 +5951,16 @@ pub fn compact_serve_outcome(
     if !within_relay_window(query, &block) {
         return Ok(CompactServe::Missing);
     }
+    let full = |block| {
+        if body_is_validated(cache, query, hash) {
+            CompactServe::Full(block)
+        } else {
+            CompactServe::Missing
+        }
+    };
     let block_h = served_block_height(query, &block);
     if block_h.is_some_and(|h| tip_h.saturating_sub(h) > MAX_CMPCTBLOCK_DEPTH) {
-        return Ok(CompactServe::Full(block));
+        return Ok(full(block));
     }
     let ids = crate::compact::short_id_hashes(&block, ver);
     match crate::compact::header_and_short_ids(&block, &ids, rand_nonce(), ver, &pref) {
@@ -5964,7 +5971,7 @@ pub fn compact_serve_outcome(
             );
             Ok(CompactServe::Cmpct(hsi))
         }
-        None => Ok(CompactServe::Full(block)),
+        None => Ok(full(block)),
     }
 }
 
@@ -6331,7 +6338,9 @@ pub fn getblocktxn_reply(
     }
     let block_h = served_block_height(query, &block);
     if block_h.is_some_and(|h| tip_h.saturating_sub(h) > MAX_GETBLOCKTXN_DEPTH) {
-        return Ok(Some(GetBlockTxnServe::Block(block)));
+        // A staged body is sent by transaction only: a requester drops the
+        // sender of an invalid full block.
+        return Ok(body_is_validated(cache, query, &hash).then_some(GetBlockTxnServe::Block(block)));
     }
     let transactions = txs_request
         .indexes

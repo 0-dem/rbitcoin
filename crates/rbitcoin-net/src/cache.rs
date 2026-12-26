@@ -204,7 +204,8 @@ impl BlockCache {
         self.verdicts.notify_waiters();
     }
 
-    /// Resolves at the next verdict on any staged body, counted from this call.
+    /// Resolves at the next verdict on any staged body, counted from this
+    /// call: `notify_waiters` reaches a `Notified` that was never polled.
     pub(crate) fn next_verdict(&self) -> tokio::sync::futures::Notified<'_> {
         self.verdicts.notified()
     }
@@ -232,6 +233,8 @@ impl BlockCache {
         let last = match g.servable.get_mut(hash) {
             Some(s) if s.gen == gen => {
                 s.owners -= 1;
+                // The releasing owner's accept has ended, or never ran.
+                s.settled = true;
                 s.owners == 0
             }
             _ => false,
