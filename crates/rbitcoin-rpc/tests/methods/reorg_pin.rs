@@ -875,12 +875,49 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
         "{after_settle_bump}"
     );
 
+    // Electrum and Esplora reads gave up on this hold. A coin read still
+    // waits for it, and for the hold that follows without a gap.
     mp.set_settle_wait_max(std::time::Duration::ZERO);
+    std::thread::scope(|scope| {
+        let hold = mp.template_hold();
+        assert_eq!(rbitcoin_net::pool_settle(Some(mp)) % 2, 1);
+        let rpc = scope.spawn(|| dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]));
+        let rest = scope.spawn(|| {
+            rest_text(
+                ctx,
+                &format!("/rest/getutxos/checkmempool/{cb_c}-0.json"),
+                "",
+            )
+        });
+        let t0 = std::time::Instant::now();
+        while mp.settle_waiters() < 2 && t0.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        assert_eq!(mp.settle_waiters(), 2, "both coin reads wait");
+        mp.settle_next_hold_unseen();
+        // Giving up on the second hold wakes every waiting read.
+        assert_eq!(rbitcoin_net::pool_settle(Some(mp)) % 2, 1);
+        drop(hold);
+        let coin = rpc.join().unwrap().unwrap();
+        assert_eq!(coin["bestblock"], json!(hash_c), "{coin}");
+        let (st, body) = rest.join().unwrap();
+        assert_eq!(st, StatusCode::OK, "{body}");
+    });
+    mp.set_settle_wait_max(rbitcoin_net::SETTLE_WAIT_MAX);
+
+    mp.set_coin_settle_wait_max(std::time::Duration::ZERO);
     {
         let _hold = mp.template_hold();
         assert_utxo_busy_rpc_and_rest(ctx, cb_c, "chain view moved");
+        // A coin read that ran out does not give up for the other reads.
+        let max = std::time::Duration::from_millis(50);
+        mp.set_settle_wait_max(max);
+        let t0 = std::time::Instant::now();
+        assert_eq!(rbitcoin_net::pool_settle(Some(mp)) % 2, 1);
+        assert!(t0.elapsed() >= max, "the read waits its own bound");
+        mp.set_settle_wait_max(rbitcoin_net::SETTLE_WAIT_MAX);
     }
-    mp.set_settle_wait_max(rbitcoin_net::SETTLE_WAIT_MAX);
+    mp.set_coin_settle_wait_max(rbitcoin_net::COIN_SETTLE_WAIT_MAX);
     let after_hold = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]).unwrap();
     assert_eq!(after_hold["bestblock"], json!(hash_c), "{after_hold}");
 }

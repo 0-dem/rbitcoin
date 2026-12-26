@@ -2498,6 +2498,10 @@ pub(crate) fn failed_in_scripts(e: &AcceptError) -> bool {
 /// to settle before it answers "chain view moved".
 pub const SETTLE_WAIT_MAX: Duration = Duration::from_secs(5);
 
+/// The same bound for `gettxout` and REST `getutxos`. Core answers them once
+/// the reorg is done, and LND stops on an error.
+pub const COIN_SETTLE_WAIT_MAX: Duration = Duration::from_secs(600);
+
 /// The API settle generation and the wake for reads waiting on it. It is
 /// odd while at least one holder is in: a full [`TemplateHold`] or an open
 /// [`SettleWindow`]. Holders nest, so a window inside a reorg's hold leaves
@@ -2510,6 +2514,7 @@ pub struct SettleGate {
     wake: Mutex<u32>,
     settled: std::sync::Condvar,
     wait_max: Mutex<Duration>,
+    coin_wait_max: Mutex<Duration>,
     /// The held generation a read last gave up on. Later reads during that
     /// same hold do not wait again, so a loop of reads, or a crowd of them,
     /// waits one bound per hold, not one per read.
@@ -2525,6 +2530,7 @@ impl SettleGate {
             wake: Mutex::new(0),
             settled: std::sync::Condvar::new(),
             wait_max: Mutex::new(SETTLE_WAIT_MAX),
+            coin_wait_max: Mutex::new(COIN_SETTLE_WAIT_MAX),
             gave_up_on: AtomicU64::new(0),
             waiting: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -2559,8 +2565,13 @@ impl SettleGate {
         Instant::now()
     }
 
-    fn wait_max(&self) -> Duration {
-        *self.wait_max.lock().unwrap_or_else(|e| e.into_inner())
+    fn wait_max(&self, coins: bool) -> Duration {
+        let max = if coins {
+            &self.coin_wait_max
+        } else {
+            &self.wait_max
+        };
+        *max.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// End the hold that is out and start the next one under the same lock,
@@ -2575,34 +2586,40 @@ impl SettleGate {
     /// An even generation, waiting for a hold to end. Returns the odd one
     /// after `wait_max`, which [`require_settled`] refuses. On a reactor
     /// thread, or during a hold a read already gave up on, it does not wait.
-    fn wait_even(&self) -> u64 {
+    ///
+    /// A coin read passes when it began. Its longer bound runs from there,
+    /// and it neither sets nor follows the marker of the other reads.
+    fn wait_even(&self, coins_since: Option<Instant>) -> u64 {
         let gen = self.gen();
         if gen.is_multiple_of(2) {
             return gen;
         }
         let start = gen;
-        if self.gave_up_on.load(Ordering::SeqCst) == gen {
+        let coins = coins_since.is_some();
+        let given_up = |gen| !coins && self.gave_up_on.load(Ordering::SeqCst) == gen;
+        if given_up(gen) {
             return gen;
         }
         if crate::reactor::on_tokio_worker() && !crate::reactor::in_blocking_region() {
             return gen;
         }
         let t0 = Instant::now();
+        let since = coins_since.unwrap_or(t0);
         let mut wake = self.wake.lock().unwrap_or_else(|e| e.into_inner());
         self.waiting.fetch_add(1, Ordering::SeqCst);
         // The bound is read on every wake, so a test that changes it moves
         // the deadline of a read that is already waiting.
         let (gen, max) = loop {
-            let max = self.wait_max();
+            let max = self.wait_max(coins);
             let gen = self.gen();
-            let left = max.saturating_sub(t0.elapsed());
+            let left = max.saturating_sub(since.elapsed());
             if gen.is_multiple_of(2) {
                 break (gen, max);
             }
             if left.is_zero() {
                 break (gen, max);
             }
-            if self.gave_up_on.load(Ordering::SeqCst) == gen {
+            if given_up(gen) {
                 break (gen, max);
             }
             wake = self
@@ -2617,7 +2634,7 @@ impl SettleGate {
         // still wait their bound. The marker is written under `wake`, which
         // every generation change takes, so `gen` is still the current hold
         // and a late read cannot overwrite a newer hold's marker.
-        let gave_up = gen == start && self.gave_up_on.swap(gen, Ordering::SeqCst) != gen;
+        let gave_up = !coins && gen == start && self.gave_up_on.swap(gen, Ordering::SeqCst) != gen;
         if gave_up {
             // Reads parked before this give-up stop waiting now too.
             self.settled.notify_all();
@@ -2759,7 +2776,14 @@ pub static SETTLE_WAITS: SettleWaitMeter = SettleWaitMeter::new();
 /// this waits for it to end, up to [`SETTLE_WAIT_MAX`]. It blocks, so call it
 /// off the reactor, and before any pin or mempool lock. 0 without a mempool.
 pub fn pool_settle(mempool: Option<&MempoolHub>) -> u64 {
-    mempool.map_or(0, |m| m.pool_settle.wait_even())
+    mempool.map_or(0, |m| m.pool_settle.wait_even(None))
+}
+
+/// [`pool_settle`] for a coin read that began at `since`. It waits for the
+/// chain to settle up to [`COIN_SETTLE_WAIT_MAX`] from there, also during a
+/// hold that other reads gave up on.
+pub fn pool_settle_for_coins(mempool: &MempoolHub, since: Instant) -> u64 {
+    mempool.pool_settle.wait_even(Some(since))
 }
 
 /// Refuse to call a tx gone, or a coin unspent, while the chain tip may be
@@ -8997,11 +9021,19 @@ impl MempoolHub {
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn set_settle_wait_max(&self, max: Duration) {
-        *self
-            .pool_settle
-            .wait_max
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = max;
+        self.set_wait_max(&self.pool_settle.wait_max, max);
+    }
+
+    /// [`Self::set_settle_wait_max`] for [`pool_settle_for_coins`].
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_coin_settle_wait_max(&self, max: Duration) {
+        self.set_wait_max(&self.pool_settle.coin_wait_max, max);
+    }
+
+    #[cfg(debug_assertions)]
+    fn set_wait_max(&self, bound: &Mutex<Duration>, max: Duration) {
+        *bound.lock().unwrap_or_else(|e| e.into_inner()) = max;
         // Reads already waiting take the new bound now.
         let _wake = self
             .pool_settle
