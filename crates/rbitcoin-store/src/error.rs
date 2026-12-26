@@ -31,6 +31,9 @@ pub enum StoreError {
     Stale(&'static str),
     /// Request refused (DoS cap) — not on-disk corruption.
     Rejected(&'static str),
+    /// An earlier write to this file failed. It refuses writes until the store
+    /// is reopened — not on-disk corruption.
+    NeedsReopen,
     /// Unpaged scripthash join over `--max-sh-creates` (DoS cap) — not on-disk corruption.
     ShCreatesCap {
         creates: u32,
@@ -71,6 +74,12 @@ impl StoreError {
             StoreError::Io { source, .. } => source,
             other => io::Error::other(other.to_string()),
         }
+    }
+
+    /// The disk failed, or a file waits for a reopen because it did. A chain
+    /// write that gets this cannot go on in this process.
+    pub fn is_disk_failure(&self) -> bool {
+        matches!(self, StoreError::Io { .. } | StoreError::NeedsReopen)
     }
 
     /// Ring in-flight cap — not on-disk corruption. Do not WARN as `corrupt record`.
@@ -115,6 +124,9 @@ impl fmt::Display for StoreError {
             StoreError::Layout(m) => write!(f, "{m}"),
             StoreError::Stale(m) => write!(f, "{m}"),
             StoreError::Rejected(m) => f.write_str(m),
+            StoreError::NeedsReopen => {
+                f.write_str("an earlier append to this file failed; reopen the store")
+            }
             StoreError::ShCreatesCap { creates, cap } => write!(
                 f,
                 "scripthash join exceeds --max-sh-creates ({creates} creates, cap {cap})"

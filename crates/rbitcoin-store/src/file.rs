@@ -959,9 +959,7 @@ impl TableFile {
 
     pub(crate) fn refuse_if_poisoned(&self) -> Result<(), StoreError> {
         if self.poisoned() {
-            return Err(StoreError::Rejected(
-                "an earlier append to this file failed; reopen the store",
-            ));
+            return Err(StoreError::NeedsReopen);
         }
         Ok(())
     }

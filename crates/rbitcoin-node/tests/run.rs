@@ -2339,6 +2339,54 @@ fn a_failed_store_flush_at_exit_is_the_exit_error() {
     assert!(shutdown.result().is_err(), "a failed store flush exited 0");
 }
 
+/// A full disk at tip connect stops the process with the write error, as Core
+/// does. The file refuses writes until it is reopened, so a node that stayed
+/// up would serve the old tip for good. Freed space and a restart follow the
+/// chain again (#2915).
+#[test]
+fn a_full_disk_at_tip_connect_is_the_exit_error() {
+    for table in ["header", "tx"] {
+        let dir = scratch(&format!("disk-full-{table}"));
+        let q = Query::open_or_create_tiny(dir.path()).unwrap();
+        let hub = rbitcoin_net::testutil::regtest_hub(q);
+        hub.confirm_empty_regtest(1).unwrap();
+        let shutdown = Shutdown::new();
+        stop_on_store_fault(&hub, &shutdown);
+
+        let block = rbitcoin_consensus::mine_empty_regtest(
+            hub.tip_hash().unwrap(),
+            hub.tip_header().unwrap().time + 1,
+            2,
+        );
+        let file = match table {
+            "header" => &hub.query.store().headers.body,
+            _ => &hub.query.store().txs.body.body,
+        };
+        // No room past the bytes in use.
+        let used = file.logical_len();
+        file.release_to_len(used).unwrap();
+        rbitcoin_store::io_handle::arm_fallocate_limit(file.write_handle(), used, false);
+        let armed = rbitcoin_store::io_handle::FaultGuard::handle(file.write_handle());
+        let err = hub.accept_received_block(block.clone()).unwrap_err();
+        assert!(err.is_local_fault(), "{table}: {err}");
+        assert!(!hub.is_block_invalid(&block.block_hash()));
+        assert!(shutdown.requested(), "{table}: the node keeps running");
+
+        // The shutdown flush ends, and does not replace the first error.
+        flush_store_for_exit(&hub, &shutdown);
+        let exit = shutdown.result().unwrap_err().to_string();
+        assert!(exit.contains("os error 28"), "{table}: {exit}");
+        assert!(exit.contains(&file.path().display().to_string()), "{exit}");
+        drop(armed);
+        drop(hub);
+
+        let q = Query::open_or_create_tiny(dir.path()).unwrap();
+        let hub = rbitcoin_net::testutil::regtest_hub(q);
+        hub.accept_received_block(block.clone()).unwrap();
+        assert_eq!(hub.tip_hash(), Some(block.block_hash()), "{table}");
+    }
+}
+
 /// A pack-marked head whose inclusion floor is behind the tip must not open
 /// Electrum. Tip follow still starts so write-behind can catch up.
 #[test]

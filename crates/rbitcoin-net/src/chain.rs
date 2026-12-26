@@ -830,7 +830,12 @@ impl Drop for ScriptPhaseGuard<'_> {
 
 /// Confirm error → peer-visible error. Shared by the pair's result and a
 /// failed candidate's verdict, so both log the same way.
-fn connect_error_to_net(e: rbitcoin_query::ConfirmError, hash: BlockHash, height: u32) -> NetError {
+fn connect_error_to_net(
+    hub: &ChainHub,
+    e: rbitcoin_query::ConfirmError,
+    hash: BlockHash,
+    height: u32,
+) -> NetError {
     match e {
         e if e.is_cancelled() => NetError::Cancelled,
         rbitcoin_query::ConfirmError::Rules(rbitcoin_consensus::ConsensusError::Internal(m)) => {
@@ -851,7 +856,7 @@ fn connect_error_to_net(e: rbitcoin_query::ConfirmError, hash: BlockHash, height
         }
         rbitcoin_query::ConfirmError::Store(se) => {
             rbitcoin_log::warn!("tip connect {hash} @ {height}: store fault: {se}");
-            NetError::store(se)
+            hub.chain_write_error(se)
         }
     }
 }
@@ -1167,6 +1172,9 @@ pub enum SeqsigwitRestoreAdmit {
     Full,
 }
 
+/// See [`ChainHub::set_on_disk_failure`].
+struct DiskFailureHook(Box<dyn Fn(rbitcoin_store::StoreError) + Send + Sync>);
+
 /// Thread-safe chain façade used by peer sessions.
 pub struct ChainHub {
     pub query: Arc<Query>,
@@ -1180,6 +1188,8 @@ pub struct ChainHub {
     /// Set once shutdown begins draining tip accepts or flushes the store so no
     /// queued or late connect mutates the chain after the final checkpoint.
     shutdown_closed: AtomicBool,
+    /// Told of a disk failure under a chain write. The node stops on it.
+    on_disk_failure: std::sync::OnceLock<DiskFailureHook>,
     /// Debug-only counter of `lock_connect_with_contention_note` calls that
     /// found `connect_lock` held (used by contention tests).
     #[cfg(all(debug_assertions, feature = "testutil"))]
@@ -1459,6 +1469,7 @@ impl ChainHub {
             tip_tx,
             connect_lock: std::sync::Mutex::new(()),
             shutdown_closed: AtomicBool::new(false),
+            on_disk_failure: std::sync::OnceLock::new(),
             #[cfg(all(debug_assertions, feature = "testutil"))]
             connect_lock_waiters: std::sync::atomic::AtomicU64::new(0),
             generate_lock: tokio::sync::Mutex::new(()),
@@ -2284,6 +2295,28 @@ impl ChainHub {
         Ok(guard)
     }
 
+    /// Call `hook` with the error when a chain write meets a disk failure
+    /// ([`rbitcoin_store::StoreError::is_disk_failure`]). Set once.
+    pub fn set_on_disk_failure(
+        &self,
+        hook: impl Fn(rbitcoin_store::StoreError) + Send + Sync + 'static,
+    ) {
+        let _ = self.on_disk_failure.set(DiskFailureHook(Box::new(hook)));
+    }
+
+    /// The error of a failed header append, connect or disconnect. A disk
+    /// failure goes to [`Self::set_on_disk_failure`]'s hook first: the file
+    /// may refuse every later write, so the tip would stay where it is.
+    fn chain_write_error(&self, e: rbitcoin_store::StoreError) -> NetError {
+        let net = NetError::store(&e);
+        if e.is_disk_failure() {
+            if let Some(hook) = self.on_disk_failure.get() {
+                (hook.0)(e);
+            }
+        }
+        net
+    }
+
     fn lock_connect_with_contention_note(&self) -> std::sync::MutexGuard<'_, ()> {
         #[cfg(all(debug_assertions, feature = "testutil"))]
         {
@@ -2994,7 +3027,10 @@ impl ChainHub {
     pub fn ensure_header_fk(&self, header: &Header) -> Result<Fk, NetError> {
         let prev_fk = self.header_sync_prev_fk(header, &HashMap::new())?;
         let rec = header_to_record(prev_fk, header, header.block_hash().to_byte_array());
-        let fk = self.query.ensure_header(&rec).map_err(NetError::store)?;
+        let fk = self
+            .query
+            .ensure_header(&rec)
+            .map_err(|e| self.chain_write_error(e))?;
         self.note_header_tip(header);
         Ok(fk)
     }
@@ -3064,7 +3100,10 @@ impl ChainHub {
         }
         if !recs.is_empty() {
             let only: Vec<_> = recs.iter().map(|(_, r)| r.clone()).collect();
-            let got = self.query.ensure_headers(&only).map_err(NetError::store)?;
+            let got = self
+                .query
+                .ensure_headers(&only)
+                .map_err(|e| self.chain_write_error(e))?;
             for ((i, _), fk) in recs.iter().zip(got) {
                 out[*i] = fk;
             }
@@ -5051,7 +5090,7 @@ impl ChainHub {
             while self.query.tip_height().is_some() {
                 self.query
                     .disconnect_tip_in_commit()
-                    .map_err(NetError::store)?;
+                    .map_err(|e| self.chain_write_error(e))?;
             }
             self.cache.clear();
             return Ok(());
@@ -6159,11 +6198,11 @@ impl ChainHub {
                 // not marked with its sibling's verdict.
                 if let Some((other_error, other_hash)) = f.other {
                     let h = bitcoin::BlockHash::from_byte_array(other_hash);
-                    let net = connect_error_to_net(other_error, h, height);
+                    let net = connect_error_to_net(self, other_error, h, height);
                     self.remember_failed_accept(h, &net);
                 }
                 let h = bitcoin::BlockHash::from_byte_array(f.hash);
-                let net = connect_error_to_net(f.error, h, height);
+                let net = connect_error_to_net(self, f.error, h, height);
                 self.remember_failed_accept(h, &net);
                 return Err(net);
             }
@@ -6174,7 +6213,7 @@ impl ChainHub {
         // verdict for that hash, not for the preferred one.
         if let Some(loser_error) = run.loser_error {
             let loser = bitcoin::BlockHash::from_byte_array(run.loser);
-            let net = connect_error_to_net(loser_error, loser, height);
+            let net = connect_error_to_net(self, loser_error, loser, height);
             self.remember_failed_accept(loser, &net);
         }
         if winner == 1 {
@@ -6351,7 +6390,7 @@ impl ChainHub {
             if let Some(mp) = &mp {
                 mp.truncate_fee_history(now);
             }
-            res.map_err(NetError::store)?;
+            res.map_err(|e| self.chain_write_error(e))?;
         }
         if let Some(mp) = mp {
             mp.clear_recent_confirmed();

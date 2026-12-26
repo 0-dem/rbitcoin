@@ -187,7 +187,9 @@ impl TipFault {
             StoreError::Corrupt(m) if !StoreError::is_uring_session_fault_msg(m) => {
                 TipFault::Bad(reason)
             }
-            StoreError::NotFound | StoreError::Rejected(_) => TipFault::Bad(reason),
+            StoreError::NotFound | StoreError::Rejected(_) | StoreError::NeedsReopen => {
+                TipFault::Bad(reason)
+            }
             other => TipFault::Read(other),
         }
     }

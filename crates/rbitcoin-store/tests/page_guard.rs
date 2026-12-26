@@ -792,7 +792,7 @@ fn a_failed_append_poisons_its_group_until_reopen() {
             group(&a, &b),
         ] {
             match refused {
-                Err(StoreError::Rejected(m)) => assert!(m.contains("reopen"), "{m}"),
+                Err(StoreError::NeedsReopen) => {}
                 other => panic!("a write after a failed append: {other:?}"),
             }
         }
