@@ -2059,8 +2059,9 @@ pub struct MempoolHub {
     /// their script work cannot fill the pool block validation shares.
     api_script_lane: Arc<tokio::sync::Semaphore>,
     /// One orphan's admit under [`OrphanTurn::Shared`]. Fair, so the trees of
-    /// several parents alternate.
-    orphan_turn: tokio::sync::Mutex<()>,
+    /// several parents alternate. A test holds it to keep that pass out.
+    #[doc(hidden)]
+    pub orphan_turn: tokio::sync::Mutex<()>,
     /// Own feerates (sat/kvB) of the 64 newest confirmed entries, for the N=1 floor.
     pub confirm_feerate_memory: Mutex<std::collections::VecDeque<u64>>,
     /// Per-block vsize-weighted p10 hurdle, bounded by txstat body bytes.
