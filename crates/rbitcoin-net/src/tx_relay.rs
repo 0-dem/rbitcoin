@@ -1083,6 +1083,10 @@ pub const MAX_PARENTS_PER_PARK: usize = 100;
 /// Most released INV rows one session tick reads. A long log resumes from
 /// the session's cursor on the next tick.
 pub const RELEASED_INV_SCAN_MAX: usize = 1024;
+/// Most dead backlog or released-log rows one `drain_inv_backlog` call drops
+/// per direction.
+#[doc(hidden)]
+pub const INV_DEAD_CLEANUP_MAX: usize = 2_048;
 /// Hard bound on one direction's released log. A live tx at the front would
 /// otherwise keep every later dead row until it leaves the pool.
 pub const RELEASED_INV_LOG_CAP: usize = 100_000;
@@ -2884,13 +2888,16 @@ impl MempoolHub {
         }))
     }
 
-    /// Refill both buckets and release the wtxids the tokens cover. A dead
-    /// backlog entry is dropped without spending a token.
+    /// Refill both buckets and release the wtxids the tokens cover. Dead
+    /// backlog and released-log front entries are dropped without spending
+    /// tokens, capped at [`INV_DEAD_CLEANUP_MAX`] per direction per call.
+    /// Acquires the mempool read lock at most once per call.
     pub fn drain_inv_backlog(&self, now_ms: u64) {
         let mut g = self.inv_buckets.lock().unwrap();
         let g = &mut *g;
         g.inbound.refill(now_ms);
         g.outbound.refill(now_ms);
+        let mp = self.inner.try_read().ok();
         let mut next = g.next_release;
         for dir in [InvDirection::Inbound, InvDirection::Outbound] {
             let (bucket, log) = match dir {
@@ -2904,14 +2911,19 @@ impl MempoolHub {
                 bucket.shrink_if_idle();
                 continue;
             }
+            let Some(mp) = mp.as_deref() else {
+                bucket.shrink_if_idle();
+                continue;
+            };
+            let mut dead_dropped = 0usize;
             while let Some(&(w, size)) = bucket.backlog.front() {
-                let txid = match self.try_live_txid(&w) {
-                    None => break,
-                    Some(None) => {
-                        bucket.dequeue();
-                        continue;
+                let Some(txid) = mp.graph.txid_for_wtxid(&w) else {
+                    bucket.dequeue();
+                    dead_dropped += 1;
+                    if dead_dropped >= INV_DEAD_CLEANUP_MAX {
+                        break;
                     }
-                    Some(Some(txid)) => txid,
+                    continue;
                 };
                 bucket.dequeue();
                 let count_ok = bucket.count.decrement(1.0);
@@ -2926,18 +2938,23 @@ impl MempoolHub {
         }
         g.next_release = next;
         // A released tx that confirmed or was evicted before a slow session
-        // read it is not announced. Drop it from the front so the log stays
-        // bounded by the live pool.
+        // read it is not announced. Drop it from the front (bounded per call)
+        // so the log stays bounded by the live pool.
         for dir in [InvDirection::Inbound, InvDirection::Outbound] {
             let log = match dir {
                 InvDirection::Inbound => &mut g.released_inbound,
                 InvDirection::Outbound => &mut g.released_outbound,
             };
-            while let Some(w) = log.first_key_value().map(|(_, (_, w))| *w) {
-                match self.try_live_txid(&w) {
-                    None | Some(Some(_)) => break,
-                    Some(None) => {
-                        log.pop_first();
+            if let Some(mp) = mp.as_deref() {
+                let mut dead_dropped = 0usize;
+                while let Some(w) = log.first_key_value().map(|(_, (_, w))| *w) {
+                    if mp.graph.txid_for_wtxid(&w).is_some() {
+                        break;
+                    }
+                    log.pop_first();
+                    dead_dropped += 1;
+                    if dead_dropped >= INV_DEAD_CLEANUP_MAX {
+                        break;
                     }
                 }
             }
