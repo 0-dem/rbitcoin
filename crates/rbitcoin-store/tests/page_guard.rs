@@ -13,7 +13,7 @@ use std::path::Path;
 /// `r` is the refusal a latched file returns.
 fn assert_latched<T: std::fmt::Debug>(r: Result<T, StoreError>, why: &str) {
     match r {
-        Err(StoreError::Rejected(msg)) => {
+        Err(StoreError::NeedsReopen(msg)) => {
             assert_eq!(
                 msg, "a guard mark change for this file is not durable",
                 "{why}"
@@ -792,7 +792,7 @@ fn a_failed_append_poisons_its_group_until_reopen() {
             group(&a, &b),
         ] {
             match refused {
-                Err(StoreError::NeedsReopen) => {}
+                Err(StoreError::NeedsReopen(_)) => {}
                 other => panic!("a write after a failed append: {other:?}"),
             }
         }

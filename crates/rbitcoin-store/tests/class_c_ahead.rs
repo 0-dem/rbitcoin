@@ -563,7 +563,7 @@ fn fd_only_header_txs_pair_mark_restore_and_read_refusal() {
         assert!(t.put_range(&write, Fk(1), Fk(5), 3).is_err());
         assert!(matches!(
             t.get_range(Fk(1)),
-            Err(rbitcoin_store::error::StoreError::Rejected(_))
+            Err(rbitcoin_store::error::StoreError::NeedsReopen(_))
         ));
         assert!(t.flush().is_err(), "flush passed over a torn pair");
     }
@@ -635,7 +635,7 @@ fn fd_truncate_refuses_under_armed_mark_and_failed_dir_sync() {
     assert!(t.set(&write, Height(10), Fk(7)).is_err() && class_c_mark(&d1.path).is_file());
     assert!(matches!(
         t.disconnect_tip(&write, Height(4999)),
-        Err(rbitcoin_store::error::StoreError::Rejected(_))
+        Err(rbitcoin_store::error::StoreError::NeedsReopen(_))
     ));
     assert_eq!(t.tip_height(), Some(Height(4999)));
 
@@ -645,7 +645,7 @@ fn fd_truncate_refuses_under_armed_mark_and_failed_dir_sync() {
     assert!(t.set(&write, Height(10), Fk(7)).is_err() && !class_c_mark(&d2.path).exists());
     assert!(matches!(
         t.disconnect_tip(&write, Height(4999)),
-        Err(rbitcoin_store::error::StoreError::Rejected(_))
+        Err(rbitcoin_store::error::StoreError::NeedsReopen(_))
     ));
     assert_eq!(t.tip_height(), Some(Height(4999)));
     assert!(t.set(&write, Height(11), Fk(8)).is_err() && t.flush().is_err());
@@ -751,7 +751,7 @@ fn a_waiting_pair_read_sees_a_failed_fd_pair_write() {
         drop(marks);
         assert!(writer.join().unwrap().is_err());
         match reader.join().unwrap() {
-            Err(rbitcoin_store::error::StoreError::Rejected(_)) => {}
+            Err(rbitcoin_store::error::StoreError::NeedsReopen(_)) => {}
             other => panic!("a waiting read accepted a failed pair write: {other:?}"),
         }
     });

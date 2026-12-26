@@ -592,11 +592,11 @@ fn failed_put_and_truncate_poison_and_keep_old_tip_readable() {
     assert_eq!(t.get_block(Height(0), 1).unwrap(), Some(vec![Some(tweak)]));
     assert!(matches!(
         t.truncate_keep_slots(0),
-        Err(StoreError::NeedsReopen)
+        Err(StoreError::NeedsReopen(_))
     ));
     assert!(matches!(
         t.trim_last_record(1),
-        Err(StoreError::NeedsReopen)
+        Err(StoreError::NeedsReopen(_))
     ));
     assert_eq!(t.get_block(Height(0), 1).unwrap(), Some(vec![Some(tweak)]));
 
@@ -627,7 +627,7 @@ fn failed_put_and_truncate_poison_and_keep_old_tip_readable() {
     assert!(t.truncate_through_tip(None).is_err());
     assert!(matches!(
         t.put_block(t.next_height(), &[None]),
-        Err(StoreError::NeedsReopen)
+        Err(StoreError::NeedsReopen(_))
     ));
 }
 

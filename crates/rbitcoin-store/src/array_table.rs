@@ -1105,7 +1105,7 @@ impl ArrayTable {
         self.refuse_failed_class_c()?;
         let mark = self.store_dir()?.join(page_guard::CLASS_C_MARK);
         if mark.try_exists().map_err(|e| StoreError::io(&mark, e))? {
-            return Err(StoreError::Rejected(
+            return Err(StoreError::NeedsReopen(
                 "an earlier Class C write is still armed; reopen restores it",
             ));
         }
@@ -1117,7 +1117,7 @@ impl ArrayTable {
     /// crash, so the missing file does not prove the mark is gone.
     pub(crate) fn refuse_failed_class_c(&self) -> Result<(), StoreError> {
         if self.class_c_failed.load(Ordering::Acquire) {
-            return Err(StoreError::Rejected(
+            return Err(StoreError::NeedsReopen(
                 "an earlier Class C write failed under its mark; reopen restores it",
             ));
         }

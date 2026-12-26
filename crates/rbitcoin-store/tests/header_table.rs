@@ -286,7 +286,7 @@ fn a_failed_length_flush_refuses_header_puts_until_reopen() {
     );
     let next = sample([0x96; 32]);
     match t.ensure(&next) {
-        Err(StoreError::NeedsReopen) => {}
+        Err(StoreError::NeedsReopen(_)) => {}
         other => panic!("a put after a failed length flush: {other:?}"),
     }
     drop(t);
@@ -379,7 +379,7 @@ fn a_failed_head_insert_refuses_header_puts_until_reopen() {
     let g = sample([0xB2; 32]);
     assert!(t.ensure(&g).is_err(), "the head insert did not fail");
     match t.ensure(&g) {
-        Err(StoreError::NeedsReopen) => {}
+        Err(StoreError::NeedsReopen(_)) => {}
         other => panic!("a retry after a failed head insert: {other:?}"),
     }
     drop(t);

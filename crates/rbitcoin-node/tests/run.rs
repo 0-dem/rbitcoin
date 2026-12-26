@@ -2339,44 +2339,69 @@ fn a_failed_store_flush_at_exit_is_the_exit_error() {
     assert!(shutdown.result().is_err(), "a failed store flush exited 0");
 }
 
-/// A full disk at tip connect stops the process with the write error, as Core
-/// does. The file refuses writes until it is reopened, so a node that stayed
+/// A full disk at tip connect stops the process and logs the file and the OS
+/// error. The file refuses writes until it is reopened, so a node that stayed
 /// up would serve the old tip for good. Freed space and a restart follow the
-/// chain again (#2915).
-#[test]
-fn a_full_disk_at_tip_connect_is_the_exit_error() {
-    for table in ["header", "tx"] {
-        let dir = scratch(&format!("disk-full-{table}"));
+/// chain again (#2915). `refused` is a file that failed under catch-up, which
+/// does not go through the hub: the first tip connect after it stops the node.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_full_disk_at_tip_connect_stops_the_node() {
+    use rbitcoin_store::io_handle::{arm_fail_hwm_pwrites, arm_fallocate_limit, FaultGuard};
+    for (table, logged) in [
+        ("header", "os error 28"),
+        ("tx", "os error 28"),
+        ("tx write", "a Class A header write failed"),
+        ("refused", "reopen"),
+    ] {
+        let dir = scratch(&format!("disk-full-{}", table.replace(' ', "-")));
         let q = Query::open_or_create_tiny(dir.path()).unwrap();
         let hub = rbitcoin_net::testutil::regtest_hub(q);
         hub.confirm_empty_regtest(1).unwrap();
-        let shutdown = Shutdown::new();
+        let shutdown = node_shutdown(&hub.query);
         stop_on_store_fault(&hub, &shutdown);
-
         let block = rbitcoin_consensus::mine_empty_regtest(
             hub.tip_hash().unwrap(),
             hub.tip_header().unwrap().time + 1,
             2,
         );
+
+        let store = hub.query.store();
         let file = match table {
-            "header" => &hub.query.store().headers.body,
-            _ => &hub.query.store().txs.body.body,
+            "header" | "refused" => &store.headers.body,
+            _ => &store.txs.body.body,
         };
-        // No room past the bytes in use.
-        let used = file.logical_len();
-        file.release_to_len(used).unwrap();
-        rbitcoin_store::io_handle::arm_fallocate_limit(file.write_handle(), used, false);
-        let armed = rbitcoin_store::io_handle::FaultGuard::handle(file.write_handle());
-        let err = hub.accept_received_block(block.clone()).unwrap_err();
+        let armed = [file.write_handle(), file.io_handle()].map(FaultGuard::handle);
+        match table {
+            "tx write" => arm_fail_hwm_pwrites(file.io_handle(), 8),
+            "refused" => file.poison(),
+            _ => {
+                // No room past the bytes in use.
+                let used = file.logical_len();
+                file.release_to_len(used).unwrap();
+                arm_fallocate_limit(file.write_handle(), used, false);
+            }
+        }
+        // Logs are captured per thread, so on the thread that connects.
+        let (err, lines) = rbitcoin_net::tip_accept::run_on_tip_accept(|| {
+            capture_logs_during(|| {
+                hub.accept_received_on_lane(block.clone(), false)
+                    .unwrap_err()
+            })
+        });
         assert!(err.is_local_fault(), "{table}: {err}");
         assert!(!hub.is_block_invalid(&block.block_hash()));
         assert!(shutdown.requested(), "{table}: the node keeps running");
+        let errors: Vec<_> = lines
+            .iter()
+            .filter(|(level, _)| *level == rbitcoin_log::Level::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{table}: {errors:?}");
+        assert!(errors[0].1.contains(logged), "{table}: {errors:?}");
 
-        // The shutdown flush ends, and does not replace the first error.
+        // The shutdown flush ends, and the exit stays an error.
         flush_store_for_exit(&hub, &shutdown);
-        let exit = shutdown.result().unwrap_err().to_string();
-        assert!(exit.contains("os error 28"), "{table}: {exit}");
-        assert!(exit.contains(&file.path().display().to_string()), "{exit}");
+        shutdown.result().unwrap_err();
         drop(armed);
         drop(hub);
 

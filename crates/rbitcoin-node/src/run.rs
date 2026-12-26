@@ -2116,8 +2116,11 @@ fn log_settle_waits() {
 #[doc(hidden)]
 pub fn stop_on_store_fault(hub: &rbitcoin_net::ChainHub, shutdown: &Arc<Shutdown>) {
     let shutdown = Arc::clone(shutdown);
+    let logged = AtomicBool::new(false);
     hub.set_on_disk_failure(move |e| {
-        if !shutdown.requested() {
+        // The archive's own hook ([`node_shutdown`]) can have stopped the node
+        // already. It does not know the file, so this line names it.
+        if !logged.swap(true, Ordering::Relaxed) {
             error!("node: a chain write failed, stopping: {e}");
         }
         shutdown.fail(NodeError::Store(e));
