@@ -831,6 +831,9 @@ impl Query {
     }
 
     /// Headers on the best chain after the first matching locator entry, up to `limit` (max 2000).
+    ///
+    /// A reorg can run during the walk. The reply then ends at a missing
+    /// height, or before a header that does not extend the one before it.
     pub fn headers_after_locator(
         &self,
         locator: &[BlockHash],
@@ -847,8 +850,12 @@ impl Query {
             if stop.to_byte_array() == [0u8; 32] {
                 return Ok(Vec::new());
             }
-            return match self.height_of_hash(&stop.to_byte_array())? {
-                Some(h) => Ok(vec![self.wire_header_at_height(h)?]),
+            let Some(h) = self.height_of_hash(&stop.to_byte_array())? else {
+                return Ok(Vec::new());
+            };
+            let at = self.header_at_height(h)?.map(|(_fk, rec)| rec);
+            return match at.filter(|rec| rec.hash == stop.to_byte_array()) {
+                Some(rec) => Ok(vec![self.wire_header_from_record(&rec)?]),
                 None => Ok(Vec::new()),
             };
         }
@@ -861,18 +868,27 @@ impl Query {
         // keeps walking. A normal locator still has an active-chain
         // ancestor; only a locator with no active-chain entry falls back
         // to genesis.
-        let mut start = 1u32;
-        'outer: for loc in locator {
-            if let Some(h) = self.height_of_hash(&loc.to_byte_array())? {
-                start = h.0.saturating_add(1);
-                break 'outer;
+        let mut h = 1u32;
+        // Every header at height 1 extends genesis.
+        let mut prev = None;
+        for loc in locator {
+            if let Some(at) = self.height_of_hash(&loc.to_byte_array())? {
+                h = at.0.saturating_add(1);
+                prev = Some(*loc);
+                break;
             }
         }
         let mut out = Vec::new();
-        let mut h = start;
         while h <= tip.0 && out.len() < limit {
-            let hdr = self.wire_header_at_height(Height(h))?;
+            let Some((_fk, rec)) = self.header_at_height(Height(h))? else {
+                break;
+            };
+            let hdr = self.wire_header_from_record(&rec)?;
+            if prev.is_some_and(|prev| prev != hdr.prev_blockhash) {
+                break;
+            }
             let hash = hdr.block_hash();
+            prev = Some(hash);
             out.push(hdr);
             if hash == stop && stop.to_byte_array() != [0u8; 32] {
                 break;
