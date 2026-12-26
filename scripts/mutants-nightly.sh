@@ -206,8 +206,6 @@ while ((SECONDS < deadline)); do
     deps_ec=$?
     set -e
     record_args+=(--phase2 "$batch-deps.log")
-    # The per-mutant logs go with cm_parent. Keep which test caught it.
-    python3 "$QUEUE_PY" catches --dir "$cm_parent/mutants.out" >>"$OUT/deps-catches.txt"
   fi
   if hit_deadline "$ec" || hit_deadline "$deps_ec"; then
     record_args+=(--cut)
@@ -215,6 +213,10 @@ while ((SECONDS < deadline)); do
   finished="$(python3 "$QUEUE_PY" record --ledger "$LEDGER" --keys "$OUT/keys.tsv" --today "$TODAY" \
     --slice "$slice" --phase1 "$log" "${record_args[@]}" --missed "$OUT/missed.txt")"
   completed_total=$((completed_total + finished))
+  if [[ -f "$batch-deps.log" ]]; then
+    # The per-mutant logs go with cm_parent. Keep which test caught it.
+    python3 "$QUEUE_PY" catches --dir "$cm_parent/mutants.out" >>"$OUT/deps-catches.txt"
+  fi
   if hit_deadline "$ec" || hit_deadline "$deps_ec"; then
     echo "mutants-nightly: budget exhausted after $completed_total mutants"
     break

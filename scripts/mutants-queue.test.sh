@@ -145,6 +145,9 @@ printf '%s\n' "$d2" >"$tmp/one.txt"
 record 2026-01-04 "$tmp/one.txt" "$tmp/p1.log" >/dev/null
 assert_ok "a miss in a crate with no dependents is missed" test "$(row "$d2" 2)" = missed
 assert_ok "and it is listed" grep -qF "$d2" "$tmp/m.txt"
+assert_ok "once the crate gains a dependent, the miss is due" \
+  test "$(python3 "$PY" due --ledger "$tmp/l.tsv" --keys "$tmp/keys.tsv" --today 2026-01-05 \
+    --slice "$tmp/one.txt" --phase1 "$tmp/p1.log")" = "$d2"
 
 # Known misses.
 due_has() { due "$1" | grep -qxF "$two"; }
@@ -226,6 +229,10 @@ assert_ok "each dependent catch names the tests that failed" \
     "$one" 'a::journey, b::other' "$d1" 'no failing test in the log')"
 echo '{"outcomes":[{"scen' >"$tmp/mo/outcomes.json"
 assert_ok "a report killed in the middle of a write does not stop the job" \
+  test "$(python3 "$PY" catches --dir "$tmp/mo")" = "unreadable outcomes.json"
+echo '{"outcomes":[{"scenario":{"Mutant":{}},"summary":"CaughtMutant","log_path":"log/c.log"},
+  {"scenario":{"Mutant":{"name":"n"}},"summary":"CaughtMutant","log_path":"log/gone.log"}]}' >"$tmp/mo/outcomes.json"
+assert_ok "a report in another shape does not stop the job" \
   test "$(python3 "$PY" catches --dir "$tmp/mo")" = "unreadable outcomes.json"
 assert_ok "no outcomes file is no catches" test -z "$(python3 "$PY" catches --dir "$tmp/empty")"
 
@@ -545,6 +552,8 @@ assert_ok "nightly keeps the names of the tests that caught" \
   grep -q 'QUEUE_PY" catches' "$NIGHTLY"
 assert_ok "a batch cut by the deadline is recorded before the job stops" \
   awk '/QUEUE_PY" record/{r=NR} /budget exhausted/{t=NR} END{exit !(r && t && r<t)}' "$NIGHTLY"
+assert_ok "a batch is recorded before the catch report is read" \
+  awk '/QUEUE_PY" record/{r=NR} /QUEUE_PY" catches/{c=NR} END{exit !(r && c && r<c)}' "$NIGHTLY"
 assert_ok "crate run and dependent run are separate cargo mutants commands" \
   python3 -c '
 import pathlib, sys

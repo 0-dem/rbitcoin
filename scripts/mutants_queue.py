@@ -442,7 +442,7 @@ def record(
             settle(row, "caught")
         elif later or not has_dependents:
             settle(row, "missed")
-            row.deps_at = today
+            row.deps_at = today if later else ""
             misses.append(later_line if later == "MISSED" else line)
         else:
             row.status, row.last_run = "unverified", today
@@ -456,18 +456,18 @@ def catches(directory: Path) -> list[str]:
     report = directory / "outcomes.json"
     if not report.is_file():
         return []
-    try:
-        found = json.loads(report.read_text())["outcomes"]
-    except json.JSONDecodeError:
-        # Killed at the deadline while cargo-mutants was rewriting it.
-        return ["unreadable outcomes.json"]
     lines = []
-    for outcome in found:
-        if outcome["summary"] != "CaughtMutant":
-            continue
-        log = (directory / outcome["log_path"]).read_text(errors="replace")
-        tests = ", ".join(FAILED_TEST.findall(log)) or "no failing test in the log"
-        lines.append(f"{outcome['scenario']['Mutant']['name']}\t{tests}")
+    try:
+        for outcome in json.loads(report.read_text())["outcomes"]:
+            if outcome["summary"] != "CaughtMutant":
+                continue
+            log = (directory / outcome["log_path"]).read_text(errors="replace")
+            tests = ", ".join(FAILED_TEST.findall(log)) or "no failing test in the log"
+            lines.append(f"{outcome['scenario']['Mutant']['name']}\t{tests}")
+    except (ValueError, LookupError, TypeError, OSError):
+        # Cut off at the deadline, or another cargo-mutants wrote it. This
+        # report explains a catch. It does not decide one.
+        lines.append("unreadable outcomes.json")
     return lines
 
 
