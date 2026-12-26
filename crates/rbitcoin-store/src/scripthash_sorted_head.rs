@@ -6,7 +6,6 @@
 //! **Main shards** are idx-only (misses pay one 4 KiB data pread). **Sealed
 //! ovf** still writes BF8R so a miss walk can skip the page.
 
-use crate::durability::Durable as _;
 use crate::error::StoreError;
 use crate::fuse8_filter::SealedFuse8;
 use crate::io_handle::IoHandle;
@@ -36,6 +35,13 @@ pub const DATA_HEADER_LEN: u64 = 32;
 pub const IDX_HEADER_LEN: usize = 16;
 #[doc(hidden)]
 pub const IDX_ENT_LEN: usize = SH_HEAD_KEY_LEN + 8;
+/// `BufWriter` capacity for [`SortedHead::write`].
+#[doc(hidden)]
+pub const WRITE_BUF_BYTES: usize = 1 << 20;
+/// Records read per `pread` in [`SortedHead::for_each_occupied`]: 256 data
+/// pages, about 1 MiB.
+#[doc(hidden)]
+pub const WALK_RECS: usize = SH_SORTED_RECS_PER_PAGE * 256;
 
 /// Sealed sorted head file (one shard or one global ovf segment).
 pub struct SortedHead {
@@ -62,6 +68,10 @@ impl SortedHead {
     }
 
     /// Write a sealed sorted head. `recs` must be unique and sorted by key16.
+    ///
+    /// `.idx` and `.fuse8` land first. The data file is streamed into a
+    /// sibling tmp, synced, and renamed over `path` last, so the data name
+    /// appears only with its bytes and both sidecars durable.
     pub fn write(
         path: impl AsRef<Path>,
         recs: &[(ShHeadKey, [u8; SH_HEAD_VALUE_LEN])],
@@ -81,27 +91,27 @@ impl SortedHead {
         header[6..14].copy_from_slice(&count.to_le_bytes());
         header[14..16].copy_from_slice(&(SH_SORTED_RECS_PER_PAGE as u16).to_le_bytes());
 
-        {
-            let mut f = File::create(path).map_err(|e| StoreError::io(path, e))?;
-            f.write_all(&header).map_err(|e| StoreError::io(path, e))?;
-            for (k, v) in recs {
-                f.write_all(k).map_err(|e| StoreError::io(path, e))?;
-                f.write_all(v).map_err(|e| StoreError::io(path, e))?;
-            }
-            f.durable_sync_all().map_err(|e| StoreError::io(path, e))?;
-        }
-
-        let mut idx: Vec<(ShHeadKey, u64)> = Vec::new();
-        let mut i = 0usize;
-        while i < recs.len() {
-            let off = DATA_HEADER_LEN + (i as u64) * SH_HEAD_SLOT_SIZE as u64;
-            idx.push((recs[i].0, off));
-            i += SH_SORTED_RECS_PER_PAGE;
+        let mut idx: Vec<(ShHeadKey, u64)> =
+            Vec::with_capacity(recs.len().div_ceil(SH_SORTED_RECS_PER_PAGE));
+        for (i, (k, _)) in recs.iter().enumerate().step_by(SH_SORTED_RECS_PER_PAGE) {
+            idx.push((*k, DATA_HEADER_LEN + (i as u64) * SH_HEAD_SLOT_SIZE as u64));
         }
         write_idx(&idx_path(path), &idx)?;
 
         let (fuse, mix) = SealedFuse8::build_keyed(recs.iter().map(|(k, _)| k), recs.len())?;
         fuse.write_keyed_to(&fuse_path(path), mix)?;
+
+        crate::file::write_synced_tmp_file(path, |f| {
+            let io = |e| StoreError::io(path, e);
+            let mut w = std::io::BufWriter::with_capacity(WRITE_BUF_BYTES, f);
+            w.write_all(&header).map_err(io)?;
+            for (k, v) in recs {
+                w.write_all(k).map_err(io)?;
+                w.write_all(v).map_err(io)?;
+            }
+            // Surface the last write's error here; `Drop` would swallow it.
+            w.flush().map_err(io)
+        })?;
 
         Self::open(path)
     }
@@ -190,20 +200,33 @@ impl SortedHead {
     }
 
     /// Visit every record (cold walks / seal-merge). Sequential reads, not the get path.
+    ///
+    /// Reads [`WALK_RECS`] records per `pread`. A value updated in place
+    /// during the walk may be seen as of its chunk's read; the walk was never
+    /// a snapshot.
     pub fn for_each_occupied(
         &self,
         mut f: impl FnMut(ShHeadKey, ShHeadValue) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        let mut rec = [0u8; SH_HEAD_SLOT_SIZE];
-        for slot in 0..self.count {
+        let cap = usize::try_from(self.count)
+            .unwrap_or(usize::MAX)
+            .min(WALK_RECS);
+        let mut buf = vec![0u8; cap * SH_HEAD_SLOT_SIZE];
+        let mut slot = 0u64;
+        while slot < self.count {
+            let n = usize::try_from(self.count - slot)
+                .unwrap_or(usize::MAX)
+                .min(WALK_RECS);
+            let chunk = &mut buf[..n * SH_HEAD_SLOT_SIZE];
             let off = DATA_HEADER_LEN + slot * SH_HEAD_SLOT_SIZE as u64;
-            pread_file_exact(&self.file, off, &mut rec)
-                .map_err(|e| StoreError::io(&self.path, e))?;
-            let k = bytes!(rec, 0, 16);
-            let val = unpack8_bytes(&bytes!(rec, 16, 8))?;
-            if !val.is_empty() {
-                f(k, val)?;
+            pread_file_exact(&self.file, off, chunk).map_err(|e| StoreError::io(&self.path, e))?;
+            for rec in chunk.as_chunks::<SH_HEAD_SLOT_SIZE>().0 {
+                let val = unpack8_bytes(&bytes!(rec, 16, 8))?;
+                if !val.is_empty() {
+                    f(bytes!(rec, 0, 16), val)?;
+                }
             }
+            slot += n as u64;
         }
         Ok(())
     }

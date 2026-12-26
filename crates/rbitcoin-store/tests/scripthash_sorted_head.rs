@@ -314,3 +314,61 @@ fn sorted_head_v3_keyed_and_legacy_v2_soft_open() {
     assert!(legacy.update_value(&key_of(5), &updated).unwrap());
     assert_eq!(legacy.get(&key_of(5)).unwrap().unwrap(), updated);
 }
+
+#[test]
+fn sorted_head_walk_crosses_chunk_and_page_boundaries() {
+    // One full walk chunk, one full page, and a 1-record tail page.
+    let n = (WALK_RECS + SH_SORTED_RECS_PER_PAGE + 1) as u32;
+    let empty = pack8_bytes(&ShHeadValue::Empty).unwrap();
+    let data: Vec<_> = recs(n)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (k, v))| (k, if i % 7 == 3 { empty } else { v }))
+        .collect();
+    let path = tmp();
+    let h = SortedHead::write(&path, &data).unwrap();
+    let mut seen = Vec::new();
+    h.for_each_occupied(|k, v| {
+        seen.push((k, v));
+        Ok(())
+    })
+    .unwrap();
+    let want: Vec<_> = (0..n)
+        .filter(|i| i % 7 != 3)
+        .map(|i| (key_of(i), ShHeadValue::inline_one(Fk(u64::from(i) + 1))))
+        .collect();
+    assert_eq!(seen.len(), want.len());
+    assert!(
+        seen == want,
+        "walk must visit every non-empty record in key order"
+    );
+}
+
+#[test]
+fn sorted_head_walk_of_empty_file_visits_nothing() {
+    let path = tmp();
+    let h = SortedHead::write(&path, &[]).unwrap();
+    h.for_each_occupied(|_, _| panic!("no records")).unwrap();
+}
+
+#[test]
+fn sorted_head_write_leaves_no_tmp_and_errors_stop_the_walk() {
+    let path = tmp();
+    let h = SortedHead::write(&path, &recs(400)).unwrap();
+    assert!(
+        !rbitcoin_store::file::tmp_sidecar_path(&path).exists(),
+        "data must be renamed into place, not left as a tmp"
+    );
+    let mut calls = 0u32;
+    let err = h
+        .for_each_occupied(|_, _| {
+            calls += 1;
+            if calls == 5 {
+                return Err(StoreError::Corrupt("stop"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Corrupt("stop")));
+    assert_eq!(calls, 5);
+}

@@ -434,3 +434,39 @@ fn sh_mphf_opens_legacy_footerless_and_rejects_bad_footer() {
         Err(StoreError::Corrupt(m)) if m.contains("tag length")
     ));
 }
+
+#[test]
+fn mphf_walk_crosses_the_val_chunk_boundary() {
+    let base = tmp("sh-mphf-walk").join("l1");
+    let n = (VAL_WALK_WORDS + 1_000) as u32;
+    let k32 = |i: u32| {
+        let mut k = [0u8; SH_HEAD_KEY_LEN];
+        k[0..4].copy_from_slice(&i.to_le_bytes());
+        k[8..12].copy_from_slice(&i.wrapping_mul(0x9e37_79b9).to_le_bytes());
+        k
+    };
+    let recs: Vec<(ShHeadKey, u64)> = (0..n)
+        .map(|i| {
+            let v = if i % 5 == 2 {
+                ShHeadValue::Empty
+            } else {
+                ShHeadValue::inline_one(Fk(u64::from(i) + 1))
+            };
+            (k32(i), pack8(&v).unwrap())
+        })
+        .collect();
+    let h = MphfHead::write_pack8(&base, &recs).unwrap();
+    let mut seen = Vec::new();
+    h.for_each_occupied(|k, v| {
+        assert_eq!(k, [0u8; SH_HEAD_KEY_LEN]);
+        seen.push(v.inline_fks()[0].0);
+        Ok(())
+    })
+    .unwrap();
+    seen.sort_unstable();
+    let want: Vec<u64> = (0..n)
+        .filter(|i| i % 5 != 2)
+        .map(|i| u64::from(i) + 1)
+        .collect();
+    assert_eq!(seen, want);
+}
