@@ -705,11 +705,11 @@ fn block_touch_is_the_block_whose_header_was_read() {
 }
 
 /// Newest-first pages stay on the page path above, at, and below the cap.
-/// Same-height order is txid, a sibling output's spend is not a row, and the
-/// page after the tip creates is the spend of an older coin.
+/// Rows of one block come last first, a sibling output's spend is not a row,
+/// and the page after the tip creates is the spend of an older coin.
 #[test]
 fn newest_page_ignores_cap_and_sibling_spends() {
-    use rbitcoin_query::scripthash::HistoryOrder::NewestFirst;
+    use rbitcoin_query::scripthash::HistoryOrder::{HeightAsc, NewestFirst};
 
     let (dir, q) = temp_query("sh-newest-page");
     let sh = script_hash(&[0x51]);
@@ -747,31 +747,33 @@ fn newest_page_ignores_cap_and_sibling_spends() {
         .connect_block(Height(1), &h1, &[cb1, spend_a, spend_sib])
         .unwrap();
 
-    let (h2, mut hi_txid) = coinbase_block(2, h1fk, Some(h1.hash));
-    hi_txid.tx.txid[30] = 0xff;
-    let hi = hi_txid.tx.txid;
-    let mut lo_txid = hi_txid.clone();
-    lo_txid.tx.txid[30] = 0x10;
-    let lo = lo_txid.tx.txid;
-    q.connect_block(Height(2), &h2, &[hi_txid, lo_txid]).unwrap();
+    // The later of the two has the lower txid.
+    let (h2, mut first_pay) = coinbase_block(2, h1fk, Some(h1.hash));
+    first_pay.tx.txid[30] = 0xff;
+    let first = first_pay.tx.txid;
+    let mut last_pay = first_pay.clone();
+    last_pay.tx.txid[30] = 0x10;
+    let last = last_pay.tx.txid;
+    q.connect_block(Height(2), &h2, &[first_pay, last_pay]).unwrap();
 
     let page = |after| sh_page(&q, &sh, NewestFirst, after).unwrap();
     assert_eq!(
         page(None),
-        vec![hi],
-        "same-height order is txid, not create-fk"
+        vec![last],
+        "the last transaction of the block comes first"
     );
-    assert_eq!(page(Some(hi)), vec![lo]);
+    assert_eq!(page(Some(last)), vec![first]);
     assert_eq!(
-        page(Some(lo)),
+        page(Some(first)),
         vec![spend_txid],
         "the next page is the spend of the older coin"
     );
 
-    // Pages order the rows of one block by txid, the history by position.
-    let mut full = q.scripthash_history(&sh).unwrap();
-    full.sort_by_key(|i| std::cmp::Reverse((i.height, i.txid)));
-    let newest: Vec<[u8; 32]> = full.iter().map(|i| i.txid).collect();
+    // `order=asc` and the history are the exact reverse of the page.
+    let full = q.scripthash_history(&sh).unwrap();
+    let mut newest: Vec<[u8; 32]> = full.iter().map(|i| i.txid).collect();
+    assert_eq!(sh_page(&q, &sh, HeightAsc, Some(spend_txid)).unwrap(), vec![first]);
+    newest.reverse();
     assert!(
         !newest.contains(&sib_txid),
         "sibling spend is not this script"
@@ -787,14 +789,14 @@ fn newest_page_ignores_cap_and_sibling_spends() {
         .any(|(txid, value)| *txid == spend_txid && *value == -50_0000_0000));
     assert!(open
         .iter()
-        .any(|(txid, value)| *txid == hi && *value == 50_0000_0000));
-    let after_hi = short_newest_summary(&q, &sh, Some(hi));
-    assert!(!after_hi.iter().any(|(txid, _)| *txid == hi));
-    assert!(after_hi
+        .any(|(txid, value)| *txid == last && *value == 50_0000_0000));
+    let after_last = short_newest_summary(&q, &sh, Some(last));
+    assert!(!after_last.iter().any(|(txid, _)| *txid == last));
+    assert!(after_last
         .iter()
         .any(|(txid, value)| *txid == spend_txid && *value == -50_0000_0000));
     q.set_max_sh_creates(0);
-    assert_eq!(page(None), vec![hi]);
+    assert_eq!(page(None), vec![last]);
     assert_eq!(short_newest_summary(&q, &sh, None), open);
     assert_newest_page_leaves_slot_empty(&q, &sh);
     q.set_max_sh_creates(100);
@@ -807,7 +809,7 @@ fn newest_page_ignores_cap_and_sibling_spends() {
         open,
         "a short page over the cap matches the uncapped page"
     );
-    assert_eq!(short_newest_summary(&q, &sh, Some(hi)), after_hi);
+    assert_eq!(short_newest_summary(&q, &sh, Some(last)), after_last);
     assert_newest_page_leaves_slot_empty(&q, &sh);
     q.set_max_sh_creates(1);
     let err = q.scripthash_chain_stats(&sh).unwrap_err();
@@ -815,13 +817,13 @@ fn newest_page_ignores_cap_and_sibling_spends() {
         err.to_string() == "scripthash join exceeds --max-sh-creates (4 creates, cap 1)",
         "{err}"
     );
-    let err = sh_page(&q, &sh, NewestFirst, Some(lo)).unwrap_err();
+    let err = sh_page(&q, &sh, NewestFirst, Some(first)).unwrap_err();
     assert!(
         err.to_string() == "scripthash join exceeds --max-sh-creates (4 creates, cap 1)",
         "a full newest page over the cap must refuse: {err}"
     );
     q.set_max_sh_creates(0);
-    assert_eq!(page(Some(lo)), vec![spend_txid]);
+    assert_eq!(page(Some(first)), vec![spend_txid]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

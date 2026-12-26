@@ -842,6 +842,7 @@ A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
 `limit` is 1 to **1000** on `/txs` and `/txs/chain` and 1 to **5000** on `/txs/summary`; without it a page is 25 rows.
 A page of more than 25 confirmed full transactions holds at most 4000000 bytes of reply, prevouts and the mempool rows of `/txs` included; above that it is **400** `the page's transactions are over 4000000 bytes, use a smaller limit`.
 `order=desc` is newest first, the default; `order=asc` is oldest first, the exact reverse, and a cursor gives the rows after that tx in that order.
+Rows of one block follow their position in the block, as in mempool/electrs (`TxHistoryKey.tx_position`): last first with `desc`, on the `POST` routes too.
 With `order=asc` a txid confirmed twice (BIP30, two on mainnet) has a row for each; as a cursor it stands for the later one, so a walk ends, and a page that ends at the first passes over the rows between the two.
 Anything else is **400** `limit must be an integer from 1 to <max>` or `order must be asc or desc`.
 On `/txs`, `order=asc` pages the confirmed history only (the mempool rows are on `/txs/mempool`), and with `order=desc` `limit` sets the confirmed part; the mempool part stays up to 50.

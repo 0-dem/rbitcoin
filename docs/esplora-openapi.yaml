@@ -1352,7 +1352,7 @@ components:
       name: order
       in: query
       required: false
-      description: "`desc` is newest first; `asc` is oldest first, its exact reverse (rbitcoin extension). A cursor gives the rows after that tx in this order. With `asc` a txid confirmed twice (BIP30) has a row for each; as a cursor it stands for the later one, so a page that ends at the first passes over the rows between the two. Anything else is 400."
+      description: "`desc` is newest first; `asc` is oldest first, its exact reverse (rbitcoin extension). Rows of one block follow their position in the block. A cursor gives the rows after that tx in this order. With `asc` a txid confirmed twice (BIP30) has a row for each; as a cursor it stands for the later one, so a page that ends at the first passes over the rows between the two. Anything else is 400."
       schema: { type: string, enum: [asc, desc], default: desc }
     MaxTxs:
       name: max_txs
