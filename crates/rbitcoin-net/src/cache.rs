@@ -36,8 +36,8 @@ struct Staged {
     block: Block,
     owners: usize,
     gen: u64,
-    /// Its accept ended and left the body unconnected.
-    settled: bool,
+    /// Stagings whose accept has not ended yet.
+    unsettled: usize,
 }
 
 #[derive(Debug, Default)]
@@ -163,7 +163,7 @@ impl BlockCache {
         if let Some(s) = g.servable.get_mut(&hash) {
             s.block = block;
             s.owners += 1;
-            s.settled = false;
+            s.unsettled += 1;
             return s.gen;
         }
         g.servable_gen += 1;
@@ -174,7 +174,7 @@ impl BlockCache {
                 block,
                 owners: 1,
                 gen,
-                settled: false,
+                unsettled: 1,
             },
         );
         gen
@@ -192,14 +192,14 @@ impl BlockCache {
     /// Whether a staged body's accept has not ended yet.
     pub(crate) fn awaits_verdict(&self, hash: &BlockHash) -> bool {
         let g = self.inner.read().unwrap();
-        g.servable.get(hash).is_some_and(|s| !s.settled)
+        g.servable.get(hash).is_some_and(|s| s.unsettled > 0)
     }
 
     /// The accept of a staged body ended without connecting it. The body
     /// stays for `getblocktxn`.
     pub(crate) fn settle_servable(&self, hash: &BlockHash) {
         if let Some(s) = self.inner.write().unwrap().servable.get_mut(hash) {
-            s.settled = true;
+            s.unsettled = s.unsettled.saturating_sub(1);
         }
         self.verdicts.notify_waiters();
     }
@@ -234,7 +234,7 @@ impl BlockCache {
             Some(s) if s.gen == gen => {
                 s.owners -= 1;
                 // The releasing owner's accept has ended, or never ran.
-                s.settled = true;
+                s.unsettled = s.unsettled.saturating_sub(1);
                 s.owners == 0
             }
             _ => false,

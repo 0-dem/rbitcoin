@@ -2768,9 +2768,15 @@ async fn full_getdata_of_a_relayed_block_waits_for_its_verdict() {
         op_true_script(),
         vec![junk],
     );
+    // This one fails after its body is in the archive.
+    let mut overpaid =
+        rbitcoin_consensus::mine_empty_regtest(good.header.prev_blockhash, good.header.time + 2, 1);
+    overpaid.txdata[0].output[0].value += bitcoin::Amount::from_sat(1);
+    overpaid.header.merkle_root = overpaid.compute_merkle_root().unwrap();
+    rbitcoin_consensus::grind_regtest_pow(&mut overpaid.header);
     // The sibling is staged at the same tip as `good` and loses to it.
     let (_t, _target_rx) = hb_relay_target(&peers, &hub, 18507);
-    for block in [&bad, &good, &sibling] {
+    for block in [&bad, &overpaid, &good, &sibling] {
         let (targets, height) = hb_relay_targets(&hub, &peers, block, None).expect("offered");
         let staged = hb_relay_send(&hub, block, height, targets).await;
         // The P2P accept retires the staging, not this owner.
@@ -2778,6 +2784,7 @@ async fn full_getdata_of_a_relayed_block_waits_for_its_verdict() {
     }
     for (block, want) in [
         (&bad, FullBlockReply::NotFound),
+        (&overpaid, FullBlockReply::NotFound),
         (&good, FullBlockReply::Queued),
         (&sibling, FullBlockReply::NotFound),
     ] {
@@ -2810,6 +2817,12 @@ async fn full_getdata_of_a_relayed_block_waits_for_its_verdict() {
         );
     }
     assert_eq!(hub.tip_hash(), Some(good.block_hash()));
+    let overpaid = overpaid.block_hash();
+    assert!(hub.is_block_invalid(&overpaid));
+    assert!(hub
+        .query
+        .is_block_archived(&overpaid.to_byte_array())
+        .unwrap());
 
     // A second relay of the settled sibling that ends without an accept does
     // not leave a getdata waiting.
@@ -2824,47 +2837,6 @@ async fn full_getdata_of_a_relayed_block_waits_for_its_verdict() {
     let reply = serve_getdata_full_block(&hub, &tx, &hash, true);
     let reply = tokio::time::timeout(Duration::from_secs(5), reply).await;
     assert_eq!(reply.expect("no wait").unwrap(), FullBlockReply::NotFound);
-}
-
-/// An invalid block beside the tip is held unvalidated until a child makes
-/// its branch the best one. The peer that sent only the child is kept.
-#[tokio::test]
-async fn child_sender_is_kept_when_the_held_parent_fails() {
-    let (_dir, hub) = open_genesis_announce("held-parent-fails", true);
-    let hub = hub.into_arc();
-    let peers = rbitcoin_net::peers::PeerHub::new();
-    let tip = hb_tip_child(&hub);
-    let junk = tx_v1(
-        vec![tx_in_max(bitcoin::Txid::from_byte_array([0xab; 32]), 0)],
-        vec![op_true_out(1)],
-    );
-    let parent = rbitcoin_consensus::mine_regtest_paying(
-        tip.header.prev_blockhash,
-        tip.header.time,
-        1,
-        op_true_script(),
-        vec![junk],
-    );
-    let child = rbitcoin_consensus::mine_regtest_paying(
-        parent.block_hash(),
-        parent.header.time + 1,
-        2,
-        op_true_script(),
-        Vec::new(),
-    );
-    for (port, block) in [(18507, &tip), (18508, &parent), (18509, &child)] {
-        let sender = inbound_test_peer(&peers, port);
-        let (tx, _rx) = sender.open_out();
-        let mut follow = PeerFollowState::new();
-        follow.requested_blocks.ask(&hub, block.block_hash());
-        on_block(&hub, &tx, &mut follow, Some(sender.as_ref()), block)
-            .await
-            .unwrap();
-        assert!(!sender.stop.load(Ordering::SeqCst), "{port}");
-        assert_eq!(follow.ban_score, 0, "{port}");
-    }
-    assert_eq!(hub.tip_hash(), Some(tip.block_hash()));
-    assert!(hub.is_block_invalid(&parent.block_hash()));
 }
 
 /// `cmpctblock` that waits on one transaction, then the `blocktxn` with it.
@@ -11077,8 +11049,7 @@ fn hb_announce_stays_servable_when_the_parent_is_invalid() {
 
 /// The lost compact block is still the requested transactions while it is
 /// near the tip. Once the winning chain is more than ten blocks past its
-/// height, `getblocktxn` and compact `getdata` would be the full block, which
-/// is not sent for a block that was never validated.
+/// height, `getblocktxn` and compact `getdata` are the full block.
 #[test]
 fn hb_announce_ages_out_of_the_compact_window() {
     let f = HbAnnounceFixture::open("hb-announce-ages", 0);
@@ -11106,7 +11077,7 @@ fn hb_announce_ages_out_of_the_compact_window() {
         f.getblocktxn(hash),
         Some(GetBlockTxnServe::Txns(_))
     ));
-    assert!(matches!(f.compact_serve(hash), CompactServe::Missing));
+    assert!(matches!(f.compact_serve(hash), CompactServe::Full(_)));
     while f.hub.tip_height().unwrap() < MAX_GETBLOCKTXN_DEPTH + 1 {
         f.hub.accept_block(hb_tip_child(&f.hub)).unwrap();
     }
@@ -11118,15 +11089,36 @@ fn hb_announce_ages_out_of_the_compact_window() {
     f.hub.accept_block(hb_tip_child(&f.hub)).unwrap();
     assert_eq!(f.hub.tip_height().unwrap(), 12);
     assert!(!f.hub.has_block(&hash));
-    // It lost to the sibling, so its scripts were never checked.
-    assert!(f.getblocktxn(hash).is_none(), "not sent in full");
-    assert!(matches!(f.compact_serve(hash), CompactServe::Missing));
+    assert!(matches!(
+        f.getblocktxn(hash),
+        Some(GetBlockTxnServe::Block(_))
+    ));
+    assert!(matches!(f.compact_serve(hash), CompactServe::Full(_)));
+    // It lost to the sibling, so its scripts were never checked, and the
+    // full block does not leave the node.
+    let (tx, mut rx) = peer_out_channel();
+    let request = BlockTransactionsRequest {
+        block_hash: hash,
+        indexes: vec![0],
+    };
+    let mut follow = PeerFollowState::new();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(serve_one_getblocktxn(
+            &f.hub,
+            &tx,
+            &mut follow,
+            None,
+            request,
+        ))
+        .unwrap();
+    assert!(rx.try_recv().is_err(), "not sent in full");
 }
 
 /// A one-block reorg disconnects the announced block's parent. The served
 /// height is still two (confirmed genesis plus two steps). That stays a
 /// transaction reply at tip 11 and tip 12, where height 0 and height 1
-/// would already be past the depth, and gets no reply at tip 13.
+/// would already be the full block, and becomes the full block at tip 13.
 #[test]
 fn hb_announce_ages_after_its_parent_is_disconnected() {
     let f = HbAnnounceFixture::open("hb-announce-reorg-age", 1);
@@ -11176,7 +11168,10 @@ fn hb_announce_ages_after_its_parent_is_disconnected() {
     ));
     f.hub.accept_block(hb_tip_child(&f.hub)).unwrap();
     assert_eq!(f.hub.tip_height().unwrap(), 13);
-    assert!(f.getblocktxn_at(hash, 13).is_none(), "not sent in full");
+    assert!(matches!(
+        f.getblocktxn_at(hash, 13),
+        Some(GetBlockTxnServe::Block(_))
+    ));
 }
 
 /// The confirmed ancestor of this side body is past the walk cap, and the

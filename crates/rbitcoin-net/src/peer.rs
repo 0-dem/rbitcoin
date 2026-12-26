@@ -5795,17 +5795,25 @@ enum BodyGate {
     Read,
 }
 
-/// A body whose block passed validation.
-fn body_is_validated(cache: &BlockCache, query: &Query, hash: &BlockHash) -> bool {
+/// A body the store or the best-chain cache holds. The archive also keeps the
+/// body of a block that failed a late check.
+fn body_is_stored(cache: &BlockCache, query: &Query, hash: &BlockHash) -> bool {
     cache.has_body(hash)
         || query
             .is_block_archived(&hash.to_byte_array())
             .unwrap_or(false)
 }
 
+/// Whether a full block may leave the node (Core `BLOCK_VALID_SCRIPTS`). A
+/// requester drops the sender of an invalid one. A staged body is not
+/// validated yet.
+fn block_is_validated(hub: &ChainHub, hash: &BlockHash) -> bool {
+    body_is_stored(&hub.cache, &hub.query, hash) && !hub.is_block_invalid(hash)
+}
+
 /// The gate for `getblocktxn`, which may read a staged body (BIP 152).
 fn body_gate(cache: &BlockCache, query: &Query, hash: &BlockHash) -> BodyGate {
-    let staged = cache.has_servable(hash) || body_is_validated(cache, query, hash);
+    let staged = cache.has_servable(hash) || body_is_stored(cache, query, hash);
     if header_outside_relay_window(query, hash) {
         return if staged {
             BodyGate::Withheld
@@ -5836,21 +5844,18 @@ async fn validated_body_gate(
     let deadline = tokio::time::Instant::now() + VERDICT_WAIT;
     loop {
         let verdict = hub.cache.next_verdict();
-        let query = Arc::clone(&hub.query);
-        let cache = Arc::clone(&hub.cache);
-        let (waits, gate, unknown) = tokio::task::spawn_blocking(move || {
-            let _g = crate::reactor::BlockingRegion::enter();
+        let (waits, gate, unknown) = run_header_job(hub, move |hub| {
             // Read before the body: a connect adds the body, then unstages.
-            let waits = cache.awaits_verdict(&hash);
-            let have = body_is_validated(&cache, &query, &hash);
-            let (waits, gate) = match body_gate(&cache, &query, &hash) {
-                BodyGate::Read if !have => (waits, BodyGate::Absent),
+            let waits = hub.cache.awaits_verdict(&hash) && !hub.cache.has_body(&hash);
+            let (waits, gate) = match body_gate(&hub.cache, &hub.query, &hash) {
+                BodyGate::Read if waits || !block_is_validated(hub, &hash) => {
+                    (waits, BodyGate::Absent)
+                }
                 gate => (false, gate),
             };
-            (waits, gate, compact_hash_unknown(&query, &hash))
+            (waits, gate, compact_hash_unknown(&hub.query, &hash))
         })
-        .await
-        .map_err(|_| NetError::Protocol("serve gate join failed"))?;
+        .await?;
         if !waits || tokio::time::timeout_at(deadline, verdict).await.is_err() {
             return Ok((gate, unknown));
         }
@@ -5951,16 +5956,9 @@ pub fn compact_serve_outcome(
     if !within_relay_window(query, &block) {
         return Ok(CompactServe::Missing);
     }
-    let full = |block| {
-        if body_is_validated(cache, query, hash) {
-            CompactServe::Full(block)
-        } else {
-            CompactServe::Missing
-        }
-    };
     let block_h = served_block_height(query, &block);
     if block_h.is_some_and(|h| tip_h.saturating_sub(h) > MAX_CMPCTBLOCK_DEPTH) {
-        return Ok(full(block));
+        return Ok(CompactServe::Full(block));
     }
     let ids = crate::compact::short_id_hashes(&block, ver);
     match crate::compact::header_and_short_ids(&block, &ids, rand_nonce(), ver, &pref) {
@@ -5971,7 +5969,7 @@ pub fn compact_serve_outcome(
             );
             Ok(CompactServe::Cmpct(hsi))
         }
-        None => Ok(full(block)),
+        None => Ok(CompactServe::Full(block)),
     }
 }
 
@@ -6290,7 +6288,11 @@ pub async fn serve_one_getblocktxn(
             misbehaving(&mut follow.ban_score, session);
             Ok(())
         }
+        // A staged body is sent by transaction only.
         Some(GetBlockTxnServe::Block(block)) => {
+            if !run_header_job(hub, move |hub| block_is_validated(hub, &hash)).await? {
+                return Ok(());
+            }
             out_tx.send(PeerOut::Served(NetworkMessage::Block(block)))
         }
         Some(GetBlockTxnServe::Txns(transactions)) => {
@@ -6338,9 +6340,7 @@ pub fn getblocktxn_reply(
     }
     let block_h = served_block_height(query, &block);
     if block_h.is_some_and(|h| tip_h.saturating_sub(h) > MAX_GETBLOCKTXN_DEPTH) {
-        // A staged body is sent by transaction only: a requester drops the
-        // sender of an invalid full block.
-        return Ok(body_is_validated(cache, query, &hash).then_some(GetBlockTxnServe::Block(block)));
+        return Ok(Some(GetBlockTxnServe::Block(block)));
     }
     let transactions = txs_request
         .indexes

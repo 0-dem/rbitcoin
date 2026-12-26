@@ -1314,6 +1314,30 @@ async fn invalid_full_block_disconnects_its_sender(
         assert_eq!(follow.ban_score > 0, dropped, "peer {id}");
     }
     assert_eq!(hub.tip_hash(), Some(prev));
+
+    // An invalid block beside the tip is held unchecked until a child makes
+    // its branch the best one. The peer that sent only the child is kept.
+    let tip = rbitcoin_consensus::mine_regtest_paying(prev, time, height, op_true(), vec![]);
+    let parent = bad(0xa3);
+    let child = rbitcoin_consensus::mine_regtest_paying(
+        parent.block_hash(),
+        time + 1,
+        height + 1,
+        op_true(),
+        vec![],
+    );
+    for (port, id, block) in [(18483, 34, &tip), (18484, 35, &parent), (18485, 36, &child)] {
+        let sender = live_peer_as(peers, port, id, Inbound);
+        let mut follow = PeerFollowState::new();
+        follow.requested_blocks.ask(hub, block.block_hash());
+        on_block(hub, &out_tx, &mut follow, Some(sender.as_ref()), block)
+            .await
+            .unwrap();
+        assert!(!sender.stop.load(Ordering::SeqCst), "peer {id}");
+        assert_eq!(follow.ban_score, 0, "peer {id}");
+    }
+    assert_eq!(hub.tip_hash(), Some(tip.block_hash()));
+    assert!(hub.is_block_invalid(&parent.block_hash()));
 }
 
 /// A bad block disconnects a plain peer. noban and manual peers keep the
@@ -2975,7 +2999,6 @@ async fn peer_header_dos_and_self_announce() {
     header_reject_punishes_except_time(&hub).await;
     headers_with_bad_pow_disconnect(&hub).await;
     noban_and_manual_bad_block_is_not_punished(&hub, &peers).await;
-    invalid_full_block_disconnects_its_sender(&hub, &peers).await;
     sixty_four_byte_body_is_mutated(&hub, &peers).await;
     empty_body_null_merkle_bans_before_the_header(&hub, &peers).await;
     merkle_mismatch_leaves_the_body_to_the_next_peer(&hub, &peers).await;
@@ -2991,7 +3014,9 @@ async fn peer_header_dos_and_self_announce() {
     }
     ancient_weaker_fork_disconnects(&hub, &peers).await;
     empty_locator_needs_a_body(&hub);
-
+    peers.set_noban(false);
+    // Last: it leaves a header branch with more work than the tip.
+    invalid_full_block_disconnects_its_sender(&hub, &peers).await;
 }
 
 /// During IBD, a headers batch that ends the peer's chain and sits under
