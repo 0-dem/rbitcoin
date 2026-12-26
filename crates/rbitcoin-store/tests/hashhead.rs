@@ -436,12 +436,13 @@ fn bulk_fill_empty_roundtrip() {
 /// Whether `fallocate` reserves blocks on the filesystem under `dir`. Where
 /// it does not, a grow extends the length only and the file stays sparse.
 #[cfg(target_os = "linux")]
-fn fallocate_reserves(dir: &std::path::Path) -> bool {
+pub(crate) fn fallocate_reserves(dir: &std::path::Path) -> bool {
     use rbitcoin_store::file::{fallocate_unsupported, try_fallocate};
+    use std::os::unix::fs::MetadataExt;
     let probe = dir.join("fallocate-probe");
     let file = std::fs::File::create(&probe).unwrap();
-    let reserves = match try_fallocate(&file, 4096) {
-        Ok(()) => true,
+    let reserves = match try_fallocate(&file, 0, 4096) {
+        Ok(()) => file.metadata().unwrap().blocks() * 512 >= 4096,
         Err(e) if fallocate_unsupported(&e) => false,
         Err(e) => panic!("fallocate probe in {}: {e}", dir.display()),
     };

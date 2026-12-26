@@ -300,7 +300,7 @@ Local opt-in: export the same variable with an absolute path.
 Keep default-tier fixtures small: on tmpfs, test bytes are RAM.
 
 A test that stretches a file with a sparse `set_len` leaves sparse room past the bytes it then writes.
-A grow `fallocate`s from offset 0 and reserves the whole stretched file.
+A grow reserves from the current end of file, and on a large file one slab is at least 256 MiB.
 
 **Per-test times:** the `test` job sets `RBTC_TEST_TIMES_DIR`.
 The same wrapper runs each binary with libtest `--report-time`.

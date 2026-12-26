@@ -1654,14 +1654,15 @@ impl TableFile {
 
     /// Grow to `new_cap`, or when the disk cannot hold that, to `need`.
     ///
-    /// Fails, with the length and `file_cap` unchanged, when even `need`
-    /// cannot be reserved. If the rollback truncate itself fails (after
-    /// retrying EINTR) the file may stay longer than `file_cap` and that
-    /// truncate error is returned instead of the allocation error. The
-    /// failure holds only where `fallocate` reports it. Where `fallocate` is
-    /// missing (Darwin, Windows, or a Linux filesystem answering EOPNOTSUPP,
-    /// ENOSYS or EINVAL) the file is extended sparsely and a full disk shows
-    /// up on a later page write.
+    /// Reserves only bytes past the current end of file; any sparse hole
+    /// already before EOF is left untouched. Fails, with the length and
+    /// `file_cap` unchanged, when even `need` cannot be reserved. If the
+    /// rollback truncate itself fails (after retrying EINTR) the file may stay
+    /// longer than `file_cap` and that truncate error is returned instead of
+    /// the allocation error. The failure holds only where `fallocate` reports
+    /// it. Where `fallocate` is missing (Darwin, Windows, or a Linux
+    /// filesystem answering EOPNOTSUPP, ENOSYS or EINVAL) the file is
+    /// extended sparsely and a full disk shows up on a later page write.
     #[doc(hidden)]
     pub fn grow_to_at_least(&self, new_cap: u64, need: u64) -> Result<(), StoreError> {
         let need = need.min(new_cap);
@@ -1689,7 +1690,7 @@ impl TableFile {
         // the next try, and `file_cap` never moves on a failure.
         let mut target = new_cap;
         let reached = loop {
-            match try_fallocate(&file, target) {
+            match try_fallocate(&file, before, target.saturating_sub(before)) {
                 Ok(()) => break target,
                 // No `fallocate` here: reserve nothing, extend the length.
                 // This can leave a sparse file, and a later page write can
@@ -1717,7 +1718,7 @@ impl TableFile {
             }
         };
         drop(file);
-        self.file_cap.store(reached, Ordering::Release);
+        self.file_cap.store(reached.max(before), Ordering::Release);
         Ok(())
     }
 
@@ -2104,11 +2105,11 @@ pub fn fallocate_unsupported(e: &std::io::Error) -> bool {
 
 /// One `fallocate(2)` call, mode 0, no retry.
 #[cfg(target_os = "linux")]
-fn fallocate_once(file: &File, len: u64) -> std::io::Result<()> {
+fn fallocate_once(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
-    let raw = |len: u64| {
-        // SAFETY: `file` is open. Mode 0 allocates `[0, len)`.
-        let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len as i64) };
+    let raw = |offset: u64, len: u64| {
+        // SAFETY: `file` is open. Mode 0 allocates `[offset, offset + len)`.
+        let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, offset as i64, len as i64) };
         if rc == 0 {
             Ok(())
         } else {
@@ -2116,11 +2117,12 @@ fn fallocate_once(file: &File, len: u64) -> std::io::Result<()> {
         }
     };
     #[cfg(debug_assertions)]
-    if let Some(e) = crate::io_handle::injected_fallocate_fault(IoHandle::from_file(file), len, raw)
+    if let Some(e) =
+        crate::io_handle::injected_fallocate_fault(IoHandle::from_file(file), offset, len, raw)
     {
         return Err(e);
     }
-    raw(len)
+    raw(offset, len)
 }
 
 /// Run the rollback truncate, retrying when a signal interrupts it.
@@ -2134,13 +2136,16 @@ pub fn rollback_len(mut truncate: impl FnMut() -> std::io::Result<()>) -> std::i
     }
 }
 
-/// Reserve `[0, len)` with `fallocate`, retrying when a signal interrupts it.
+/// Reserve `[offset, offset + len)` with `fallocate`, retrying when a signal interrupts it.
 #[doc(hidden)]
-pub fn try_fallocate(file: &File, len: u64) -> std::io::Result<()> {
+pub fn try_fallocate(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     {
         loop {
-            match fallocate_once(file, len) {
+            match fallocate_once(file, offset, len) {
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
                 r => return r,
             }
@@ -2148,7 +2153,7 @@ pub fn try_fallocate(file: &File, len: u64) -> std::io::Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (file, len);
+        let _ = (file, offset, len);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "fallocate unavailable",
