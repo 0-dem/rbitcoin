@@ -195,6 +195,7 @@ pub const SH_JOIN_WAVE_OUTPUTS: u64 = 16_384;
 /// outputs, not by transactions.
 struct UnpagedOutputs<'q> {
     outputs: u64,
+    decoded_outputs: u64,
     heavy_held: bool,
     // Debug drops the probe before the turn, as the unpaged join does.
     #[cfg(debug_assertions)]
@@ -208,6 +209,7 @@ impl UnpagedOutputs<'_> {
     fn new(heavy_held: bool) -> Self {
         Self {
             outputs: 0,
+            decoded_outputs: 0,
             heavy_held,
             #[cfg(debug_assertions)]
             _probe: None,
@@ -1009,10 +1011,12 @@ impl Query {
         &'q self,
         counted: &mut UnpagedOutputs<'q>,
         n: usize,
+        wave_n_out: u64,
     ) -> Result<(), QueryError> {
         counted.outputs = counted
             .outputs
             .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        counted.decoded_outputs = counted.decoded_outputs.saturating_add(wave_n_out);
         let cap = if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
             0
         } else {
@@ -1025,7 +1029,37 @@ impl Query {
             });
         }
         let heavy = self.heavy_sh_creates();
-        if heavy > 0 && counted.outputs > u64::from(heavy) && !counted.heavy_held {
+        if heavy > 0 && counted.decoded_outputs > u64::from(heavy) && !counted.heavy_held {
+            let turn = self.take_heavy_turn()?;
+            #[cfg(debug_assertions)]
+            {
+                counted._probe = self.sh_join_probe.enter(true);
+            }
+            counted._turn = Some(turn);
+            counted.heavy_held = true;
+        }
+        Ok(())
+    }
+
+    fn escalate_unpaged_before_decode<'q>(
+        &'q self,
+        counted: &mut UnpagedOutputs<'q>,
+        wave_n_out: u64,
+    ) -> Result<(), QueryError> {
+        let heavy = self.heavy_sh_creates();
+        if counted.heavy_held
+            || heavy == 0
+            || counted.decoded_outputs.saturating_add(wave_n_out) <= u64::from(heavy)
+        {
+            return Ok(());
+        }
+        let cap = if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
+            0
+        } else {
+            self.max_sh_creates()
+        };
+        let may_refuse_cap = cap > 0 && counted.outputs.saturating_add(wave_n_out) > u64::from(cap);
+        if !may_refuse_cap {
             let turn = self.take_heavy_turn()?;
             #[cfg(debug_assertions)]
             {
@@ -1064,7 +1098,7 @@ impl Query {
         &self,
         fks: &[Fk],
         mut inspect: impl FnMut(u64) -> Result<(), QueryError>,
-        mut wave: impl FnMut(&[Fk]) -> Result<(), QueryError>,
+        mut wave: impl FnMut(&[Fk], u64) -> Result<(), QueryError>,
     ) -> Result<(), QueryError> {
         let wave_budget = self.sh_join_wave_budget();
         for chunk in fks.chunks(SH_JOIN_WAVE) {
@@ -1078,33 +1112,34 @@ impl Query {
                 let n_out = loc.map_or(1, |l| u64::from(l.n_out));
                 inspect(n_out)?;
                 if i > start && decoded.saturating_add(n_out) > wave_budget {
-                    wave(&chunk[start..i])?;
+                    wave(&chunk[start..i], decoded)?;
                     start = i;
                     decoded = 0;
                 }
                 decoded = decoded.saturating_add(n_out);
             }
-            wave(&chunk[start..])?;
+            wave(&chunk[start..], decoded)?;
         }
         Ok(())
     }
 
     /// Expand `fks` in the waves of [`Self::for_each_create_wave`], one
     /// [`Self::expand_create_fks_wave`] call per wave. `inspect` runs per
-    /// create before its wave is decoded; `on_wave` runs after each decoded
-    /// wave.
+    /// create before its wave is decoded; `on_event` runs before each decode
+    /// with `None` and after each decode with `Some(&wave)`.
     fn expand_create_fks_waved(
         &self,
         scripthash: &[u8; 32],
         fks: &[Fk],
         need: ShJoinNeed,
         inspect: impl FnMut(u64) -> Result<(), QueryError>,
-        mut on_wave: impl FnMut(&[ScriptHashOutpoint]) -> Result<(), QueryError>,
+        mut on_event: impl FnMut(Option<&[ScriptHashOutpoint]>, u64) -> Result<(), QueryError>,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
         let mut creates = Vec::new();
-        self.for_each_create_wave(fks, inspect, |chunk| {
+        self.for_each_create_wave(fks, inspect, |chunk, wave_n_out| {
+            on_event(None, wave_n_out)?;
             let wave = self.expand_create_fks_wave(scripthash, chunk, need)?;
-            on_wave(&wave)?;
+            on_event(Some(&wave), wave_n_out)?;
             creates.extend(wave);
             Ok(())
         })?;
@@ -1112,26 +1147,21 @@ impl Query {
     }
 
     /// Decode `fks` in output-bounded waves ([`Self::expand_create_fks_waved`])
-    /// with no counting and no refusal, for a read that is served whatever
-    /// its outputs: a newest-first page no longer than its limit, and the
-    /// Esplora history walk ([`ShHistoryWalk`]). Only the refusal and the
-    /// heavy escalation are left out; the decode is bounded as the counted
-    /// read's is.
+    /// with no output-cap refusal.
     fn expand_create_fks_waved_uncounted(
         &self,
         scripthash: &[u8; 32],
         fks: &[Fk],
         need: ShJoinNeed,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
-        self.expand_create_fks_waved(scripthash, fks, need, |_| Ok(()), |_| Ok(()))
+        self.expand_create_fks_waved(scripthash, fks, need, |_| Ok(()), |_, _| Ok(()))
     }
 
     /// Expand `fks` for a counted unpaged read: decode in output-bounded
     /// waves ([`Self::expand_create_fks_waved`]), refuse before decoding a
-    /// create whose `n_out` alone exceeds the cap, and after each wave count
-    /// the outputs paying the script ([`Self::count_unpaged_outputs`]). The
-    /// refusal comes before the next wave is decoded, so a refused read
-    /// holds at most one wave past the cap.
+    /// create whose `n_out` alone exceeds the cap, escalate to heavy turn
+    /// before decoding a wave guaranteed not to hit the cap, and after each
+    /// wave count the outputs paying the script ([`Self::count_unpaged_outputs`]).
     fn expand_creates_counted<'q>(
         &'q self,
         scripthash: &[u8; 32],
@@ -1139,12 +1169,6 @@ impl Query {
         need: ShJoinNeed,
         counted: &mut UnpagedOutputs<'q>,
     ) -> Result<Vec<ScriptHashOutpoint>, QueryError> {
-        // A create's whole output body decodes in one `expand_create_fks_wave`
-        // call, so a single create with a large `n_out` would hold that many
-        // decoded outputs at once however few pay the script. Refuse before
-        // decoding a create whose `n_out` alone exceeds the cap
-        // ([`StoreError::ShTxOutputsCap`]), so no decode of a counted read
-        // holds more than `--max-sh-creates` outputs.
         let decode_cap = if MAX_SH_CREATES_LIFTED.with(std::cell::Cell::get) {
             0
         } else {
@@ -1163,7 +1187,10 @@ impl Query {
                 }
                 Ok(())
             },
-            |wave| self.count_unpaged_outputs(counted, wave.len()),
+            |wave, wave_n_out| match wave {
+                None => self.escalate_unpaged_before_decode(counted, wave_n_out),
+                Some(wave) => self.count_unpaged_outputs(counted, wave.len(), wave_n_out),
+            },
         )
     }
 
@@ -1474,9 +1501,24 @@ impl Query {
         let mut spends_us = 0u128;
         let mut i = 0usize;
         let mut stop_at: Option<usize> = None;
+        let mut decoded_outputs = 0u64;
+        let mut _heavy_turn: Option<JoinAdmit> = None;
+        let heavy = self.heavy_sh_creates();
         while i < fks.len() {
             if stop_at.is_some_and(|end| i >= end) {
                 break;
+            }
+            if heavy > 0 && _heavy_turn.is_none() {
+                let locs = self.store.tx_create_loc_range_batch(&fks[i..i + 1])?;
+                let n_out = locs
+                    .first()
+                    .copied()
+                    .flatten()
+                    .map_or(1, |l| u64::from(l.n_out));
+                decoded_outputs = decoded_outputs.saturating_add(n_out);
+                if decoded_outputs > u64::from(heavy) {
+                    _heavy_turn = Some(self.take_heavy_turn()?);
+                }
             }
             let t_a = std::time::Instant::now();
             let created = self.expand_create_fks_wave(scripthash, &fks[i..i + 1], need)?;
@@ -1940,7 +1982,35 @@ impl Query {
         let outs = if let Some(counted) = counted {
             self.expand_creates_counted(scripthash, &fks, need, counted)?
         } else {
-            self.expand_create_fks_waved_uncounted(scripthash, &fks, need)?
+            let mut local = UnpagedOutputs::new(false);
+            let heavy = self.heavy_sh_creates();
+            self.expand_create_fks_waved(
+                scripthash,
+                &fks,
+                need,
+                |_| Ok(()),
+                |wave, wave_n_out| match wave {
+                    None => {
+                        if heavy > 0
+                            && !local.heavy_held
+                            && local.decoded_outputs.saturating_add(wave_n_out) > u64::from(heavy)
+                        {
+                            let turn = self.take_heavy_turn()?;
+                            #[cfg(debug_assertions)]
+                            {
+                                local._probe = self.sh_join_probe.enter(true);
+                            }
+                            local._turn = Some(turn);
+                            local.heavy_held = true;
+                        }
+                        Ok(())
+                    }
+                    Some(_) => {
+                        local.decoded_outputs = local.decoded_outputs.saturating_add(wave_n_out);
+                        Ok(())
+                    }
+                },
+            )?
         };
         let mut hits = Vec::new();
         for row in self.join_spends_wave(&outs, need, view)? {
@@ -1976,7 +2046,7 @@ impl Query {
         self.for_each_create_wave(
             fks,
             |_| Ok(()),
-            |chunk| {
+            |chunk, _| {
                 for create in self.load_sh_create_wave(chunk)? {
                     let Some((_tx, outs, _rels)) = &create.decoded_outs else {
                         return Err(StoreError::Corrupt(
@@ -2832,6 +2902,7 @@ pub struct ShHistoryWalk {
     wave: usize,
     creates: Option<Vec<(u32, Fk)>>,
     next: usize,
+    decoded_outputs: u64,
     held: BTreeMap<(u32, [u8; 32]), Fk>,
     done: bool,
 }
@@ -2845,6 +2916,7 @@ impl ShHistoryWalk {
             wave: wave.max(1),
             creates: None,
             next: 0,
+            decoded_outputs: 0,
             held: BTreeMap::new(),
             done: false,
         }
@@ -2859,20 +2931,39 @@ impl ShHistoryWalk {
         if self.done {
             return Ok(None);
         }
-        let admit = q.heavy_turn(q.scripthash_create_count(&self.scripthash)?)?;
+        let mut _admit = q.heavy_turn(q.scripthash_create_count(&self.scripthash)?)?;
         #[cfg(debug_assertions)]
-        let _probe = q.sh_join_probe.enter(admit.heavy);
-        #[cfg(not(debug_assertions))]
-        let _admit = admit;
-        let creates = match self.creates.take() {
-            Some(creates) => creates,
-            None => Self::creates_by_height(q, &self.scripthash, &self.view)?,
+        let mut _probe = q.sh_join_probe.enter(_admit.heavy);
+        if self.creates.is_none() {
+            self.creates = Some(Self::creates_by_height(q, &self.scripthash, &self.view)?);
+        }
+        let (fks, end, frontier) = {
+            let creates = self.creates.as_ref().expect("populated above");
+            let end = self.next.saturating_add(self.wave).min(creates.len());
+            let fks: Vec<Fk> = creates[self.next..end].iter().map(|(_, fk)| *fk).collect();
+            let frontier = creates.get(end).map(|(h, _)| *h);
+            (fks, end, frontier)
         };
-        let end = self.next.saturating_add(self.wave).min(creates.len());
-        let fks: Vec<Fk> = creates[self.next..end].iter().map(|(_, fk)| *fk).collect();
+        let heavy = q.heavy_sh_creates();
+        let mut step_n_out = 0u64;
+        if heavy > 0 && !_admit.heavy {
+            for chunk in fks.chunks(SH_JOIN_WAVE) {
+                let locs = q.store.tx_create_loc_range_batch(chunk)?;
+                for loc in locs {
+                    let n_out = loc.map_or(1, |l| u64::from(l.n_out));
+                    step_n_out = step_n_out.saturating_add(n_out);
+                }
+            }
+            if self.decoded_outputs.saturating_add(step_n_out) > u64::from(heavy) {
+                _admit = q.take_heavy_turn()?;
+                #[cfg(debug_assertions)]
+                {
+                    _probe = q.sh_join_probe.enter(true);
+                }
+            }
+        }
+        self.decoded_outputs = self.decoded_outputs.saturating_add(step_n_out);
         self.next = end;
-        let frontier = creates.get(end).map(|(h, _)| *h);
-        self.creates = Some(creates);
         // One step's creates decode in output-bounded waves: a wave holds at
         // most the wave budget of decoded outputs, except a create with more
         // outputs than the budget, which the walk does not refuse and decodes
