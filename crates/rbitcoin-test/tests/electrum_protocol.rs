@@ -2107,6 +2107,53 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         "the refusal names the member that failed: {child_refused}"
     );
     assert!(!mp.contains(&pkg2.compute_txid()), "{child_refused}");
+    // The fee cap leaves a member without a known fee to admission, which
+    // names the reason: one that spends more than it has, and one that spends
+    // an OP_RETURN output of its own package. The next member is not priced
+    // from the refused one's outputs. An invalid member has no fee either.
+    let mut overspend = pkg2.clone();
+    overspend.output[0].value = Amount::from_sat(50_0000_0001);
+    let mut burn = pkg2.clone();
+    burn.output[0].script_pubkey = bitcoin::ScriptBuf::from_bytes(vec![0x6a]);
+    let spend_of = |parent: &bitcoin::Transaction, value| {
+        rbitcoin_consensus::testutil::tx_v2(
+            vec![rbitcoin_consensus::testutil::tx_in_rbf(
+                parent.compute_txid(),
+                0,
+            )],
+            vec![rbitcoin_consensus::testutil::op_true_out(value)],
+        )
+    };
+    let from_overspend = spend_of(&overspend, 1);
+    let from_burn = spend_of(&burn, 1);
+    let from_burn_high = spend_of(&burn, 50_0000_0000 - 2_000);
+    let grandchild = spend_of(&from_burn_high, 1);
+    let mut twice = pkg2.clone();
+    twice.input.push(twice.input[0].clone());
+    let belowout = "bad-txns-in-belowout";
+    let script = "mempool-script-verify-flag-failed";
+    for (id, txs, refused_at, reason) in [
+        (66, vec![&overspend], 0, belowout),
+        (67, vec![&burn, &from_burn], 1, script),
+        (68, vec![&overspend, &from_overspend], 0, belowout),
+        (69, vec![&burn, &from_burn_high, &grandchild], 1, script),
+        (70, vec![&twice], 0, "bad-txns-inputs-duplicate"),
+    ] {
+        let hexes: Vec<_> = txs
+            .iter()
+            .map(|tx| bitcoin::consensus::encode::serialize_hex(*tx))
+            .collect();
+        let method = "blockchain.transaction.broadcast_package";
+        let refused = rpc(&mut stream, id, method, json!([hexes])).await;
+        let errors = refused["result"]["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{refused}");
+        let member: &bitcoin::Transaction = txs[refused_at];
+        let member = member.compute_txid().to_string();
+        assert_eq!(errors[0]["txid"], member, "{refused}");
+        let got = errors[0]["error"].as_str().unwrap();
+        assert!(got.starts_with(reason), "{refused}");
+        assert!(!mp.contains(&txs[0].compute_txid()), "{refused}");
+    }
     let packed2 = rpc(
         &mut stream,
         10,

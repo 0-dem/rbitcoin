@@ -3900,15 +3900,30 @@ async fn admit_broadcast_package(
         budget,
         ApiSurface::Electrum,
         rbitcoin_net::off_pool_budgeted(move || {
+            // Admission refuses a member without a known fee, so its outputs
+            // do not price a later member.
+            let mut refused = std::collections::HashSet::new();
             txs_fee
                 .iter()
                 .find(|tx| {
-                    rbitcoin_net::package_tx_fee_exceeds_max(
-                        &mp_fee,
-                        tx,
-                        &txs_fee,
-                        rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB,
-                    ) == Some(true)
+                    let over = if tx
+                        .input
+                        .iter()
+                        .any(|i| refused.contains(&i.previous_output.txid))
+                    {
+                        None
+                    } else {
+                        rbitcoin_net::package_tx_fee_exceeds_max(
+                            &mp_fee,
+                            tx,
+                            &txs_fee,
+                            rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB,
+                        )
+                    };
+                    if over.is_none() {
+                        refused.insert(tx.compute_txid());
+                    }
+                    over == Some(true)
                 })
                 .cloned()
         }),
