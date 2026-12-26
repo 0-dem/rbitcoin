@@ -325,7 +325,8 @@ fn sorted_head_walk_crosses_chunk_and_page_boundaries() {
         .enumerate()
         .map(|(i, (k, v))| (k, if i % 7 == 3 { empty } else { v }))
         .collect();
-    let path = tmp();
+    let dir = crate::testutil::tmp("shsort");
+    let path = dir.path.join("head");
     let h = SortedHead::write(&path, &data).unwrap();
     let mut seen = Vec::new();
     h.for_each_occupied(|k, v| {
@@ -346,14 +347,16 @@ fn sorted_head_walk_crosses_chunk_and_page_boundaries() {
 
 #[test]
 fn sorted_head_walk_of_empty_file_visits_nothing() {
-    let path = tmp();
+    let dir = crate::testutil::tmp("shsort");
+    let path = dir.path.join("head");
     let h = SortedHead::write(&path, &[]).unwrap();
     h.for_each_occupied(|_, _| panic!("no records")).unwrap();
 }
 
 #[test]
 fn sorted_head_write_leaves_no_tmp_and_errors_stop_the_walk() {
-    let path = tmp();
+    let dir = crate::testutil::tmp("shsort");
+    let path = dir.path.join("head");
     let h = SortedHead::write(&path, &recs(400)).unwrap();
     assert!(
         !rbitcoin_store::file::tmp_sidecar_path(&path).exists(),

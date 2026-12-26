@@ -437,7 +437,8 @@ fn sh_mphf_opens_legacy_footerless_and_rejects_bad_footer() {
 
 #[test]
 fn mphf_walk_crosses_the_val_chunk_boundary() {
-    let base = tmp("sh-mphf-walk").join("l1");
+    let dir = tmp("sh-mphf-walk");
+    let base = dir.path.join("l1");
     let n = (VAL_WALK_WORDS + 1_000) as u32;
     let k32 = |i: u32| {
         let mut k = [0u8; SH_HEAD_KEY_LEN];
