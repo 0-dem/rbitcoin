@@ -2058,7 +2058,7 @@ pub struct MempoolHub {
     /// Electrum, BlindBit, RPC): half the script workers, at least one, so
     /// their script work cannot fill the pool block validation shares.
     api_script_lane: Arc<tokio::sync::Semaphore>,
-    /// One orphan's admit under [`OrphanTurn::Shared`]. Fair, so the trees of
+    /// One orphan's admit under `OrphanTurn::Shared`. Fair, so the trees of
     /// several parents alternate. A test holds it to keep that pass out.
     #[doc(hidden)]
     pub orphan_turn: tokio::sync::Mutex<()>,
