@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "label": "coverage",
-  "message": "93.80%",
+  "message": "94.04%",
   "color": "brightgreen",
-  "pct": 93.8,
-  "lh": 153055,
-  "lf": 163169,
+  "pct": 94.04,
+  "lh": 153618,
+  "lf": 163352,
   "gate": 92,
   "scope": "production",
-  "sha": "0ca4d8d3682b",
+  "sha": "7ec8428c5c10",
   "date": "2026-12-26",
   "crates": [
     {
@@ -19,9 +19,9 @@
     },
     {
       "name": "rbitcoin-consensus",
-      "lh": 7688,
+      "lh": 7686,
       "lf": 7832,
-      "pct": 98.16
+      "pct": 98.14
     },
     {
       "name": "rbitcoin-electrum",
@@ -37,33 +37,33 @@
     },
     {
       "name": "rbitcoin-ibd",
-      "lh": 16297,
+      "lh": 16299,
       "lf": 17290,
-      "pct": 94.26
+      "pct": 94.27
     },
     {
       "name": "rbitcoin-log",
-      "lh": 527,
-      "lf": 543,
-      "pct": 97.05
+      "lh": 529,
+      "lf": 545,
+      "pct": 97.06
     },
     {
       "name": "rbitcoin-mempool",
-      "lh": 7442,
-      "lf": 7712,
-      "pct": 96.5
+      "lh": 7470,
+      "lf": 7738,
+      "pct": 96.54
     },
     {
       "name": "rbitcoin-net",
-      "lh": 36067,
-      "lf": 38009,
-      "pct": 94.89
+      "lh": 36138,
+      "lf": 38078,
+      "pct": 94.91
     },
     {
       "name": "rbitcoin-node",
-      "lh": 6153,
-      "lf": 6893,
-      "pct": 89.26
+      "lh": 6185,
+      "lf": 6924,
+      "pct": 89.33
     },
     {
       "name": "rbitcoin-p521",
@@ -79,27 +79,27 @@
     },
     {
       "name": "rbitcoin-query",
-      "lh": 21376,
+      "lh": 21407,
       "lf": 22865,
-      "pct": 93.49
+      "pct": 93.62
     },
     {
       "name": "rbitcoin-rpc",
-      "lh": 9983,
-      "lf": 10558,
+      "lh": 9992,
+      "lf": 10568,
       "pct": 94.55
     },
     {
       "name": "rbitcoin-store",
-      "lh": 35039,
-      "lf": 38196,
-      "pct": 91.73
+      "lh": 35431,
+      "lf": 38244,
+      "pct": 92.64
     },
     {
       "name": "rbitcoin-sv2",
-      "lh": 1027,
-      "lf": 1114,
-      "pct": 92.19
+      "lh": 1025,
+      "lf": 1111,
+      "pct": 92.26
     }
   ]
 }
