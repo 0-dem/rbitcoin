@@ -1968,9 +1968,13 @@ pub(crate) fn lookup_utxos_pinned(
     let misc =
         |e: rbitcoin_query::QueryError| UtxoLookupError::Rpc(rpc_error(ERR_MISC, e.to_string()));
     let mut last_error = "chain view moved";
+    let since = std::time::Instant::now();
     for attempt in 0..UTXO_VIEW_SAMPLES {
-        let settle0 = rbitcoin_net::pool_settle(Some(ctx.mempool.as_ref()));
-        if rbitcoin_net::require_settled(Some(ctx.mempool.as_ref()), settle0).is_err() {
+        let settle0 = rbitcoin_net::pool_settle_for_coins(&ctx.mempool, since);
+        // Odd: the wait ran out. A hold that starts after an even answer is
+        // seen by the check below, and the next sample waits for it.
+        if settle0 % 2 == 1 {
+            rbitcoin_net::SETTLE_WAITS.refused.add(1);
             return Err(UtxoLookupError::Busy("chain view moved"));
         }
         let view = match ctx.query.sample_utxo_view().map_err(misc)? {
