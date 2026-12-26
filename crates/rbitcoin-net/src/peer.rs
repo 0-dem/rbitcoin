@@ -8258,8 +8258,7 @@ async fn on_cmpctblock_header_announce(
     )
 }
 
-#[doc(hidden)]
-pub fn on_cmpctblock_reject_fast(
+fn on_cmpctblock_reject_fast(
     hub: &ChainHub,
     follow: &mut PeerFollowState,
     session: Option<&crate::peers::LivePeer>,

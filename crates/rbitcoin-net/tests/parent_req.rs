@@ -207,9 +207,9 @@ fn tracker_with_shared_hashes(peers: u64, hashes: u32) -> ParentTracker {
 /// The peer that holds their requests going away, its notfounds, and a
 /// heartbeat over hashes another peer is asking for all run under the
 /// tracker mutex. The first two fetch the rows of a hash at most eight
-/// times per hash, not once per waiter, and the heartbeat fetches no rows
-/// of a hash another peer is being asked for. Pins fetches (`Slots`
-/// charges each one the slot's row count), not time.
+/// times per hash, not once per waiter, and a subsequent heartbeat after
+/// deferral fetches zero entries for hashes another peer is being asked for.
+/// Pins fetches (`Slots` charges each one the slot's row count), not time.
 #[test]
 fn work_on_shared_hashes_is_linear_in_rows() {
     let (peers, hashes) = (40u64, 400u32);
@@ -239,8 +239,8 @@ fn work_on_shared_hashes_is_linear_in_rows() {
     );
     assert_eq!(
         t.by_hash.take_steps(),
-        u64::from(hashes),
-        "a heartbeat reads one entry for each hash another peer is asked for"
+        0,
+        "a heartbeat after deferral skips hashes another peer is asked for"
     );
 
     let mut t = tracker_with_shared_hashes(peers, hashes);

@@ -3281,13 +3281,15 @@ async fn earlier_block_does_not_replace_best_known() {
     );
     follow.cmpct_version = 2;
     let hsi = HeaderAndShortIds::from_block(&early, 1, 2, &[0]).unwrap();
-    assert!(on_cmpctblock_reject_fast(
+    on_cmpctblock(
         &hub,
+        &out_tx,
         &mut follow,
         Some(peer.as_ref()),
-        &hsi,
-        early.block_hash(),
-    ));
+        &bitcoin::p2p::message_compact_blocks::CmpctBlock { compact_block: hsi },
+    )
+    .await
+    .unwrap();
     assert_eq!(
         peer.best_known(),
         Some(tip),

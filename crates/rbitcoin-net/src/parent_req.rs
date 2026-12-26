@@ -572,6 +572,7 @@ impl ParentTracker {
             let inflight = self.inflight_peers(&hash);
             for (peer, exp, wtxid) in inflight {
                 self.fail_inflight(&hash, peer, exp, wtxid);
+                self.release_waiters(&hash, wtxid);
             }
             if self.slot_all_failed(&hash) {
                 self.remove_hash(&hash);
