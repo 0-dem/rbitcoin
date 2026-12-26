@@ -471,3 +471,37 @@ fn mphf_walk_crosses_the_val_chunk_boundary() {
         .collect();
     assert_eq!(seen, want);
 }
+
+#[test]
+fn mphf_walk_rereads_slab_words_replaced_mid_chunk() {
+    // Both slots sit in one walk chunk. While `f` handles whichever comes
+    // first, a writer replaces the other slab (and could free the old one).
+    // The walk must hand `f` the replacement, not the word sampled with the
+    // chunk, or it would read body space the writer has released.
+    for replacement in [ShHeadValue::slab(1, 3, 12288), ShHeadValue::Empty] {
+        let dir = tmp("sh-mphf-reread");
+        let base = dir.path.join("00");
+        let a = ShHeadValue::slab(0, 2, 4096);
+        let b = ShHeadValue::slab(0, 2, 8192);
+        let h = MphfHead::write_pack8(
+            &base,
+            &[(key(1), pack8(&a).unwrap()), (key(2), pack8(&b).unwrap())],
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        h.for_each_occupied(|_, v| {
+            if seen.is_empty() {
+                let other = if v == a { key(2) } else { key(1) };
+                assert!(h.update_value(&other, &replacement).unwrap());
+            }
+            seen.push(v);
+            Ok(())
+        })
+        .unwrap();
+        let mut want = vec![seen[0].clone()];
+        if replacement != ShHeadValue::Empty {
+            want.push(replacement.clone());
+        }
+        assert_eq!(seen, want, "replacement {replacement:?}");
+    }
+}

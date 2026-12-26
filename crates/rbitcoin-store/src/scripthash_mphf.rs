@@ -337,6 +337,13 @@ impl MphfHead {
 
     /// Visit every non-empty `.val` word. Reads [`VAL_WALK_WORDS`] words per
     /// `pread`. Keys are not stored, so `f` gets a zero key.
+    ///
+    /// A slab or extent word names body space a writer frees right after it
+    /// publishes a replacement, and writers run beside this walk under the
+    /// shard's read lock. Such a word is re-read from `.val` just before `f`
+    /// sees it, so `f` gets the same word a one-slot read would have given,
+    /// not one sampled up to a chunk earlier. Inline and empty words name no
+    /// body space and come from the chunk.
     pub fn for_each_occupied(
         &self,
         mut f: impl FnMut(ShHeadKey, ShHeadValue) -> Result<(), StoreError>,
@@ -353,8 +360,11 @@ impl MphfHead {
             let chunk = &mut buf[..m * 8];
             pread_file_exact(&self.val_file, slot * 8, chunk)
                 .map_err(|e| StoreError::io(val_path(&self.base), e))?;
-            for w in chunk.as_chunks::<8>().0 {
-                let v = unpack8(u64::from_le_bytes(*w))?;
+            for (i, w) in chunk.as_chunks::<8>().0.iter().enumerate() {
+                let mut v = unpack8(u64::from_le_bytes(*w))?;
+                if matches!(v, ShHeadValue::Slab { .. } | ShHeadValue::Extent { .. }) {
+                    v = self.read_val(slot + i as u64)?;
+                }
                 if !v.is_empty() {
                     f(dummy, v)?;
                 }
