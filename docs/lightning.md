@@ -40,7 +40,7 @@ No other Lightning channel monitor above uses it.
 | Surface | Works **without** `--sh-index` | Needs `--sh-index` (fail closed if off) |
 |---------|--------------------------------|------------------------------------------|
 | **RPC** | chain, `getblock` / `getrawtransaction`, `gettxout`, `sendrawtransaction`, fees, mempool | none for LN |
-| **Electrum** | `server.*`, headers / `blockchain.block.header`, `transaction.get` / `get_merkle` / `broadcast`, `estimatefee` / `relayfee` / `mempool.get_info`, `outpoint.*` | `blockchain.scripthash.*`, `blockchain.tweaks.subscribe`, `blockchain.silentpayments.*`, scripthash `asof:` |
+| **Electrum** | `server.*`, headers / `blockchain.block.header`, `transaction.get` / `get_merkle` / `broadcast`, `estimatefee` / `relayfee` / `mempool.get_info`, `outpoint.*`, `blockchain.tweaks.subscribe`, `blockchain.silentpayments.*` | `blockchain.scripthash.*`, scripthash `asof:` |
 | **Esplora REST** | tip, `/block/*`, `/tx/*` (raw / status / outspend / merkle*), `/mempool`, `/fee-estimates`, `POST /tx`, `GET /block-height/{height}/tx/{index}`, `GET /block-height/{height}/tx/{index}/out/{vout}`, `GET /tx/{txid}/out/{vout}`, `POST /block-heights/txs/outs` | `/address/*`, `/scripthash/*`, `POST /addresses/*`, `POST /scripthashes/*` |
 
 Fail closed (never empty history/utxo that looks like a new wallet):
