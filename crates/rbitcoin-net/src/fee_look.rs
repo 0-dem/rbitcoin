@@ -50,15 +50,16 @@ pub fn tx_output_sum_sat(tx: &Transaction) -> Option<u64> {
 }
 
 fn prevout_txout(hub: &MempoolHub, op: &OutPoint) -> Option<TxOut> {
-    if let Some(out) = hub.live_output(op) {
-        // Admission still loads this output. Pricing it turns a 1 sat spend
-        // into the fee cap and hides the script reject.
-        if is_unspendable(out.script_pubkey.as_bytes()) {
-            return None;
-        }
-        return Some(out);
+    match hub.live_output(op) {
+        Some(out) => spendable(out),
+        None => hub.utxo_provider().get_txout(op),
     }
-    hub.utxo_provider().get_txout(op)
+}
+
+/// Admission still loads an unspendable output. Pricing it turns a 1 sat
+/// spend into the fee cap and hides the script reject.
+fn spendable(out: TxOut) -> Option<TxOut> {
+    (!is_unspendable(out.script_pubkey.as_bytes())).then_some(out)
 }
 
 fn tx_fee_sat_from_prevouts(hub: &MempoolHub, tx: &Transaction) -> TxFeeLook {
@@ -91,15 +92,16 @@ fn prevout_txout_in_package(
 ) -> Option<TxOut> {
     for tx in package {
         if tx.compute_txid() == op.txid {
-            return tx.output.get(op.vout as usize).cloned();
+            return tx.output.get(op.vout as usize).cloned().and_then(spendable);
         }
     }
     prevout_txout(hub, op)
 }
 
 /// Core `submitpackage`: the member's modified fee over its sigop-adjusted
-/// vsize is above `max_sat_kvb`. `None` when an input resolves in neither
-/// the package, the mempool nor the chain: the member fails alone.
+/// vsize is above `max_sat_kvb`. `None` when the fee is unknown: an input
+/// resolves to no spendable output of the package, the mempool or the chain,
+/// or the member spends more than it has. Admission names its real reason.
 #[doc(hidden)]
 pub fn package_tx_fee_exceeds_max(
     hub: &MempoolHub,
@@ -112,18 +114,13 @@ pub fn package_tx_fee_exceeds_max(
         .iter()
         .map(|inp| prevout_txout_in_package(hub, &inp.previous_output, package))
         .collect::<Option<Vec<_>>>()?;
-    let fee = prevouts
-        .iter()
-        .try_fold(0u64, |a, o| a.checked_add(o.value.to_sat()))
-        .zip(tx_output_sum_sat(tx))
-        .and_then(|(in_sum, out_sum)| in_sum.checked_sub(out_sum));
-    // An overflowing or negative fee is over any cap but zero.
-    Some(match fee {
-        Some(fee) => feerate_exceeds_max(
+    let in_vals = prevouts.iter().map(|o| Some(o.value.to_sat()));
+    match fold_tx_fee_sat(in_vals, tx_output_sum_sat(tx)) {
+        TxFeeLook::Fee(fee) => Some(feerate_exceeds_max(
             modified_fee_sat(fee, hub.fee_delta(&tx.compute_txid())),
             hub.sigops_adjusted_weight(tx, &prevouts),
             max_sat_kvb,
-        ),
-        None => max_sat_kvb != 0,
-    })
+        )),
+        TxFeeLook::Overflow | TxFeeLook::MissingPrevout => None,
+    }
 }
