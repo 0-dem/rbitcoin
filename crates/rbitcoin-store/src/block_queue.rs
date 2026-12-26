@@ -19,7 +19,7 @@
 
 use crate::error::StoreError;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -88,199 +88,173 @@ pub struct QueuedBlockMeta {
     pub resolve_complete: bool,
 }
 
-/// Height → queue id, from the lowest queued height.
-///
-/// A hole is an empty slot. `start` is a dropped prefix. It stays until it is
-/// at least as long as the live tail, then the tail is moved once.
-/// `u32::MAX` is the unknown-height row. It is one id beside the window, not
-/// a slot four billion entries past the low height.
+/// Values from the lowest key held to the highest, one slot per key, so a
+/// lookup is one index. Both end slots are always filled.
+#[derive(Debug)]
+pub struct Window<T> {
+    base: u64,
+    slots: VecDeque<Option<T>>,
+    live: usize,
+}
+
+impl<T> Window<T> {
+    fn new() -> Self {
+        Self {
+            base: 0,
+            slots: VecDeque::new(),
+            live: 0,
+        }
+    }
+
+    /// Slots held, counting the empty ones between two keys.
+    pub fn span(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn len(&self) -> usize {
+        self.live
+    }
+
+    fn lowest(&self) -> Option<u64> {
+        self.slots.front().map(|_| self.base)
+    }
+
+    fn highest(&self) -> Option<u64> {
+        let last = self.slots.len().checked_sub(1)?;
+        Some(self.base + last as u64)
+    }
+
+    fn index_of(&self, key: u64) -> Option<usize> {
+        usize::try_from(key.checked_sub(self.base)?).ok()
+    }
+
+    fn get(&self, key: u64) -> Option<&T> {
+        self.slots.get(self.index_of(key)?)?.as_ref()
+    }
+
+    fn get_mut(&mut self, key: u64) -> Option<&mut T> {
+        let i = self.index_of(key)?;
+        self.slots.get_mut(i)?.as_mut()
+    }
+
+    fn insert(&mut self, key: u64, value: T) {
+        if self.slots.is_empty() {
+            self.base = key;
+        }
+        for _ in key..self.base {
+            self.slots.push_front(None);
+        }
+        self.base = self.base.min(key);
+        let i = (key - self.base) as usize;
+        let len = self.slots.len().max(i + 1);
+        self.slots.resize_with(len, || None);
+        if self.slots[i].replace(value).is_none() {
+            self.live += 1;
+        }
+    }
+
+    fn remove(&mut self, key: u64) -> Option<T> {
+        let i = self.index_of(key)?;
+        let value = self.slots.get_mut(i)?.take()?;
+        self.live -= 1;
+        while let Some(None) = self.slots.front() {
+            self.slots.pop_front();
+            self.base += 1;
+        }
+        while let Some(None) = self.slots.back() {
+            self.slots.pop_back();
+        }
+        // A drained queue gives its memory back.
+        if self.slots.is_empty() {
+            self.slots = VecDeque::new();
+        }
+        Some(value)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u64, &T)> {
+        self.range(0, u64::MAX)
+    }
+
+    /// Held keys in `lo..=hi`, ascending.
+    fn range(&self, lo: u64, hi: u64) -> impl Iterator<Item = (u64, &T)> {
+        let from = lo.max(self.base);
+        (from..=hi)
+            .zip(self.slots.iter().skip((from - self.base) as usize))
+            .filter_map(|(key, slot)| Some((key, slot.as_ref()?)))
+    }
+}
+
+/// Height → queue id. The unknown height, `u32::MAX`, has its own field:
+/// a slot for it would stretch the window over every height below it.
 #[derive(Debug)]
 pub struct HeightWindow {
-    base: u32,
-    start: usize,
-    slots: Vec<Option<u64>>,
-    live: usize,
+    known: Window<u64>,
     unknown: Option<u64>,
 }
 
 impl HeightWindow {
     fn new() -> Self {
         Self {
-            base: 0,
-            start: 0,
-            slots: Vec::new(),
-            live: 0,
+            known: Window::new(),
             unknown: None,
         }
     }
 
     /// Slots in the height window. The unknown-height row is not one of them.
     pub fn span(&self) -> usize {
-        self.slots.len()
+        self.known.span()
     }
 
     /// Lowest height still queued.
     pub fn lowest(&self) -> Option<u32> {
-        if self.live == 0 {
-            self.unknown.map(|_| u32::MAX)
-        } else {
-            Some(self.base + self.start as u32)
-        }
+        let known = self.known.lowest().map(|h| h as u32);
+        known.or(self.unknown.map(|_| u32::MAX))
     }
 
     /// Highest height still queued.
     pub fn highest(&self) -> Option<u32> {
-        if self.unknown.is_some() {
-            Some(u32::MAX)
-        } else if self.live == 0 {
-            None
-        } else {
-            Some(self.base + self.slots.len() as u32 - 1)
-        }
+        let unknown = self.unknown.map(|_| u32::MAX);
+        unknown.or(self.known.highest().map(|h| h as u32))
     }
 
     pub fn get(&self, height: u32) -> Option<u64> {
         if height == u32::MAX {
             return self.unknown;
         }
-        let i = self.index_of(height)?;
-        if i < self.start {
-            return None;
-        }
-        self.slots.get(i).copied().flatten()
+        self.known.get(u64::from(height)).copied()
     }
 
     pub fn contains(&self, height: u32) -> bool {
         self.get(height).is_some()
     }
 
-    pub fn insert(&mut self, height: u32, id: u64) -> Option<u64> {
+    pub fn insert(&mut self, height: u32, id: u64) {
         if height == u32::MAX {
-            return self.unknown.replace(id);
+            self.unknown = Some(id);
+        } else {
+            self.known.insert(u64::from(height), id);
         }
-        if self.live == 0 {
-            self.base = height;
-            self.start = 0;
-            self.slots.clear();
-            self.slots.push(Some(id));
-            self.live = 1;
-            return None;
-        }
-        if height < self.base {
-            let gap = (self.base - height) as usize;
-            self.slots.splice(0..0, std::iter::repeat_n(None, gap));
-            self.base = height;
-            self.slots[0] = Some(id);
-            self.start = 0;
-            self.live += 1;
-            return None;
-        }
-        let i = (height - self.base) as usize;
-        if i < self.start {
-            self.slots[i] = Some(id);
-            self.start = i;
-            self.live += 1;
-            return None;
-        }
-        if i >= self.slots.len() {
-            self.slots.resize(i + 1, None);
-        }
-        let prev = self.slots[i].replace(id);
-        if prev.is_none() {
-            self.live += 1;
-        }
-        prev
     }
 
     pub fn remove(&mut self, height: u32) -> Option<u64> {
         if height == u32::MAX {
             return self.unknown.take();
         }
-        let i = self.index_of(height)?;
-        if i < self.start {
-            return None;
-        }
-        let prev = self.slots.get_mut(i)?.take()?;
-        self.live -= 1;
-        self.trim();
-        Some(prev)
-    }
-
-    fn index_of(&self, height: u32) -> Option<usize> {
-        height.checked_sub(self.base).map(|d| d as usize)
-    }
-
-    fn trim(&mut self) {
-        if self.live == 0 {
-            self.base = 0;
-            self.start = 0;
-            self.slots.clear();
-            self.slots.shrink_to_fit();
-            return;
-        }
-        while self.start < self.slots.len() && self.slots[self.start].is_none() {
-            self.start += 1;
-        }
-        while self.slots.len() > self.start && self.slots.last().is_some_and(|slot| slot.is_none())
-        {
-            self.slots.pop();
-        }
-        let tail = self.slots.len() - self.start;
-        if self.start > 0 && self.start >= tail {
-            let kept = self.slots.split_off(self.start);
-            self.base = self.base.saturating_add(self.start as u32);
-            self.start = 0;
-            self.slots = kept;
-            self.slots.shrink_to_fit();
-        }
+        self.known.remove(u64::from(height))
     }
 
     /// Occupied ids whose height is in `lo..=hi`. The unknown-height row is
     /// included only when the span includes `u32::MAX`.
-    fn ids_in_span(&self, lo: u32, hi: u32) -> Vec<(u32, u64)> {
-        let mut out = Vec::new();
-        if lo > hi {
-            return out;
-        }
-        if self.live > 0 && !self.slots.is_empty() && lo < u32::MAX {
-            // `base` can sit at `u32::MAX - 1` with one slot. Adding the
-            // length first overflows that height in debug.
-            let last = self
-                .base
-                .saturating_add(u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX));
-            if hi >= self.base && lo <= last {
-                let from_h = lo.max(self.base);
-                let to_h = hi.min(last);
-                let mut i = (from_h - self.base) as usize;
-                let end = (to_h - self.base) as usize;
-                if i < self.start {
-                    i = self.start;
-                }
-                while i <= end && i < self.slots.len() {
-                    if let Some(id) = self.slots[i] {
-                        out.push((self.base + i as u32, id));
-                    }
-                    i += 1;
-                }
-            }
-        }
-        if hi == u32::MAX {
-            if let Some(id) = self.unknown {
-                out.push((u32::MAX, id));
-            }
-        }
-        out
+    fn ids_in_span(&self, lo: u32, hi: u32) -> impl Iterator<Item = (u32, u64)> + '_ {
+        let unknown = self.unknown.filter(|_| hi == u32::MAX);
+        self.known
+            .range(u64::from(lo), u64::from(hi))
+            .map(|(h, &id)| (h as u32, id))
+            .chain(unknown.map(|id| (u32::MAX, id)))
     }
 
     fn heights(&self) -> impl Iterator<Item = u32> + '_ {
-        let base = self.base;
-        let unknown = self.unknown.map(|_| u32::MAX);
-        self.slots
-            .iter()
-            .enumerate()
-            .skip(self.start)
-            .filter_map(move |(i, slot)| slot.map(|_| base + i as u32))
-            .chain(unknown)
+        self.ids_in_span(0, u32::MAX).map(|(h, _)| h)
     }
 }
 
@@ -342,10 +316,11 @@ impl QueuedHeights {
 /// `block_queue/` dir.
 pub struct BlockQueue {
     pub next_id: AtomicU64,
-    /// id → entry. A window from the oldest live id.
-    pub index: IdWindow,
+    /// id → entry. Ids come from `fetch_add(1)`, so the live ones are a window
+    /// from the oldest.
+    pub index: Window<IndexEntry>,
     /// First-wins height → id. A window from the lowest queued height.
-    /// Height APIs must not walk `index.values()`.
+    /// Height APIs must not walk `index`.
     pub height_to_id: HeightWindow,
     /// Hash → heights that still hold that hash. One height stays inline.
     /// `has_hash` is one map lookup.
@@ -369,141 +344,6 @@ pub struct IndexEntry {
     pub sender: Option<u64>,
 }
 
-/// Queue id → row. Ids come from `fetch_add(1)`, so the live ids are a
-/// window from the oldest survivor. A dropped prefix stays until it is at
-/// least as long as the live tail, then the tail is moved once.
-#[derive(Debug)]
-pub struct IdWindow {
-    base: u64,
-    start: usize,
-    slots: Vec<Option<IndexEntry>>,
-    live: usize,
-}
-
-impl IdWindow {
-    fn new() -> Self {
-        Self {
-            base: 0,
-            start: 0,
-            slots: Vec::new(),
-            live: 0,
-        }
-    }
-
-    /// Slots in the id window, including a hole that has not been compacted.
-    pub fn span(&self) -> usize {
-        self.slots.len()
-    }
-
-    fn len(&self) -> usize {
-        self.live
-    }
-
-    fn get(&self, id: u64) -> Option<&IndexEntry> {
-        let i = self.index_of(id)?;
-        if i < self.start {
-            return None;
-        }
-        self.slots.get(i)?.as_ref()
-    }
-
-    fn get_mut(&mut self, id: u64) -> Option<&mut IndexEntry> {
-        let i = self.index_of(id)?;
-        if i < self.start {
-            return None;
-        }
-        self.slots.get_mut(i)?.as_mut()
-    }
-
-    fn insert(&mut self, id: u64, entry: IndexEntry) {
-        if self.live == 0 {
-            self.base = id;
-            self.start = 0;
-            self.slots.clear();
-            self.slots.push(Some(entry));
-            self.live = 1;
-            return;
-        }
-        if id < self.base {
-            let gap = usize::try_from(self.base - id).unwrap_or(usize::MAX);
-            self.slots.splice(0..0, std::iter::repeat_n(None, gap));
-            self.base = id;
-            self.start = 0;
-            self.slots[0] = Some(entry);
-            self.live += 1;
-            return;
-        }
-        let i = (id - self.base) as usize;
-        if i >= self.slots.len() {
-            self.slots.resize(i + 1, None);
-        }
-        if self.slots[i].is_none() {
-            self.live += 1;
-        }
-        self.slots[i] = Some(entry);
-    }
-
-    fn remove(&mut self, id: u64) -> Option<IndexEntry> {
-        let i = self.index_of(id)?;
-        if i < self.start {
-            return None;
-        }
-        let prev = self.slots.get_mut(i)?.take()?;
-        self.live -= 1;
-        self.trim();
-        Some(prev)
-    }
-
-    fn ids(&self) -> Vec<u64> {
-        self.iter().map(|(id, _)| id).collect()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (u64, &IndexEntry)> {
-        let base = self.base;
-        self.slots
-            .iter()
-            .enumerate()
-            .skip(self.start)
-            .filter_map(move |(i, slot)| slot.as_ref().map(|entry| (base + i as u64, entry)))
-    }
-
-    fn values(&self) -> impl Iterator<Item = &IndexEntry> {
-        self.slots
-            .iter()
-            .skip(self.start)
-            .filter_map(Option::as_ref)
-    }
-
-    fn index_of(&self, id: u64) -> Option<usize> {
-        id.checked_sub(self.base).map(|d| d as usize)
-    }
-
-    fn trim(&mut self) {
-        if self.live == 0 {
-            self.base = 0;
-            self.start = 0;
-            self.slots.clear();
-            self.slots.shrink_to_fit();
-            return;
-        }
-        while self.start < self.slots.len() && self.slots[self.start].is_none() {
-            self.start += 1;
-        }
-        while self.slots.len() > self.start && self.slots.last().is_some_and(|slot| slot.is_none())
-        {
-            self.slots.pop();
-        }
-        let tail = self.slots.len() - self.start;
-        if self.start > 0 && self.start >= tail {
-            let kept = self.slots.split_off(self.start);
-            self.base = self.base.saturating_add(self.start as u64);
-            self.start = 0;
-            self.slots = kept;
-            self.slots.shrink_to_fit();
-        }
-    }
-}
-
 impl BlockQueue {
     /// Create an empty in-RAM queue. Legacy on-disk `store_dir/block_queue/` is
     /// not loaded (redownload after restart); best-effort remove stale files.
@@ -519,7 +359,7 @@ impl BlockQueue {
     pub fn empty() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            index: IdWindow::new(),
+            index: Window::new(),
             height_to_id: HeightWindow::new(),
             by_hash: HashMap::new(),
             bytes: 0,
@@ -635,7 +475,7 @@ impl BlockQueue {
 
     /// List all ids ascending.
     pub fn ids(&self) -> Vec<u64> {
-        self.index.ids()
+        self.index.iter().map(|(id, _)| id).collect()
     }
 
     /// Remove after confirm-write / permanent reject.
@@ -762,8 +602,8 @@ impl BlockQueue {
     /// lookup finished. It must not take this queue's lock again.
     pub fn count_rows(&self, mut keep: impl FnMut(u32, bool) -> bool) -> usize {
         self.index
-            .values()
-            .filter(|e| keep(e.height, e.resolve_complete))
+            .iter()
+            .filter(|(_, e)| keep(e.height, e.resolve_complete))
             .count()
     }
 
@@ -836,7 +676,6 @@ impl BlockQueue {
     pub fn hashes_in_span(&self, lo: u32, hi: u32) -> Vec<(u32, [u8; 32])> {
         self.height_to_id
             .ids_in_span(lo, hi)
-            .into_iter()
             .filter_map(|(height, id)| self.index.get(id).map(|e| (height, e.hash)))
             .collect()
     }
@@ -893,7 +732,7 @@ impl BlockQueue {
     pub fn raw_payloads(&self, heights: &[u32]) -> Vec<(u32, Vec<u8>)> {
         let want: HashSet<u32> = heights.iter().copied().collect();
         let mut out = Vec::new();
-        for e in self.index.values() {
+        for (_, e) in self.index.iter() {
             if !want.contains(&e.height) {
                 continue;
             }
