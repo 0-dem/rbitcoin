@@ -1267,6 +1267,79 @@ fn empty_locator_needs_a_body(hub: &std::sync::Arc<rbitcoin_net::chain::ChainHub
     );
 }
 
+/// A full block with valid proof of work that breaks a rule on connect
+/// disconnects its sender, as Core's `MaybePunishNodeForBlock` does. A manual
+/// peer is kept, and so is a peer that sends the block once it is known bad.
+async fn invalid_full_block_disconnects_its_sender(
+    hub: &rbitcoin_net::chain::ChainHub,
+    peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>,
+) {
+    let prev = hub.tip_hash().unwrap();
+    let time = hub.tip_header().unwrap().time.saturating_add(1);
+    let height = hub.tip_height().unwrap().saturating_add(1);
+    let bad = |fill: u8| {
+        let spend = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::ONE,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: bitcoin::Txid::from_byte_array([fill; 32]),
+                    vout: 0,
+                },
+                ..Default::default()
+            }],
+            output: vec![bitcoin::TxOut {
+                value: bitcoin::Amount::from_sat(1),
+                script_pubkey: op_true(),
+            }],
+        };
+        rbitcoin_consensus::mine_regtest_paying(prev, time, height, op_true(), vec![spend])
+    };
+    let (out_tx, _rx) = peer_out_channel();
+    let (first, second) = (bad(0xa1), bad(0xa2));
+    use rbitcoin_net::peers::PeerConnType::{Inbound, Manual};
+    for (port, id, conn, block, dropped) in [
+        (18480, 31, Inbound, &first, true),
+        (18481, 32, Inbound, &first, false),
+        (18482, 33, Manual, &second, false),
+    ] {
+        let sender = live_peer_as(peers, port, id, conn);
+        let mut follow = PeerFollowState::new();
+        follow.requested_blocks.ask(hub, block.block_hash());
+        on_block(hub, &out_tx, &mut follow, Some(sender.as_ref()), block)
+            .await
+            .unwrap();
+        assert!(hub.is_block_invalid(&block.block_hash()));
+        assert_eq!(sender.stop.load(Ordering::SeqCst), dropped, "peer {id}");
+        assert_eq!(follow.ban_score > 0, dropped, "peer {id}");
+    }
+    assert_eq!(hub.tip_hash(), Some(prev));
+
+    // An invalid block beside the tip is held unchecked until a child makes
+    // its branch the best one. The peer that sent only the child is kept.
+    let tip = rbitcoin_consensus::mine_regtest_paying(prev, time, height, op_true(), vec![]);
+    let parent = bad(0xa3);
+    let child = rbitcoin_consensus::mine_regtest_paying(
+        parent.block_hash(),
+        time + 1,
+        height + 1,
+        op_true(),
+        vec![],
+    );
+    for (port, id, block) in [(18483, 34, &tip), (18484, 35, &parent), (18485, 36, &child)] {
+        let sender = live_peer_as(peers, port, id, Inbound);
+        let mut follow = PeerFollowState::new();
+        follow.requested_blocks.ask(hub, block.block_hash());
+        on_block(hub, &out_tx, &mut follow, Some(sender.as_ref()), block)
+            .await
+            .unwrap();
+        assert!(!sender.stop.load(Ordering::SeqCst), "peer {id}");
+        assert_eq!(follow.ban_score, 0, "peer {id}");
+    }
+    assert_eq!(hub.tip_hash(), Some(tip.block_hash()));
+    assert!(hub.is_block_invalid(&parent.block_hash()));
+}
+
 /// A bad block disconnects a plain peer. noban and manual peers keep the
 /// session and score nothing (Core `MaybeDiscourageAndDisconnect`).
 async fn noban_and_manual_bad_block_is_not_punished(
@@ -2941,7 +3014,9 @@ async fn peer_header_dos_and_self_announce() {
     }
     ancient_weaker_fork_disconnects(&hub, &peers).await;
     empty_locator_needs_a_body(&hub);
-
+    peers.set_noban(false);
+    // Last: it leaves a header branch with more work than the tip.
+    invalid_full_block_disconnects_its_sender(&hub, &peers).await;
 }
 
 /// During IBD, a headers batch that ends the peer's chain and sits under

@@ -2740,6 +2740,120 @@ async fn hb_relay_owner_dropped_unstages_the_body() {
     );
 }
 
+/// A block is relayed as a compact block before it is validated. A peer that
+/// cannot rebuild it asks for the full block, and drops whoever sends a full
+/// block that is invalid. So that `getdata` waits for the verdict, as Core's
+/// `ProcessGetBlockData` does, and only a connected block is sent.
+#[tokio::test]
+async fn full_getdata_of_a_relayed_block_waits_for_its_verdict() {
+    let (_dir, hub) = open_genesis_announce("getdata-verdict", true);
+    let hub = hub.into_arc();
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let good = hb_tip_child(&hub);
+    let sibling = rbitcoin_consensus::mine_regtest_paying(
+        good.header.prev_blockhash,
+        good.header.time + 1,
+        1,
+        op_true_script(),
+        Vec::new(),
+    );
+    let junk = tx_v1(
+        vec![tx_in_max(bitcoin::Txid::from_byte_array([0xab; 32]), 0)],
+        vec![op_true_out(1)],
+    );
+    let bad = rbitcoin_consensus::mine_regtest_paying(
+        good.header.prev_blockhash,
+        good.header.time,
+        1,
+        op_true_script(),
+        vec![junk],
+    );
+    // This one fails after its body is in the archive.
+    let mut overpaid =
+        rbitcoin_consensus::mine_empty_regtest(good.header.prev_blockhash, good.header.time + 2, 1);
+    overpaid.txdata[0].output[0].value += bitcoin::Amount::from_sat(1);
+    overpaid.header.merkle_root = overpaid.compute_merkle_root().unwrap();
+    rbitcoin_consensus::grind_regtest_pow(&mut overpaid.header);
+    // The sibling is staged at the same tip as `good` and loses to it.
+    let (_t, _target_rx) = hb_relay_target(&peers, &hub, 18507);
+    for block in [&bad, &overpaid, &good, &sibling] {
+        let (targets, height) = hb_relay_targets(&hub, &peers, block, None).expect("offered");
+        let staged = hb_relay_send(&hub, block, height, targets).await;
+        // The P2P accept retires the staging, not this owner.
+        std::mem::forget(staged.expect("staged"));
+    }
+    for (block, want) in [
+        (&bad, FullBlockReply::NotFound),
+        (&overpaid, FullBlockReply::NotFound),
+        (&good, FullBlockReply::Queued),
+        (&sibling, FullBlockReply::NotFound),
+    ] {
+        let hash = block.block_hash();
+        assert!(hub.cache.has_servable(&hash), "staged for getblocktxn");
+        let (tx, mut rx) = peer_out_channel();
+        let mut served = std::pin::pin!(serve_getdata_full_block(&hub, &tx, &hash, true));
+        tokio::select! {
+            biased;
+            r = &mut served => panic!("answered before the verdict: {r:?}"),
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        let accept = accept_received_from_peer(&hub, block.clone(), None);
+        let (_, reply) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(accept, served)
+        })
+        .await
+        .expect("the verdict answers the getdata");
+        assert_eq!(reply.unwrap(), want);
+        assert_eq!(rx.try_recv().is_ok(), want == FullBlockReply::Queued);
+        let mut follow = PeerFollowState::new();
+        follow.cmpct_version = 2;
+        let compact = serve_getdata_compact(&hub, &mut follow, &hash)
+            .await
+            .unwrap();
+        assert_eq!(
+            matches!(compact, CompactServe::Cmpct(_)),
+            want == FullBlockReply::Queued,
+            "compact getdata follows the same verdict"
+        );
+    }
+    assert_eq!(hub.tip_hash(), Some(good.block_hash()));
+    let overpaid = overpaid.block_hash();
+    assert!(hub.is_block_invalid(&overpaid));
+    assert!(hub
+        .query
+        .is_block_archived(&overpaid.to_byte_array())
+        .unwrap());
+
+    // A second relay of the settled sibling that ends without an accept does
+    // not leave a getdata waiting.
+    let (again, hash) = (Arc::clone(&hub), sibling.block_hash());
+    rbitcoin_net::off_pool(move || {
+        let gen = again.cache.stage_servable(sibling);
+        again.cache.release_servable(&hash, gen);
+    })
+    .await;
+    assert!(hub.cache.has_servable(&hash));
+    let (tx, _rx) = peer_out_channel();
+    let reply = serve_getdata_full_block(&hub, &tx, &hash, true);
+    let reply = tokio::time::timeout(Duration::from_secs(5), reply).await;
+    assert_eq!(reply.expect("no wait").unwrap(), FullBlockReply::NotFound);
+
+    // Reconsidering drops the mark and checks nothing while the block has no
+    // more work than the tip.
+    hub.reconsider_block_async(overpaid).await.unwrap();
+    assert!(!hub.is_block_invalid(&overpaid));
+    let reply = serve_getdata_full_block(&hub, &tx, &overpaid, true).await;
+    assert_eq!(reply.unwrap(), FullBlockReply::NotFound);
+
+    // A reorg connects the sibling. Both blocks have been valid tips now.
+    let child = rbitcoin_consensus::mine_empty_regtest(hash, good.header.time + 3, 2);
+    hub.accept_received_block(child).unwrap();
+    for block in [hash, good.block_hash()] {
+        let reply = serve_getdata_full_block(&hub, &tx, &block, true).await;
+        assert_eq!(reply.unwrap(), FullBlockReply::Queued);
+    }
+}
+
 /// `cmpctblock` that waits on one transaction, then the `blocktxn` with it.
 async fn cmpct_then_blocktxn(
     hub: &ChainHub,
@@ -3087,6 +3201,11 @@ async fn blocktxn_verdict_is_not_fetched_again_and_a_retry_keeps_its_claim() {
     .await
     .unwrap();
     assert!(hub.is_block_invalid(&bad), "the filled body is invalid");
+    assert_eq!(
+        follow.ban_score, 0,
+        "BIP 152: a compact sender is not punished"
+    );
+    assert!(!announcer.stop.load(Ordering::SeqCst));
     assert!(
         !asked_witness(&sent(&mut ann_rx), bad),
         "the announcer is not asked for the invalid body again"
@@ -10632,13 +10751,12 @@ fn hb_compact_announce_serves_the_missing_tx() {
     };
     assert_eq!(bt.transactions.len(), 1);
     assert_eq!(bt.transactions[0].compute_txid(), extra.compute_txid());
-    let encoded = encode_served_block(&hub.cache, &hub.query, &hash, true)
-        .expect("getdata")
-        .expect("full-block getdata serves the announced body");
-    assert_eq!(encoded.first().copied(), Some(2), "v2 block short id");
-    let served: bitcoin::Block =
-        bitcoin::consensus::encode::deserialize(&encoded[1..]).expect("served block");
-    assert_eq!(served.txdata[1].compute_txid(), extra.compute_txid());
+    assert!(
+        encode_served_block(&hub.cache, &hub.query, &hash, true)
+            .expect("getdata")
+            .is_none(),
+        "a block that is not validated is not sent in full"
+    );
     let staged = compact_serve_outcome(
         &hub.cache,
         &hub.query,
@@ -10991,6 +11109,25 @@ fn hb_announce_ages_out_of_the_compact_window() {
         Some(GetBlockTxnServe::Block(_))
     ));
     assert!(matches!(f.compact_serve(hash), CompactServe::Full(_)));
+    // It lost to the sibling, so its scripts were never checked, and the
+    // full block does not leave the node.
+    let (tx, mut rx) = peer_out_channel();
+    let request = BlockTransactionsRequest {
+        block_hash: hash,
+        indexes: vec![0],
+    };
+    let mut follow = PeerFollowState::new();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(serve_one_getblocktxn(
+            &f.hub,
+            &tx,
+            &mut follow,
+            None,
+            request,
+        ))
+        .unwrap();
+    assert!(rx.try_recv().is_err(), "not sent in full");
 }
 
 /// A one-block reorg disconnects the announced block's parent. The served
@@ -13444,10 +13581,15 @@ mod peer_session_pins {
             .enable_all()
             .build()
             .unwrap();
+        let t0 = std::time::Instant::now();
         let served = rt
             .block_on(serve_getdata_full_block(&hub, &tx, &hash, false))
             .expect("serve");
         assert_eq!(served, FullBlockReply::Withheld);
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "no verdict to wait for"
+        );
     }
 
     fn open_pool(
