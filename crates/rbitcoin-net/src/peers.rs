@@ -4207,7 +4207,8 @@ impl PeerHub {
 
     /// Apply inbound admission discouragement policy to the logical remote and
     /// local endpoints. Hub-wide `noban` and socket-matched `NOBAN` grants
-    /// exempt discouragement and slot pauses (manual bans still apply).
+    /// exempt discouragement and slot pauses. Manual bans are
+    /// [`Self::inbound_endpoint_banned`].
     #[doc(hidden)]
     pub fn inbound_endpoint_discouraged(&self, endpoint: &PeerEndpoint) -> bool {
         use std::hash::BuildHasher;
