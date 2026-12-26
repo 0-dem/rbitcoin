@@ -134,8 +134,10 @@ its parent: it can have come either way.
 That is safe only if an honest node never sends a full block it has not validated. rbitcoin
 relays a compact block before it validates it, and used to answer a full-block `getdata` from
 the same staged body. It now waits for the verdict first, up to 10 seconds, and sends the
-block only once it is connected. A block that failed a late check stays in the archive, so the
-invalid mark is checked too. `getblocktxn` is still answered at once.
+block only once it is connected. A stored body is no proof, because a block that failed a late
+check stays in the archive. A block that a reorg replaced is still sent, until the node
+restarts: it does not keep which stale blocks were once valid. `getblocktxn` is still answered
+at once.
 
 ## Secondary observation: differing rejection reason
 

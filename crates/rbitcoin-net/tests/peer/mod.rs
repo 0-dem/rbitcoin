@@ -2837,6 +2837,21 @@ async fn full_getdata_of_a_relayed_block_waits_for_its_verdict() {
     let reply = serve_getdata_full_block(&hub, &tx, &hash, true);
     let reply = tokio::time::timeout(Duration::from_secs(5), reply).await;
     assert_eq!(reply.expect("no wait").unwrap(), FullBlockReply::NotFound);
+
+    // Reconsidering drops the mark and checks nothing while the block has no
+    // more work than the tip.
+    hub.reconsider_block_async(overpaid).await.unwrap();
+    assert!(!hub.is_block_invalid(&overpaid));
+    let reply = serve_getdata_full_block(&hub, &tx, &overpaid, true).await;
+    assert_eq!(reply.unwrap(), FullBlockReply::NotFound);
+
+    // A reorg connects the sibling. Both blocks have been valid tips now.
+    let child = rbitcoin_consensus::mine_empty_regtest(hash, good.header.time + 3, 2);
+    hub.accept_received_block(child).unwrap();
+    for block in [hash, good.block_hash()] {
+        let reply = serve_getdata_full_block(&hub, &tx, &block, true).await;
+        assert_eq!(reply.unwrap(), FullBlockReply::Queued);
+    }
 }
 
 /// `cmpctblock` that waits on one transaction, then the `blocktxn` with it.

@@ -5795,8 +5795,7 @@ enum BodyGate {
     Read,
 }
 
-/// A body the store or the best-chain cache holds. The archive also keeps the
-/// body of a block that failed a late check.
+/// A body the store or the RAM cache holds, whether or not its block is valid.
 fn body_is_stored(cache: &BlockCache, query: &Query, hash: &BlockHash) -> bool {
     cache.has_body(hash)
         || query
@@ -5804,11 +5803,15 @@ fn body_is_stored(cache: &BlockCache, query: &Query, hash: &BlockHash) -> bool {
             .unwrap_or(false)
 }
 
-/// Whether a full block may leave the node (Core `BLOCK_VALID_SCRIPTS`). A
-/// requester drops the sender of an invalid one. A staged body is not
-/// validated yet.
+/// Whether a full block may leave the node (Core `BLOCK_VALID_SCRIPTS`): it
+/// is connected, or this process disconnected it. A requester drops the
+/// sender of an invalid one. A stored body proves nothing: the archive also
+/// keeps the body of a block that failed a late check. The disconnect mark is
+/// not kept across a restart, so an older stale block is not served.
 fn block_is_validated(hub: &ChainHub, hash: &BlockHash) -> bool {
-    body_is_stored(&hub.cache, &hub.query, hash) && !hub.is_block_invalid(hash)
+    let bytes = hash.to_byte_array();
+    matches!(hub.query.confirmed_height_of_hash(&bytes), Ok(Some(_)))
+        || (hub.query.was_disconnected(&bytes) && !hub.is_block_invalid(hash))
 }
 
 /// The gate for `getblocktxn`, which may read a staged body (BIP 152).
@@ -5845,12 +5848,10 @@ async fn validated_body_gate(
     loop {
         let verdict = hub.cache.next_verdict();
         let (waits, gate, unknown) = run_header_job(hub, move |hub| {
-            // Read before the body: a connect adds the body, then unstages.
-            let waits = hub.cache.awaits_verdict(&hash) && !hub.cache.has_body(&hash);
+            // Read before the check: a connect ends before the staging does.
+            let waits = hub.cache.awaits_verdict(&hash);
             let (waits, gate) = match body_gate(&hub.cache, &hub.query, &hash) {
-                BodyGate::Read if waits || !block_is_validated(hub, &hash) => {
-                    (waits, BodyGate::Absent)
-                }
+                BodyGate::Read if !block_is_validated(hub, &hash) => (waits, BodyGate::Absent),
                 gate => (false, gate),
             };
             (waits, gate, compact_hash_unknown(&hub.query, &hash))
