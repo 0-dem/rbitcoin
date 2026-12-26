@@ -895,6 +895,8 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
         }
         assert_eq!(mp.settle_waiters(), 2, "both coin reads wait");
         mp.settle_next_hold_unseen();
+        // Giving up on the second hold wakes every waiting read.
+        assert_eq!(rbitcoin_net::pool_settle(Some(mp)) % 2, 1);
         drop(hold);
         let coin = rpc.join().unwrap().unwrap();
         assert_eq!(coin["bestblock"], json!(hash_c), "{coin}");
@@ -907,6 +909,13 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
     {
         let _hold = mp.template_hold();
         assert_utxo_busy_rpc_and_rest(ctx, cb_c, "chain view moved");
+        // A coin read that ran out does not give up for the other reads.
+        let max = std::time::Duration::from_millis(50);
+        mp.set_settle_wait_max(max);
+        let t0 = std::time::Instant::now();
+        assert_eq!(rbitcoin_net::pool_settle(Some(mp)) % 2, 1);
+        assert!(t0.elapsed() >= max, "the read waits its own bound");
+        mp.set_settle_wait_max(rbitcoin_net::SETTLE_WAIT_MAX);
     }
     mp.set_coin_settle_wait_max(rbitcoin_net::COIN_SETTLE_WAIT_MAX);
     let after_hold = dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]).unwrap();

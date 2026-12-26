@@ -178,7 +178,7 @@ pub fn render(status: &NodeStatus) -> String {
     let settle = &rbitcoin_net::SETTLE_WAITS;
     out.counter(
         "rbitcoin_api_settle_waits_total",
-        "Esplora and Electrum reads that met a block connect holding the pool and \
+        "Esplora, Electrum and gettxout/getutxos reads that met a block connect holding the pool and \
          waited for it (tip: api settle waits).",
         settle.waits.requests.total(),
     );
@@ -189,7 +189,8 @@ pub fn render(status: &NodeStatus) -> String {
     );
     out.counter(
         "rbitcoin_api_settle_gave_up_total",
-        "Block connects that held the pool past the wait bound of a waiting read.",
+        "Block connects that held the pool past the wait bound of a waiting read. \
+         gettxout and getutxos are not counted.",
         settle.gave_up.total(),
     );
     out.counter(
