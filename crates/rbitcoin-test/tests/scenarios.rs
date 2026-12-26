@@ -2393,10 +2393,20 @@ fn pin_scripthash_views_on_pad(
 
     q.set_spend_index(false);
     let no_spends = q.scripthash_listunspent(&sh).unwrap();
+    let no_spends_balance = q.scripthash_balance(&sh).unwrap();
+    let no_spends_stats = q.scripthash_chain_stats(&sh).unwrap();
     q.set_spend_index(true);
     assert_eq!(
         no_spends, utxos,
         "with the spend index off the join falls back to the outpoint spend check"
+    );
+    assert_eq!(no_spends_balance.confirmed, balance.confirmed);
+    assert_eq!(
+        (
+            no_spends_stats.spent_txo_count,
+            no_spends_stats.spent_txo_sum
+        ),
+        (stats.spent_txo_count, stats.spent_txo_sum)
     );
 }
 

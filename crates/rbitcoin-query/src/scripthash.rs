@@ -1019,7 +1019,9 @@ impl Query {
         if self.spend_index_enabled() {
             Ok(rec.spent)
         } else {
-            self.is_outpoint_spent(&rec.out.txid, rec.out.vout)
+            // By fk: a balance or stats join leaves the txid unread.
+            let tip = self.tip_height().map(|h| h.0);
+            self.is_outpoint_spent_at_fk(rec.out.create_tx_fk, rec.out.vout, tip)
         }
     }
 
