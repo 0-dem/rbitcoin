@@ -2,15 +2,15 @@
 
 use crate::server::{
     attach_chain_view, bad_request, block_hash_hex, block_not_found, block_store_err, hash_or_400,
-    json_bytes_reply, json_reply_here, maybe_attach_view, not_found, parse_hash32,
-    parse_path_hash32, parse_scripthash, pin_or_reject, plain_ok, scripthash_or_400,
-    shared_json_response, store_err, stored_tx_listing, tx_body_source, tx_not_found, tx_store_err,
+    json_bytes_reply, json_reply_here, listed_output_count, maybe_attach_view, not_found,
+    parse_hash32, parse_path_hash32, parse_scripthash, pin_or_reject, plain_ok, scripthash_or_400,
+    shared_json_response, store_err, tx_body_source, tx_not_found, tx_store_err,
     tx_unconfirmed_not_found, tx_unconfirmed_store_err, AppState, AsOf, FlightGuard, FlightSlot,
     GbtCache, GbtFlightOutcome, JoinClient, SharedReply, TxBody, TxidsBuildResult,
 };
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, confirmed_status_json_in, history_items_to_tx_json,
-    settle_unless_asof, tx_status_json_in, utxo_list_body, vout_fields, Listing,
+    settle_unless_asof, tx_status_json_in, utxo_list_body, vout_fields,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query as AxumQuery, State};
@@ -245,13 +245,20 @@ pub async fn block_status(State(st): State<AppState>, Path(hash_hex): Path<Strin
             Ok(None) => return block_not_found(),
             Err(e) => return block_store_err(e),
         };
-        // Read before the index refresh and the walk: a block that connects
+        // Pinned before the index refresh and the walk: a block that connects
         // meanwhile then sits above this tip, never beside the chain.
-        let tip = q.tip_height();
+        let view = match pin_or_reject(&q, ChainViewKind::Tip, None) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let tip = view.as_ref().map(|v| v.height);
         if let Err(e) = q.confirmed_height_of_hash(&hash) {
             return block_store_err(e);
         }
-        match q.published_height_of_hash(&hash) {
+        let on_chain = q
+            .published_height_of_hash(&hash)
+            .filter(|h| tip.is_some_and(|tip| *h <= tip));
+        let resp = match on_chain {
             None => match stored_header_heights(&q, &rec) {
                 // The next blocks of this chain, not connected yet. "Not in
                 // the best chain" would tell a client that a reorg took them.
@@ -265,17 +272,13 @@ pub async fn block_status(State(st): State<AppState>, Path(hash_hex): Path<Strin
                     "height": h.0,
                     "next_best": null,
                 })),
-                Err(e) => block_store_err(e),
+                Err(e) => return block_store_err(e),
             },
             Some(h) => {
-                let next_best = if let Some(tip) = st.query.tip_height() {
-                    if height_below_tip(h.0, tip.0) {
-                        match st.query.header_at_height(Height(h.0 + 1)) {
-                            Ok(Some((_fk, rec))) => json!(block_hash_hex(&rec.hash)),
-                            _ => Value::Null,
-                        }
-                    } else {
-                        Value::Null
+                let next_best = if tip.is_some_and(|tip| height_below_tip(h.0, tip.0)) {
+                    match q.header_at_height(Height(h.0 + 1)) {
+                        Ok(Some((_fk, rec))) => json!(block_hash_hex(&rec.hash)),
+                        _ => Value::Null,
                     }
                 } else {
                     Value::Null
@@ -286,7 +289,8 @@ pub async fn block_status(State(st): State<AppState>, Path(hash_hex): Path<Strin
                     "next_best": next_best,
                 }))
             }
-        }
+        };
+        maybe_attach_view(resp, view)
     })
     .await
 }
@@ -355,10 +359,13 @@ fn clamp_block_start(h: u32, tip: u32) -> u32 {
 
 #[doc(hidden)]
 pub fn blocks_from(st: &AppState, start: Option<u32>) -> Response {
-    let Some(tip) = st.query.tip_height() else {
-        return json_reply_here(json!([]));
+    let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
+        Ok(Some(v)) => v,
+        Ok(None) => return json_reply_here(json!([])),
+        Err(r) => return r,
     };
-    let mut h = clamp_block_start(start.unwrap_or(tip.0), tip.0);
+    let tip = view.height.0;
+    let mut h = clamp_block_start(start.unwrap_or(tip), tip);
     let mut out = Vec::new();
     for _ in 0..10 {
         let height = Height(h);
@@ -374,7 +381,7 @@ pub fn blocks_from(st: &AppState, start: Option<u32>) -> Response {
         }
         h -= 1;
     }
-    json_reply_here(out)
+    maybe_attach_view(json_reply_here(out), Some(view))
 }
 
 pub async fn block_txids(State(st): State<AppState>, Path(hash_hex): Path<String>) -> Response {
@@ -450,16 +457,21 @@ pub fn block_txs_impl(st: AppState, hash_hex: &str, start: u32) -> Response {
     if start >= count {
         return (StatusCode::NOT_FOUND, "start index out of range").into_response();
     }
+    // Pinned after the block was found connected, so it covers the block.
+    let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let end = start.saturating_add(25).min(count);
     let mut out = Vec::with_capacity((end - start) as usize);
     for index in start..end {
         let fk = Fk(first.0 + u64::from(index));
-        match build_tx_json(&st.query, fk, st.network, None) {
+        match build_tx_json(&st.query, fk, st.network, view.as_ref()) {
             Ok(v) => out.push(v),
             Err(e) => return block_store_err(e),
         }
     }
-    json_reply_here(out)
+    maybe_attach_view(json_reply_here(out), view)
 }
 
 pub async fn tx_merkle_proof(State(st): State<AppState>, Path(txid_hex): Path<String>) -> Response {
@@ -468,33 +480,19 @@ pub async fn tx_merkle_proof(State(st): State<AppState>, Path(txid_hex): Path<St
 
 #[doc(hidden)]
 pub fn tx_merkle_proof_sync(st: AppState, txid_hex: String) -> Response {
-    let txid = match hash_or_400(&txid_hex) {
-        Ok(h) => h,
+    let (txid, height, view) = match confirmed_tx_at_tip(&st, &txid_hex) {
+        Ok(v) => v,
         Err(r) => return r,
     };
-    let fk = match st.query.tx_fk_by_txid(&txid) {
-        Ok(Some(fk)) => fk,
-        Ok(None) => return tx_unconfirmed_not_found(),
-        Err(e) => return tx_unconfirmed_store_err(e),
-    };
-    let height = match st.query.store().tx_height_get(fk) {
-        Ok(Some(h)) => h,
-        Ok(None) => return tx_unconfirmed_not_found(),
-        Err(e) => return tx_unconfirmed_store_err(e),
-    };
-    match st.query.store().is_confirmed_strong(fk) {
-        Ok(true) => {}
-        Ok(false) => return tx_unconfirmed_not_found(),
-        Err(e) => return tx_unconfirmed_store_err(e),
-    }
-    match st.query.merkle_proof(Height(height), &txid) {
+    match st.query.merkle_proof(height, &txid) {
         Ok(proof) => {
             let merkle: Vec<String> = proof.merkle.iter().map(block_hash_hex).collect();
-            json_reply_here(json!({
+            let body = json_reply_here(json!({
                 "block_height": proof.block_height,
                 "merkle": merkle,
                 "pos": proof.pos,
-            }))
+            }));
+            maybe_attach_view(body, Some(view))
         }
         Err(e) => tx_unconfirmed_store_err(e),
     }
@@ -507,21 +505,21 @@ pub async fn tx_raw(State(st): State<AppState>, Path(txid_hex): Path<String>) ->
             Ok(h) => h,
             Err(r) => return r,
         };
-        let raw = match tx_body_source(&st, &txid) {
-            Ok(Some(TxBody::Stored(fk))) => match st.query.tx_wire_bytes(fk) {
-                Ok(raw) => raw,
+        let (raw, view) = match tx_body_source(&st, &txid) {
+            Ok(Some(TxBody::Stored(fk, view))) => match st.query.tx_wire_bytes(fk) {
+                Ok(raw) => (raw, Some(view)),
                 Err(e) => return tx_store_err(e),
             },
-            Ok(Some(TxBody::Mempool(tx))) => bitcoin::consensus::serialize(&tx),
+            Ok(Some(TxBody::Mempool(tx))) => (bitcoin::consensus::serialize(&tx), None),
             Ok(None) => return tx_not_found(),
             Err(e) => return tx_store_err(e),
         };
-        (
+        let resp = (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/octet-stream")],
             raw,
-        )
-            .into_response()
+        );
+        maybe_attach_view(resp.into_response(), view)
     })
     .await
 }
@@ -554,26 +552,11 @@ pub async fn tx_merkleblock_proof(
 
 #[doc(hidden)]
 pub fn tx_merkleblock_proof_sync(st: AppState, txid_hex: String) -> Response {
-    let txid = match hash_or_400(&txid_hex) {
-        Ok(h) => h,
+    let (txid, height, view) = match confirmed_tx_at_tip(&st, &txid_hex) {
+        Ok(v) => v,
         Err(r) => return r,
     };
-    let fk = match st.query.tx_fk_by_txid(&txid) {
-        Ok(Some(fk)) => fk,
-        Ok(None) => return tx_unconfirmed_not_found(),
-        Err(e) => return tx_unconfirmed_store_err(e),
-    };
-    let height = match st.query.store().tx_height_get(fk) {
-        Ok(Some(h)) => h,
-        Ok(None) => return tx_unconfirmed_not_found(),
-        Err(e) => return tx_unconfirmed_store_err(e),
-    };
-    match st.query.store().is_confirmed_strong(fk) {
-        Ok(true) => {}
-        Ok(false) => return tx_unconfirmed_not_found(),
-        Err(e) => return tx_unconfirmed_store_err(e),
-    }
-    let (header_fk, rec) = match st.query.header_at_height(Height(height)) {
+    let (header_fk, rec) = match st.query.header_at_height(height) {
         Ok(Some(block)) => block,
         Ok(None) => return tx_unconfirmed_not_found(),
         Err(e) => return tx_unconfirmed_store_err(e),
@@ -603,7 +586,42 @@ pub fn tx_merkleblock_proof_sync(st: AppState, txid_hex: String) -> Response {
     if mb.consensus_encode(&mut raw).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, "merkleblock encode").into_response();
     }
-    plain_ok(rbitcoin_primitives::hex_encode(&(raw)))
+    maybe_attach_view(
+        plain_ok(rbitcoin_primitives::hex_encode(&(raw))),
+        Some(view),
+    )
+}
+
+/// The txid, its height and the pinned tip for a proof of a confirmed
+/// transaction, else the reply. The pin comes after the height, so it covers
+/// the block of a transaction that has just been confirmed.
+#[allow(clippy::result_large_err)] // axum Response, same as pin_or_reject
+fn confirmed_tx_at_tip(
+    st: &AppState,
+    txid_hex: &str,
+) -> Result<([u8; 32], Height, ChainView), Response> {
+    let txid = hash_or_400(txid_hex)?;
+    let row = st
+        .query
+        .tx_fk_by_txid(&txid)
+        .and_then(|fk| match fk {
+            Some(fk) => Ok(st.query.store().tx_height_get(fk)?.map(|h| (fk, h))),
+            None => Ok(None),
+        })
+        .map_err(tx_unconfirmed_store_err)?;
+    let Some((fk, height)) = row else {
+        return Err(tx_unconfirmed_not_found());
+    };
+    let view = pinned_tip(&st.query, None)?;
+    match st
+        .query
+        .store()
+        .is_confirmed_strong_at(fk, Some(view.height.0))
+    {
+        Ok(true) => Ok((txid, Height(height), view)),
+        Ok(false) => Err(tx_unconfirmed_not_found()),
+        Err(e) => Err(tx_unconfirmed_store_err(e)),
+    }
 }
 
 /// One confirmed output: script, value, boolean `spent`, creating-tx `status`.
@@ -807,6 +825,29 @@ pub async fn tx_out(
     .await
 }
 
+/// The view a read at a named block (`?asof=`) is pinned to, `None` for a
+/// live read.
+#[allow(clippy::result_large_err)] // axum Response, same as pin_or_reject
+fn named_view(query: &Query, asof: Option<[u8; 32]>) -> Result<Option<ChainView>, Response> {
+    match asof {
+        Some(_) => pin_or_reject(query, ChainViewKind::Tip, asof),
+        None => Ok(None),
+    }
+}
+
+/// `named`, else the live tip. A live read pins after it found its
+/// transaction, so the view covers the block that has just confirmed it.
+#[allow(clippy::result_large_err)] // axum Response, same as pin_or_reject
+fn live_view_unless(
+    query: &Query,
+    named: Option<ChainView>,
+) -> Result<Option<ChainView>, Response> {
+    match named {
+        Some(view) => Ok(Some(view)),
+        None => pin_or_reject(query, ChainViewKind::Tip, None),
+    }
+}
+
 pub async fn tx_outspend(
     State(st): State<AppState>,
     Path((txid_hex, vout)): Path<(String, u32)>,
@@ -818,20 +859,16 @@ pub async fn tx_outspend(
             Err(r) => return r,
         };
         let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
-        let in_class_a = match st.query.tx_fk_by_txid(&txid) {
-            Ok(Some(fk)) if asof.is_none() => match stored_tx_listing(&st, fk, &txid, settle0) {
-                Ok(listing) => listing != Listing::Gone,
-                Err(e) => return tx_store_err(e),
-            },
-            Ok(v) => v.is_some(),
-            Err(e) => return tx_store_err(e),
+        let named = match named_view(&st.query, asof) {
+            Ok(v) => v,
+            Err(r) => return r,
         };
-        let tid = Txid::from_byte_array(txid);
-        let in_mempool = st.mempool.as_ref().is_some_and(|m| m.contains(&tid));
-        if !in_class_a && (asof.is_some() || !in_mempool) {
-            return tx_not_found();
+        match listed_output_count(&st, &txid, named.as_ref(), settle0) {
+            Ok(Some(_)) => {}
+            Ok(None) => return tx_not_found(),
+            Err(e) => return tx_store_err(e),
         }
-        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
+        let view = match live_view_unless(&st.query, named) {
             Ok(v) => v,
             Err(r) => return r,
         };
@@ -1124,38 +1161,23 @@ pub(crate) async fn finish_outspends_reply(
     maybe_attach_view(crate::server::shared_json_response(shared), view)
 }
 
+/// The txid, the view an `asof` names, and the slots one reply covers.
 #[allow(clippy::result_large_err)] // public error enum
+#[allow(clippy::type_complexity)] // four plain values with one caller
 fn resolve_tx_outspends_plan(
     st: &AppState,
     txid_hex: &str,
     asof: Option<[u8; 32]>,
     start: Option<u32>,
     settle0: u64,
-) -> Result<([u8; 32], u32, u32), Response> {
+) -> Result<([u8; 32], Option<ChainView>, u32, u32), Response> {
     let txid = hash_or_400(txid_hex)?;
-    let fk = match st.query.tx_fk_by_txid(&txid) {
-        Ok(Some(fk)) if asof.is_none() => match stored_tx_listing(st, fk, &txid, settle0) {
-            Ok(Listing::Gone) => return Err(tx_not_found()),
-            Ok(_) => Some(fk),
-            Err(e) => return Err(tx_store_err(e)),
-        },
-        Ok(v) => v,
-        Err(e) => return Err(tx_store_err(e)),
-    };
-    let nout = if let Some(fk) = fk {
-        confirmed_output_count(&st.query, fk).map_err(tx_store_err)?
-    } else {
-        if asof.is_some() {
-            return Err(tx_not_found());
-        }
-        let mp = st.mempool.as_ref().ok_or_else(tx_not_found)?;
-        let tx = mp
-            .get_tx(&Txid::from_byte_array(txid))
-            .ok_or_else(tx_not_found)?;
-        tx.output.len() as u32
-    };
+    let named = named_view(&st.query, asof)?;
+    let nout = listed_output_count(st, &txid, named.as_ref(), settle0)
+        .map_err(tx_store_err)?
+        .ok_or_else(tx_not_found)?;
     let (first, end) = outspends_page(start, nout)?;
-    Ok((txid, first, end))
+    Ok((txid, named, first, end))
 }
 
 fn build_tx_outspends_attempt(
@@ -1172,10 +1194,11 @@ fn build_tx_outspends_attempt(
         drop(grant);
         return OutspendsAttempt::NeedSettle;
     };
-    let (txid, first, end) = match resolve_tx_outspends_plan(st, txid_hex, asof, start, settle0) {
-        Ok(p) => p,
-        Err(r) => return OutspendsAttempt::Reply(r),
-    };
+    let (txid, named, first, end) =
+        match resolve_tx_outspends_plan(st, txid_hex, asof, start, settle0) {
+            Ok(p) => p,
+            Err(r) => return OutspendsAttempt::Reply(r),
+        };
     let needed = outspends_initial_bytes(u64::from(end - first), 1);
     if needed > reserved && !at_cap {
         return OutspendsAttempt::NeedBytes(needed);
@@ -1185,7 +1208,7 @@ fn build_tx_outspends_attempt(
             Ok(t) => t,
             Err(e) => return OutspendsAttempt::Reply(tx_store_err(e)),
         };
-        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
+        let view = match live_view_unless(&st.query, named) {
             Ok(v) => v,
             Err(r) => return OutspendsAttempt::Reply(r),
         };
@@ -1429,22 +1452,22 @@ pub async fn block_template(State(st): State<AppState>) -> Response {
     loop {
         let asked_on = match block_template_step(&st, None).await {
             Ok(r) => return r,
-            Err(tip) => tip,
+            Err(view) => view,
         };
         match st.gbt_build.enter() {
             FlightSlot::Wait(waiter) => match waiter.wait().await {
                 Some(GbtFlightOutcome::Reply(tip, reply)) => {
                     // The build can wait for reply budget past a block that
                     // this request came after.
-                    if tip == asked_on {
-                        return gbt_bytes_response(reply);
+                    if tip == asked_on.hash {
+                        return gbt_bytes_response(reply, asked_on);
                     }
                 }
                 Some(GbtFlightOutcome::BudgetExceeded) => {
                     return (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded")
                         .into_response();
                 }
-                Some(GbtFlightOutcome::Retry) | None => {}
+                None => {}
             },
             FlightSlot::Lead(guard) => {
                 return block_template_step(&st, Some(guard))
@@ -1458,12 +1481,12 @@ pub async fn block_template(State(st): State<AppState>) -> Response {
 enum GbtStep {
     Done(Response),
     /// The tip the cache had no template for.
-    Miss([u8; 32]),
+    Miss(ChainView),
     Built {
         built_at: Instant,
-        tip: [u8; 32],
+        /// The block the template builds on.
+        tip: ChainView,
         updates: u64,
-        same_tip: bool,
         value: Value,
     },
 }
@@ -1567,7 +1590,7 @@ async fn encode_value_with_holds(
 async fn block_template_step(
     st: &AppState,
     build: Option<FlightGuard<GbtFlightOutcome>>,
-) -> Result<Response, [u8; 32]> {
+) -> Result<Response, ChainView> {
     let sample =
         rbitcoin_net::sample_template_prev_for_build(st.mempool.as_ref().map(Arc::clone)).await;
     let st_blocking = st.clone();
@@ -1593,7 +1616,6 @@ async fn block_template_step(
         built_at,
         tip,
         updates,
-        same_tip,
         value,
     } = step
     else {
@@ -1625,16 +1647,11 @@ async fn block_template_step(
     };
     st.reply_bytes.shrink(&mut permit, bytes.len());
     let shared = st.reply_bytes.share(bytes, permit);
-    let outcome = if same_tip {
-        st.publish_gbt_cache(built_at, tip, updates, shared.clone());
-        GbtFlightOutcome::Reply(tip, shared.clone())
-    } else {
-        GbtFlightOutcome::Retry
-    };
+    st.publish_gbt_cache(built_at, tip.hash, updates, shared.clone());
     if let Some(guard) = build {
-        guard.finish(outcome);
+        guard.finish(GbtFlightOutcome::Reply(tip.hash, shared.clone()));
     }
-    Ok(gbt_bytes_response(shared))
+    Ok(gbt_bytes_response(shared, tip))
 }
 
 // Exactly 15s is the same hit as the next instant for every tested session.
@@ -1658,11 +1675,8 @@ fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
         return GbtStep::Done(not_found());
     };
     // The tip and pool generation the cache is checked against.
-    let Some(h) = st.query.tip_height() else {
-        return GbtStep::Done((StatusCode::SERVICE_UNAVAILABLE, "no tip").into_response());
-    };
-    let tip = match st.query.header_at_height(h) {
-        Ok(Some((_, rec))) => rec.hash,
+    let tip = match st.query.pin_chain_view() {
+        Ok(Some(view)) => view,
         Ok(None) => {
             return GbtStep::Done((StatusCode::SERVICE_UNAVAILABLE, "no tip").into_response())
         }
@@ -1678,10 +1692,10 @@ fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
         let cache = st.gbt_cache.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(hit) = cache
             .as_ref()
-            .filter(|c| gbt_cache_hit(c, &tip, updates))
+            .filter(|c| gbt_cache_hit(c, &tip.hash, updates))
             .and_then(|c| c.body.get())
         {
-            return GbtStep::Done(gbt_bytes_response(hit));
+            return GbtStep::Done(gbt_bytes_response(hit, tip));
         }
     }
     if !build {
@@ -1690,17 +1704,24 @@ fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
     match (fun.0)() {
         Ok(value) => {
             let built_at = Instant::now();
-            // The sample can be one connect behind the query tip. Do not
-            // pin that body on the new tip for the rest of the 15s TTL.
-            let same_tip = match value.get("previousblockhash").and_then(Value::as_str) {
-                Some(prev) => prev == block_hash_hex(&tip),
-                None => true,
+            // A block can connect between the tip read above and the build's.
+            let tip = match value.get("previousblockhash").and_then(Value::as_str) {
+                Some(prev) if prev != block_hash_hex(&tip.hash) => {
+                    let prev = parse_hash32(prev).ok();
+                    match prev.map_or(Ok(None), |h| st.query.pin_chain_view_at(&h)) {
+                        Ok(Some(view)) => view,
+                        Ok(None) => {
+                            return GbtStep::Done(store_err(StoreError::Stale("chain view moved")))
+                        }
+                        Err(e) => return GbtStep::Done(store_err(e)),
+                    }
+                }
+                _ => tip,
             };
             GbtStep::Built {
                 built_at,
                 tip,
                 updates,
-                same_tip,
                 value,
             }
         }
@@ -1708,8 +1729,9 @@ fn block_template_sync(st: &AppState, build: bool) -> GbtStep {
     }
 }
 
-fn gbt_bytes_response(body: SharedReply) -> Response {
-    let mut resp = shared_json_response(body);
+/// `view` is the tip the template builds on.
+fn gbt_bytes_response(body: SharedReply, view: ChainView) -> Response {
+    let mut resp = attach_chain_view(shared_json_response(body), view);
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
