@@ -90,24 +90,26 @@ fn headers_after_locator_stops_where_a_reorg_cut_the_chain() {
     let zero = bitcoin::BlockHash::from_byte_array([0; 32]);
     connect(&q, &a);
 
-    // The chain is shorter than the tip the walk started with.
-    after_next_height_of_hash_hit(move |q| cut(q, 2));
-    let got = q
-        .headers_after_locator(&[genesis.block_hash()], zero, 2000)
-        .unwrap();
-    assert_eq!(got, [a[0].header], "what is left of the branch");
-
     // The branch after the locator is replaced: its headers do not extend
     // the block the peer named.
     let (swap, to) = (connect.clone(), b.clone());
     after_next_height_of_hash_hit(move |q| {
-        cut(q, 1);
+        cut(q, 3);
         swap(q, &to);
     });
     let got = q
         .headers_after_locator(&[a[0].block_hash()], zero, 2000)
         .unwrap();
     assert_eq!(got, [], "no header of the other branch");
+
+    // The chain is shorter than the tip the walk started with.
+    after_next_height_of_hash_hit(move |q| cut(q, 2));
+    let got = q
+        .headers_after_locator(&[genesis.block_hash()], zero, 2000)
+        .unwrap();
+    assert_eq!(got, [b[0].header], "what is left of the branch");
+    cut(&q, 1);
+    connect(&q, &b);
 
     // An empty locator asks for the stop block alone.
     let (swap, to) = (connect.clone(), a.clone());
