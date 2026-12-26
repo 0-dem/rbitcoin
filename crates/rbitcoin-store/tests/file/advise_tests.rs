@@ -843,6 +843,6 @@ fn trim_prealloc_releases_slab_tail_on_block_boundary() {
     reopened.poison();
     assert!(matches!(
         reopened.trim_prealloc(),
-        Err(rbitcoin_store::error::StoreError::Rejected(_))
+        Err(rbitcoin_store::error::StoreError::NeedsReopen(_))
     ));
 }

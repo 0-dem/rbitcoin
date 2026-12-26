@@ -64,7 +64,7 @@ fn is_latched(path: &Path) -> bool {
 #[doc(hidden)]
 pub fn refuse_if_latched(path: &Path) -> Result<(), StoreError> {
     if is_latched(path) {
-        return Err(StoreError::Rejected(
+        return Err(StoreError::NeedsReopen(
             "a guard mark change for this file is not durable",
         ));
     }

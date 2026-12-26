@@ -2380,6 +2380,164 @@ fn a_failed_store_flush_at_exit_is_the_exit_error() {
     assert!(shutdown.result().is_err(), "a failed store flush exited 0");
 }
 
+/// A full disk at tip connect stops the process and logs the file and the OS
+/// error. The file refuses writes until it is reopened, so a node that stayed
+/// up would serve the old tip for good. Freed space and a restart follow the
+/// chain again (#2915). `refused` is a file that failed under catch-up, which
+/// does not go through the hub: the first tip connect after it stops the node.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_full_disk_at_tip_connect_stops_the_node() {
+    use rbitcoin_store::io_handle::{arm_fail_hwm_pwrites, arm_fallocate_limit, FaultGuard};
+    for (table, logged) in [
+        ("header", "os error 28"),
+        ("header alone", "os error 28"),
+        ("header batch", "os error 28"),
+        ("tx", "os error 28"),
+        ("tx write", "a Class A header write failed"),
+        ("refused", "reopen"),
+    ] {
+        let dir = scratch(&format!("disk-full-{}", table.replace(' ', "-")));
+        let q = Query::open_or_create_tiny(dir.path()).unwrap();
+        let hub = rbitcoin_net::testutil::regtest_hub(q);
+        hub.confirm_empty_regtest(1).unwrap();
+        let shutdown = node_shutdown(&hub.query);
+        stop_on_store_fault(&hub, &shutdown);
+        let block = rbitcoin_consensus::mine_empty_regtest(
+            hub.tip_hash().unwrap(),
+            hub.tip_header().unwrap().time + 1,
+            2,
+        );
+        let next =
+            rbitcoin_consensus::mine_empty_regtest(block.block_hash(), block.header.time + 1, 3)
+                .header;
+
+        let store = hub.query.store();
+        let file = match table {
+            "header" | "header alone" | "header batch" | "refused" => &store.headers.body,
+            _ => &store.txs.body.body,
+        };
+        let armed = [file.write_handle(), file.io_handle()].map(FaultGuard::handle);
+        match table {
+            "tx write" => arm_fail_hwm_pwrites(file.io_handle(), 8),
+            "refused" => file.poison(),
+            _ => {
+                // No room past the bytes in use.
+                let used = file.logical_len();
+                file.release_to_len(used).unwrap();
+                arm_fallocate_limit(file.write_handle(), used, false);
+            }
+        }
+        // Logs are captured per thread, so on the thread that connects.
+        let (err, lines) = rbitcoin_net::tip_accept::run_on_tip_accept(|| {
+            capture_logs_during(|| {
+                match table {
+                    "header alone" => hub.ensure_header(&block.header),
+                    "header batch" => hub.ensure_headers_batch(&[block.header, next]).map(drop),
+                    _ => hub.accept_received_on_lane(block.clone(), false).map(drop),
+                }
+                .unwrap_err()
+            })
+        });
+        assert!(err.is_local_fault(), "{table}: {err}");
+        assert!(!hub.is_block_invalid(&block.block_hash()));
+        assert!(shutdown.requested(), "{table}: the node keeps running");
+        let errors: Vec<_> = lines
+            .iter()
+            .filter(|(level, _)| *level == rbitcoin_log::Level::Error)
+            .collect();
+        assert_eq!(errors.len(), 1, "{table}: {errors:?}");
+        assert!(errors[0].1.contains(logged), "{table}: {errors:?}");
+
+        // The shutdown flush ends, and the exit stays an error.
+        flush_store_for_exit(&hub, &shutdown);
+        shutdown.result().unwrap_err();
+        drop(armed);
+        drop(hub);
+
+        let q = Query::open_or_create_tiny(dir.path()).unwrap();
+        let hub = rbitcoin_net::testutil::regtest_hub(q);
+        hub.accept_received_block(block.clone()).unwrap();
+        assert_eq!(hub.tip_hash(), Some(block.block_hash()), "{table}");
+    }
+}
+
+/// Catch-up can end on a store that already failed. The next tip move can be
+/// a reorg, which meets the failure before it writes anything.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reorg_on_a_failed_store_stops_the_node() {
+    use bitcoin::hashes::Hash;
+    use rbitcoin_store::io_handle::{arm_fail_pwrite, FaultGuard};
+    for (failed, reorg) in [
+        ("tip flush", "branch"),
+        ("tip flush", "invalidate"),
+        ("tip flush", "rewind"),
+        ("block index", "branch"),
+        ("block index", "invalidate"),
+        ("block index", "rewind"),
+        ("block index", "reconsider"),
+    ] {
+        let name = format!("{failed} {reorg}");
+        let dir = scratch(&format!("failed-store-{}", name.replace(' ', "-")));
+        let open = || {
+            let q = Query::open_or_create_tiny(dir.path()).unwrap();
+            rbitcoin_net::testutil::regtest_hub(q)
+        };
+        let hub = open();
+        hub.confirm_empty_regtest(1).unwrap();
+        hub.flush_for_shutdown().unwrap();
+        drop(hub);
+        // Reopened so that the tip is only in the store, with the index read
+        // from its files, as on a long chain.
+        let hub = rbitcoin_store::array_table::with_class_c_inram_max_bytes(0, open);
+        let shutdown = node_shutdown(&hub.query);
+        stop_on_store_fault(&hub, &shutdown);
+        let tip = hub.tip_hash().unwrap();
+        let genesis = hub.header_of(&tip).unwrap().prev_blockhash;
+        let time = hub.tip_header().unwrap().time;
+        let side = rbitcoin_consensus::mine_empty_regtest(genesis, time + 1, 1);
+        let child = rbitcoin_consensus::mine_empty_regtest(side.block_hash(), time + 2, 2);
+        hub.accept_received_block(side.clone()).unwrap();
+        if reorg == "reconsider" {
+            let hub = &hub;
+            rbitcoin_net::tip_accept::run_on_tip_accept(|| hub.invalidate_block_inner(tip))
+                .unwrap();
+        }
+        let before = hub.tip_hash();
+
+        if failed == "tip flush" {
+            *hub.query.tip_flush.lock().unwrap() = rbitcoin_query::connect::TipFlush::Failed;
+        } else {
+            let index = &hub.query.store().header_txs;
+            let _armed = FaultGuard::handle(index.first.file.io_handle());
+            arm_fail_pwrite(index.first.file.io_handle(), 1);
+            let (fk, _) = hub
+                .query
+                .get_header_by_hash(&tip.to_byte_array())
+                .unwrap()
+                .unwrap();
+            let (first, count) = index.get_range(fk).unwrap().unwrap();
+            index
+                .put_range(&rbitcoin_store::ClassCWrite::new(), fk, first, count)
+                .unwrap_err();
+        }
+        let moved = rbitcoin_net::tip_accept::run_on_tip_accept(|| match reorg {
+            "branch" => hub.accept_received_on_lane(child, false).map(drop),
+            "invalidate" => hub.invalidate_block_inner(tip),
+            "reconsider" => hub.reconsider_block_inner(tip),
+            _ => hub.rewind_to_height_inner(0, true).map(drop),
+        });
+        // `reconsiderblock` only drops the mark when no branch can be read.
+        match moved {
+            Err(e) => assert!(e.is_local_fault(), "{name}: {e}"),
+            Ok(()) => assert_eq!(reorg, "reconsider"),
+        }
+        assert!(shutdown.requested(), "{name}: the node keeps running");
+        assert_eq!(hub.tip_hash(), before, "{name}");
+    }
+}
+
 /// A pack-marked head whose inclusion floor is behind the tip must not open
 /// Electrum. Tip follow still starts so write-behind can catch up.
 #[test]

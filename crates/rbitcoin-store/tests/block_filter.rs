@@ -379,11 +379,11 @@ fn failed_put_and_truncate_poison_writes_and_hold_watermark() {
             slot: slot(1),
             filter: &[9, 9, 9, 9],
         }]),
-        Err(StoreError::Rejected(msg)) if msg.contains("reopen")
+        Err(StoreError::NeedsReopen(_))
     ));
     assert!(matches!(
         t.repair_body(Height(0), &slot0, &bytes0),
-        Err(StoreError::Rejected(_))
+        Err(StoreError::NeedsReopen(_))
     ));
     assert_eq!(t.filter(Height(0)).unwrap().unwrap().0, vec![0u8; 3]);
     drop(t);
@@ -408,7 +408,7 @@ fn failed_put_and_truncate_poison_writes_and_hold_watermark() {
             slot: slot(next.0),
             filter: &[1, 1, 1, 1],
         }]),
-        Err(StoreError::Rejected(_))
+        Err(StoreError::NeedsReopen(_))
     ));
     drop(t);
     let t = BlockFilterTable::open(&dir).unwrap();
@@ -541,7 +541,7 @@ fn a_failed_put_into_a_rolled_pair_refuses_the_next_put() {
     };
     assert!(t.put(&[rec(1)]).is_err());
     match t.put(&[rec(1)]) {
-        Err(StoreError::Rejected(m)) => assert!(m.contains("reopen"), "{m}"),
+        Err(StoreError::NeedsReopen(_)) => {}
         other => panic!("a put after a failed rolled put: {other:?}"),
     }
 }

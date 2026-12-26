@@ -11,7 +11,7 @@ use rbitcoin_ibd::{
     read_platform_rss, read_platform_rss_fast, tip_perf_json, IbdConfig, Peerless, RssCadence,
     TipPerfLog, PEERLESS_REDIAL_CAP,
 };
-use rbitcoin_log::{debug, info, log_enabled, warn, Category, Level};
+use rbitcoin_log::{debug, error, info, log_enabled, warn, Category, Level};
 use rbitcoin_net::netaddr::ExternalEndpoint;
 use rbitcoin_net::peers::OutboundSlots;
 use rbitcoin_net::{
@@ -947,6 +947,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
     }
 
     let shutdown = node_shutdown(&node.hub.query);
+    stop_on_store_fault(&node.hub, &shutdown);
     spawn_alloc_purge(Arc::clone(&shutdown));
     let tor_ctl = shutdown
         .run_until_cancelled(crate::tor_control::TorControl::connect_if_configured(
@@ -2119,6 +2120,23 @@ fn log_settle_waits() {
         us / 1000,
         max_us / 1000
     );
+}
+
+/// Stop with the write error when a disk failure ends a tip connect, a
+/// disconnect or a header append. The store file refuses writes until it is
+/// reopened, so a node that stayed up would serve the old tip for good.
+#[doc(hidden)]
+pub fn stop_on_store_fault(hub: &rbitcoin_net::ChainHub, shutdown: &Arc<Shutdown>) {
+    let shutdown = Arc::clone(shutdown);
+    let logged = AtomicBool::new(false);
+    hub.set_on_disk_failure(move |e| {
+        // The archive's own hook ([`node_shutdown`]) can have stopped the node
+        // already. It does not know the file, so this line names it.
+        if !logged.swap(true, Ordering::Relaxed) {
+            error!("node: a chain store failure, stopping: {e}");
+        }
+        shutdown.fail(NodeError::Store(e));
+    });
 }
 
 /// The store flush of the shutdown tail. A store that did not reach the
