@@ -5092,7 +5092,7 @@ impl ChainHub {
             while self.query.tip_height().is_some() {
                 self.query
                     .disconnect_tip_in_commit()
-                    .map_err(|e| self.chain_store_error(e))?;
+                    .map_err(NetError::store)?;
             }
             self.cache.clear();
             return Ok(());
@@ -5874,11 +5874,14 @@ impl ChainHub {
         if let Some(b) = self.held_body(hash) {
             return Some(b);
         }
-        self.query
-            .reconstruct_archived_block(&hash.to_byte_array())
-            .ok()
-            .flatten()
-            .map(Arc::new)
+        match self.query.reconstruct_archived_block(&hash.to_byte_array()) {
+            Ok(b) => b.map(Arc::new),
+            Err(e) => {
+                // The branch counts as incomplete. A disk failure stops the node.
+                self.chain_store_error(e);
+                None
+            }
+        }
     }
 
     /// Walk hold + archive from `tip` back to a best-chain parent. The walk

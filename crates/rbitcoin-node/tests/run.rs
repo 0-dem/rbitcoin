@@ -2350,6 +2350,8 @@ async fn a_full_disk_at_tip_connect_stops_the_node() {
     use rbitcoin_store::io_handle::{arm_fail_hwm_pwrites, arm_fallocate_limit, FaultGuard};
     for (table, logged) in [
         ("header", "os error 28"),
+        ("header alone", "os error 28"),
+        ("header batch", "os error 28"),
         ("tx", "os error 28"),
         ("tx write", "a Class A header write failed"),
         ("refused", "reopen"),
@@ -2365,10 +2367,13 @@ async fn a_full_disk_at_tip_connect_stops_the_node() {
             hub.tip_header().unwrap().time + 1,
             2,
         );
+        let next =
+            rbitcoin_consensus::mine_empty_regtest(block.block_hash(), block.header.time + 1, 3)
+                .header;
 
         let store = hub.query.store();
         let file = match table {
-            "header" | "refused" => &store.headers.body,
+            "header" | "header alone" | "header batch" | "refused" => &store.headers.body,
             _ => &store.txs.body.body,
         };
         let armed = [file.write_handle(), file.io_handle()].map(FaultGuard::handle);
@@ -2385,8 +2390,12 @@ async fn a_full_disk_at_tip_connect_stops_the_node() {
         // Logs are captured per thread, so on the thread that connects.
         let (err, lines) = rbitcoin_net::tip_accept::run_on_tip_accept(|| {
             capture_logs_during(|| {
-                hub.accept_received_on_lane(block.clone(), false)
-                    .unwrap_err()
+                match table {
+                    "header alone" => hub.ensure_header(&block.header),
+                    "header batch" => hub.ensure_headers_batch(&[block.header, next]).map(drop),
+                    _ => hub.accept_received_on_lane(block.clone(), false).map(drop),
+                }
+                .unwrap_err()
             })
         });
         assert!(err.is_local_fault(), "{table}: {err}");
@@ -2425,6 +2434,8 @@ async fn a_reorg_on_a_failed_store_stops_the_node() {
         ("tip flush", "rewind"),
         ("block index", "branch"),
         ("block index", "invalidate"),
+        ("block index", "rewind"),
+        ("block index", "reconsider"),
     ] {
         let name = format!("{failed} {reorg}");
         let dir = scratch(&format!("failed-store-{}", name.replace(' ', "-")));
@@ -2447,6 +2458,12 @@ async fn a_reorg_on_a_failed_store_stops_the_node() {
         let side = rbitcoin_consensus::mine_empty_regtest(genesis, time + 1, 1);
         let child = rbitcoin_consensus::mine_empty_regtest(side.block_hash(), time + 2, 2);
         hub.accept_received_block(side.clone()).unwrap();
+        if reorg == "reconsider" {
+            let hub = &hub;
+            rbitcoin_net::tip_accept::run_on_tip_accept(|| hub.invalidate_block_inner(tip))
+                .unwrap();
+        }
+        let before = hub.tip_hash();
 
         if failed == "tip flush" {
             *hub.query.tip_flush.lock().unwrap() = rbitcoin_query::connect::TipFlush::Failed;
@@ -2464,15 +2481,19 @@ async fn a_reorg_on_a_failed_store_stops_the_node() {
                 .put_range(&rbitcoin_store::ClassCWrite::new(), fk, first, count)
                 .unwrap_err();
         }
-        let err = rbitcoin_net::tip_accept::run_on_tip_accept(|| match reorg {
+        let moved = rbitcoin_net::tip_accept::run_on_tip_accept(|| match reorg {
             "branch" => hub.accept_received_on_lane(child, false).map(drop),
             "invalidate" => hub.invalidate_block_inner(tip),
+            "reconsider" => hub.reconsider_block_inner(tip),
             _ => hub.rewind_to_height_inner(0, true).map(drop),
-        })
-        .unwrap_err();
-        assert!(err.is_local_fault(), "{name}: {err}");
+        });
+        // `reconsiderblock` only drops the mark when no branch can be read.
+        match moved {
+            Err(e) => assert!(e.is_local_fault(), "{name}: {e}"),
+            Ok(()) => assert_eq!(reorg, "reconsider"),
+        }
         assert!(shutdown.requested(), "{name}: the node keeps running");
-        assert_eq!(hub.tip_hash(), Some(tip), "{name}");
+        assert_eq!(hub.tip_hash(), before, "{name}");
     }
 }
 
