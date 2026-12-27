@@ -4287,6 +4287,7 @@ impl<'a> ScriptHashBulkSession<'a> {
                         &part,
                         !is_last,
                         if is_last { open.first_page } else { None },
+                        if is_last { n } else { 0 },
                     )?;
                 }
                 last
@@ -4329,7 +4330,7 @@ impl<'a> ScriptHashBulkSession<'a> {
             .as_mut()
             .map(|o| std::mem::take(&mut o.buf))
             .unwrap_or_default();
-        let off = self.write_page(&buf, true, None)?;
+        let off = self.write_page(&buf, true, None, 0)?;
         buf.clear();
         if let Some(open) = self.open_key.as_mut() {
             if open.first_page.is_none() {
@@ -4344,12 +4345,18 @@ impl<'a> ScriptHashBulkSession<'a> {
     }
 
     /// Write one page at the aligned bump. `has_next` sets `next` to the following page.
+    ///
+    /// The last page (`!has_next`) carries the extent header and `creates`,
+    /// the key's whole create count, so `create_count` and the first append
+    /// read it from this page instead of decoding the chain. Ignored when
+    /// `has_next`.
     #[doc(hidden)]
     pub fn write_page(
         &mut self,
         fks: &[u64],
         has_next: bool,
         chain_first: Option<u64>,
+        creates: u32,
     ) -> Result<u64, StoreError> {
         self.flush_body()?;
         debug_assert!(self.body_buf.is_empty());
@@ -4368,6 +4375,7 @@ impl<'a> ScriptHashBulkSession<'a> {
             let first = chain_first.unwrap_or(base);
             let n = ((base.saturating_sub(first) / SH_PAGE_SIZE as u64).saturating_add(1)) as u32;
             sh_page_pack_extent_last_fks(&mut page, fks, first, n, 0)?;
+            crate::scripthash_pages::sh_page_set_extent_creates(&mut page, creates);
         }
         debug_assert!(self.body_buf.is_empty());
         self.body().write_at(base, &page)?;
