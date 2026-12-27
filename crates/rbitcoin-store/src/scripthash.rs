@@ -1221,13 +1221,8 @@ pub fn read_sh_page_bytes(body: &TableFile, off: u64, buf: &mut [u8]) -> Result<
                 result: i32::MIN,
             }];
             bulk_io::pread_batch(&mut ops);
-            if ops[0].result < 0 {
-                return Err(StoreError::io(
-                    body.path(),
-                    std::io::Error::from_raw_os_error(-ops[0].result),
-                ));
-            }
-            if ops[0].result as usize != ops[0].buf.len() {
+            let got = crate::uring_session::cqe_len(ops[0].result, body.path())?;
+            if got != ops[0].buf.len() {
                 return Err(StoreError::Corrupt("scripthash page read short"));
             }
             Ok(())

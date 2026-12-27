@@ -23,6 +23,7 @@ use crate::scripthash_layout::{head_key_from_full, ShHeadKey, SH_HEAD_KEY_LEN};
 use crate::scripthash_mphf::{mphf_path, val_path, MixKey, MphfHead};
 use crate::store::Store;
 use crate::tx_table::TxTable;
+use crate::txid_body::chunk_ranges;
 use rbitcoin_primitives::{le_u32, le_u64, read_uleb128, write_uleb128, Fk};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -368,24 +369,6 @@ pub fn leftover_legacy_unsorted(dir: &Path) -> bool {
         }
     }
     false
-}
-
-#[doc(hidden)]
-pub fn chunk_ranges(first: u64, last: u64, chunk: u64) -> Vec<(u64, u64)> {
-    if last < first {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut cur = first;
-    while cur <= last {
-        let hi = cur.saturating_add(chunk.saturating_sub(1)).min(last);
-        out.push((cur, hi));
-        if hi == last {
-            break;
-        }
-        cur = hi.saturating_add(1);
-    }
-    out
 }
 
 /// Contiguous, covering, disjoint create-fk spans. Remainder on the last span.

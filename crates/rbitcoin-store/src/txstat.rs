@@ -446,16 +446,7 @@ impl TxStat {
         let count = (last - first + 1) as usize;
         let off = Self::entry_offset(first)?;
         let mut raw = vec![0u8; count * TXSTAT_ENTRY_LEN as usize];
-        let rc = crate::bulk_io::pread_single(self.body.read_fd(), off, &mut raw);
-        if rc < 0 {
-            return Err(StoreError::io(
-                self.body.path(),
-                std::io::Error::from_raw_os_error(-rc),
-            ));
-        }
-        if (rc as usize) != raw.len() {
-            self.body.pread_at(off, &mut raw)?;
-        }
+        self.body.read_bulk(off, &mut raw)?;
         let tails = match blob {
             Some(b) if !b.is_empty() => decode_ovf_blob(b).unwrap_or_default(),
             _ => Vec::new(),

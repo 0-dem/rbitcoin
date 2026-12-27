@@ -6,6 +6,7 @@ use crate::compact::{
 use crate::error::StoreError;
 use crate::hashhead::HeadOpenOpts;
 use crate::segmented_head::SegmentedTxHead;
+use crate::txid_body::{chunk_ranges, READ_FKS};
 use crate::var_table::VarTable;
 use rbitcoin_primitives::{le_i32, read_uleb128, write_uleb128, DisjointBits, Fk, TableKind};
 use std::path::{Path, PathBuf};
@@ -680,17 +681,11 @@ pub fn read_spend_peek_chunk(
     let results: Vec<i32> = ops.iter().map(|ro| ro.result).collect();
     drop(ops);
     for (((g, single), at), result) in chunk.iter().zip(&singles).zip(&bounce_at).zip(results) {
-        if result < 0 {
-            return Err(StoreError::io(
-                body_path,
-                std::io::Error::from_raw_os_error(-result),
-            ));
-        }
+        let got = crate::uring_session::cqe_len(result, body_path)?;
         let raw: &[u8] = match at {
             None => single,
             Some(at) => &bounce[at.clone()],
         };
-        let got = result as usize;
         for &m in &g.members {
             let rel = usize::try_from(live[m].saturating_sub(g.off)).unwrap_or(usize::MAX);
             if rel.saturating_add(META_LEN) > got.min(raw.len()) {
@@ -2178,12 +2173,8 @@ impl TxTable {
             let workers = self.rebuild_workers().max(1) as u64;
             let span = count.div_ceil(workers).max(1);
             std::thread::scope(|sc| {
-                let handles: Vec<_> = (first_fk..=last)
-                    .step_by(span as usize)
-                    .map(|cur| {
-                        let end = (cur + span - 1).min(last);
-                        sc.spawn(move || self.tag_head_range(file_id, cur, end))
-                    })
+                let handles: Vec<_> = chunk_ranges(first_fk, last, span)
+                    .map(|(cur, end)| sc.spawn(move || self.tag_head_range(file_id, cur, end)))
                     .collect();
                 for h in handles {
                     h.join()
@@ -2204,10 +2195,7 @@ impl TxTable {
     }
 
     fn tag_head_range(&self, file_id: u32, first: u64, last: u64) -> Result<(), StoreError> {
-        const CHUNK: u64 = 65_536;
-        let mut cur = first;
-        while cur <= last {
-            let end = (cur + CHUNK - 1).min(last);
+        for (cur, end) in chunk_ranges(first, last, READ_FKS) {
             let keys: Vec<([u8; 32], Fk)> = self
                 .body_txid_range(cur, end)?
                 .iter()
@@ -2215,7 +2203,6 @@ impl TxTable {
                 .map(|(txid, fk)| (self.secret.mix_txid(txid), Fk(fk)))
                 .collect();
             self.head.fill_fingerprints(file_id, &keys)?;
-            cur = end + 1;
         }
         Ok(())
     }
@@ -2337,13 +2324,10 @@ impl TxTable {
         if count == 0 {
             return Ok(Vec::new());
         }
-        const CHUNK: u64 = 65_536;
         let last = first_fk.saturating_add(count).saturating_sub(1);
         let mut pairs = Vec::with_capacity(count as usize);
         let mut rel = 1u32;
-        let mut cur = first_fk;
-        while cur <= last {
-            let end = (cur + CHUNK - 1).min(last);
+        for (cur, end) in chunk_ranges(first_fk, last, READ_FKS) {
             let txids = self.body_txid_range(cur, end)?;
             for txid in txids {
                 pairs.push((
@@ -2352,7 +2336,6 @@ impl TxTable {
                 ));
                 rel = rel.saturating_add(1);
             }
-            cur = end + 1;
         }
         if pairs.len() as u64 != count {
             return Err(StoreError::Corrupt(
@@ -2375,21 +2358,15 @@ impl TxTable {
         if count == 0 {
             return Ok(Vec::new());
         }
-        const CHUNK: u64 = 65_536;
         let last = first_fk.saturating_add(count).saturating_sub(1);
         let mut pairs = Vec::with_capacity(count as usize);
         let mut rel = 1u32;
-        let mut cur = first_fk;
-        while cur <= last {
-            let end = (cur + CHUNK - 1).min(last);
+        for (cur, end) in chunk_ranges(first_fk, last, READ_FKS) {
             let n = (end - cur + 1) as usize;
             let off = crate::txid_body::TxidBody::entry_offset(cur)?;
             let mut blob = vec![0u8; n * 32];
             let rc = crate::bulk_io::pread_single(fd, off, &mut blob);
-            if rc < 0 {
-                return Err(StoreError::io(path, std::io::Error::from_raw_os_error(-rc)));
-            }
-            if (rc as usize) != blob.len() {
+            if crate::uring_session::cqe_len(rc, path)? != blob.len() {
                 return Err(StoreError::Corrupt("tx.head seal collect txid.body short"));
             }
             for txid in blob.as_chunks::<32>().0 {
@@ -2399,7 +2376,6 @@ impl TxTable {
                 ));
                 rel = rel.saturating_add(1);
             }
-            cur = end + 1;
         }
         if pairs.len() as u64 != count {
             return Err(StoreError::Corrupt(
@@ -4026,13 +4002,10 @@ impl TxTable {
             return Ok(0);
         }
         let mut inserted = 0u64;
-        let read_batch: u64 = 65_536;
         let write_chunk: usize = 65_536;
         let mut batch: Vec<([u8; 32], Fk)> = Vec::with_capacity(write_chunk);
-        let mut cur = first_fk;
         let live = rbitcoin_log::progress::begin_at("tx.head backfill", n, first_fk - 1);
-        while cur <= n {
-            let end = (cur + read_batch - 1).min(n);
+        for (cur, end) in chunk_ranges(first_fk, n, READ_FKS) {
             let txids = self.body_txid_range(cur, end)?;
             for (i, txid) in txids.into_iter().enumerate() {
                 batch.push((txid, Fk(cur + i as u64)));
@@ -4043,7 +4016,6 @@ impl TxTable {
                     live.set_done(first_fk - 1 + inserted);
                 }
             }
-            cur = end + 1;
         }
         if !batch.is_empty() {
             inserted += batch.len() as u64;
@@ -4183,14 +4155,11 @@ impl TxTable {
             return Ok(0);
         }
         let mut inserted = 0u64;
-        let read_batch: u64 = 65_536;
         let write_chunk: usize = 65_536;
         const PROGRESS_EVERY: u64 = 50_000;
         let mut batch: Vec<([u8; 32], Fk)> = Vec::with_capacity(write_chunk);
         let mut last_progress = 0u64;
-        let mut cur = 1u64;
-        while cur <= n {
-            let end = (cur + read_batch - 1).min(n);
+        for (cur, end) in chunk_ranges(1, n, READ_FKS) {
             let txids = self.body_txid_range(cur, end)?;
             for (i, txid) in txids.into_iter().enumerate() {
                 let id = cur + i as u64;
@@ -4221,7 +4190,6 @@ impl TxTable {
                     last_progress = id;
                 }
             }
-            cur = end + 1;
         }
         if !batch.is_empty() {
             inserted += batch.len() as u64;

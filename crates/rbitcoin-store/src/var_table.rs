@@ -665,17 +665,7 @@ impl VarTable {
             return Ok(());
         }
         Self::require_published_body(published, offset, buf.len() as u64)?;
-        let rc = crate::bulk_io::pread_single(self.body.read_fd(), offset, buf);
-        if rc < 0 {
-            return Err(StoreError::io(
-                self.body.path(),
-                std::io::Error::from_raw_os_error(-rc),
-            ));
-        }
-        if (rc as usize) != buf.len() {
-            self.body.read_at(offset, buf)?;
-        }
-        Ok(())
+        self.body.read_bulk(offset, buf)
     }
 
     #[doc(hidden)]
@@ -689,26 +679,7 @@ impl VarTable {
             return Ok(());
         }
         Self::require_published_body(published, offset, buf.len() as u64)?;
-        use crate::bulk_io::ReadOp;
-        use crate::io_backend::ReadIoBackend;
-        let mut ops = [ReadOp {
-            fd: self.body.read_fd(),
-            offset,
-            buf,
-            result: i32::MIN,
-        }];
-        crate::bulk_io::pread_batch_backend(&mut ops, ReadIoBackend::Pread);
-        let rc = ops[0].result;
-        if rc < 0 {
-            return Err(StoreError::io(
-                self.body.path(),
-                std::io::Error::from_raw_os_error(-rc),
-            ));
-        }
-        if (rc as usize) != buf.len() {
-            self.body.read_at(offset, buf)?;
-        }
-        Ok(())
+        self.body.read_at(offset, buf)
     }
 
     pub fn flush(&self) -> Result<(), StoreError> {

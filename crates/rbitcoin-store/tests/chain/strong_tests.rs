@@ -158,7 +158,7 @@ fn strong_flush_writes_live_bytes_and_refuses_a_store() {
     let mut during = Ok(());
     t.flush_observing(|t, step| {
         if step == FlushStep::Write {
-            t.poke_live_byte(0, 0xff);
+            t.table.poke_live_slot(0, u64::MAX);
             during = t.set_unstrong(&rbitcoin_store::ClassCWrite::new(), Fk(2));
         }
     })
@@ -306,6 +306,12 @@ fn count_strong_in_fk_range_skips_zero_bytes() {
     drop(t);
     let t = StrongTxTable::open_tiny(&dir).unwrap();
     assert_eq!(t.count_strong_in_fk_range(1, 17).unwrap(), 2);
+    // A read may start inside the image, or run past its end into zeros.
+    for (start, want) in [(0, [0x01, 0x80, 0]), (1, [0x80, 0, 0]), (2, [0, 0, 0])] {
+        let mut got = [0xff; 3];
+        t.read_bit_bytes(start, &mut got).unwrap();
+        assert_eq!(got, want, "start={start}");
+    }
 }
 
 /// Count uses the L2 image. A scribbled `strong_tx.body` does not change it.

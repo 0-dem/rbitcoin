@@ -1959,19 +1959,8 @@ impl SpendPageLog {
                 })
                 .collect();
             crate::bulk_io::pread_batch_backend(&mut ops, backend);
-            for (i, op) in ops.iter().enumerate() {
-                if op.result < 0 {
-                    return Err(StoreError::io(
-                        &paths[i],
-                        std::io::Error::from_raw_os_error(-op.result),
-                    ));
-                }
-                if op.result as usize != chunk[i].len {
-                    return Err(StoreError::io(
-                        &paths[i],
-                        std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "pread short"),
-                    ));
-                }
+            for (path, op) in paths.iter().zip(&ops) {
+                crate::uring_session::require_full_cqe(op.result, op.buf.len(), path)?;
             }
             drop(ops);
             for run in chunk {
@@ -2180,7 +2169,6 @@ impl SpendPageLog {
                 );
             }
             let paths: Vec<PathBuf> = chunk.iter().map(|span| span.file.path.clone()).collect();
-            let lens: Vec<usize> = chunk.iter().map(|span| span.buf.len()).collect();
             let mut ops: Vec<crate::bulk_io::ReadOp<'_>> = chunk
                 .iter_mut()
                 .map(|span| {
@@ -2194,19 +2182,8 @@ impl SpendPageLog {
                 })
                 .collect();
             crate::bulk_io::pread_batch_backend(&mut ops, backend);
-            for (i, op) in ops.iter().enumerate() {
-                if op.result < 0 {
-                    return Err(StoreError::io(
-                        &paths[i],
-                        std::io::Error::from_raw_os_error(-op.result),
-                    ));
-                }
-                if op.result as usize != lens[i] {
-                    return Err(StoreError::io(
-                        &paths[i],
-                        std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "pread short"),
-                    ));
-                }
+            for (path, op) in paths.iter().zip(&ops) {
+                crate::uring_session::require_full_cqe(op.result, op.buf.len(), path)?;
             }
             drop(ops);
             for span in chunk.iter() {

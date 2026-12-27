@@ -358,14 +358,12 @@ fn uring_error_and_wait_window_helpers() {
     assert!(cq_overflow_result(0).is_ok());
 
     let sp = Path::new("/tmp/spent.body");
-    assert!(matches!(
-        require_full_cqe(4, 8, sp),
-        Err(StoreError::Io { .. })
-    ));
-    assert!(matches!(
-        require_full_cqe(-5, 8, sp),
-        Err(StoreError::Io { .. })
-    ));
+    let io = |res| match require_full_cqe(res, 8, sp) {
+        Err(StoreError::Io { source, .. }) => source,
+        other => panic!("{res}: {other:?}"),
+    };
+    assert_eq!(io(4).kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(io(-5).raw_os_error(), Some(5));
     assert!(require_full_cqe(8, 8, sp).is_ok());
 
     assert!(map_enter_err(&std::io::Error::from_raw_os_error(libc::EINTR)).is_none());

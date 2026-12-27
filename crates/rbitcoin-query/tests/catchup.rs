@@ -409,7 +409,7 @@ fn backfill_includes_create_that_lands_after_count_sample() {
         sample.chunk = 1;
         rbitcoin_store::io_handle::arm_fail_pread_after(body, skip, 1);
         let r = q.apply_sh_backfill_sample(sample);
-        rbitcoin_store::io_handle::arm_fail_preads(body, 0);
+        rbitcoin_store::io_handle::disarm_thread();
         if r.is_ok() {
             break;
         }

@@ -19,6 +19,18 @@ fn append_and_get_roundtrip() {
     let t2 = TxidBody::open(&dir).unwrap();
     assert_eq!(t2.count(), 2);
     assert_eq!(t2.get(Fk(2)).unwrap(), b);
+
+    // The file loses half of row 2 while the count still names it.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(t2.file.path())
+        .unwrap()
+        .set_len(TXID_BODY_HEADER + 48)
+        .unwrap();
+    assert_eq!(t2.get(Fk(1)).unwrap(), a);
+    for short in [t2.get(Fk(2)).map(|_| ()), t2.get_range(1, 2).map(|_| ())] {
+        assert!(matches!(short, Err(StoreError::Io { .. })), "{short:?}");
+    }
 }
 
 /// Held pool session must fill identity pages via `pread_batch_on_session`

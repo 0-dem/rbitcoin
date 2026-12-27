@@ -1096,18 +1096,20 @@ impl std::ops::DerefMut for AbortOnDrop<'_> {
     }
 }
 
+/// Bytes a read or write moved. A negative result is an errno.
+pub(crate) fn cqe_len(res: i32, path: &Path) -> Result<usize, StoreError> {
+    usize::try_from(res).map_err(|_| {
+        let errno = res.saturating_neg();
+        StoreError::io(path, std::io::Error::from_raw_os_error(errno))
+    })
+}
+
 /// Full-length CQE or `StoreError::io`. Short success is not a soft miss.
 pub fn require_full_cqe(res: i32, want: usize, path: &Path) -> Result<(), StoreError> {
-    if res < 0 {
+    if cqe_len(res, path)? != want {
         return Err(StoreError::io(
             path,
-            std::io::Error::from_raw_os_error(-res),
-        ));
-    }
-    if res as usize != want {
-        return Err(StoreError::io(
-            path,
-            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "io_uring short cqe"),
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"),
         ));
     }
     Ok(())

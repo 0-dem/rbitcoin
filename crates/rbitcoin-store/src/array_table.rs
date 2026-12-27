@@ -228,16 +228,6 @@ fn overlay_bytes(image: &mut [u8; PAGE as usize], page: u64, off: u64, bytes: &[
     image[dst..dst + n].copy_from_slice(&bytes[src..src + n]);
 }
 
-fn overlay_range(image: &mut [u8; PAGE as usize], page: u64, lo: u64, hi: u64, byte: u8) {
-    let a = lo.max(page);
-    let b = hi.min(page + PAGE);
-    if a >= b {
-        return;
-    }
-    let dst = (a - page) as usize;
-    image[dst..dst + (b - a) as usize].fill(byte);
-}
-
 /// Copy `dst.len()` bytes from packed words at byte `start`.
 pub(crate) fn copy_bit_bytes(words: &[AtomicU64], start: usize, dst: &mut [u8]) {
     let mut i = 0;
@@ -374,17 +364,16 @@ impl RamSlots {
         slots.len() as u64 * 8
     }
 
-    /// `None` when the published buffer is missing or shorter than `need`.
-    /// A torn length can name a slot this buffer does not have.
-    pub(crate) fn try_slots(&self, need: usize) -> Option<&[AtomicU64]> {
+    /// `None` when no buffer is published. A torn length can name a slot this
+    /// buffer does not have, so a reader takes slots with `get`.
+    pub(crate) fn try_slots(&self) -> Option<&[AtomicU64]> {
         if let Some(reserve) = &self.reserve {
-            let words = reserve.words(Ordering::Acquire);
-            return (words.len() >= need).then_some(words);
+            return Some(reserve.words(Ordering::Acquire));
         }
         let ptr = self.ptr.load(Ordering::Acquire);
         // SAFETY: growth keeps every published buffer until this table drops.
         let buf = unsafe { ptr.as_ref() }?;
-        (buf.slots.len() >= need).then_some(&buf.slots)
+        Some(&buf.slots)
     }
 }
 
@@ -938,8 +927,8 @@ impl ArrayTable {
         if index >= len {
             return Some((0, len));
         }
-        let slots = self.slots.try_slots(index as usize + 1)?;
-        Some((slots[index as usize].load(order), len))
+        let slot = self.slots.try_slots()?.get(index as usize)?;
+        Some((slot.load(order), len))
     }
 
     /// Overwrite `index < len`, or append `index == len`. A higher index is
@@ -1410,15 +1399,6 @@ impl ArrayTable {
                 image[..FILE_HEADER_LEN]
                     .copy_from_slice(&file::encode_leading_header(self.file.kind, new_logical));
             }
-            if zero_gap && max_idx >= len {
-                overlay_range(
-                    &mut image,
-                    page,
-                    Self::offset(len),
-                    Self::offset(new_len),
-                    0,
-                );
-            }
             for &(index, value) in pairs {
                 overlay_bytes(&mut image, page, Self::offset(index), &value.to_le_bytes());
             }
@@ -1427,6 +1407,8 @@ impl ArrayTable {
         Ok(images)
     }
 
+    /// The page on disk, with zeros past the logical end. That is already
+    /// what a zero gap writes there.
     fn read_page(&self, page: u64) -> Result<[u8; PAGE as usize], StoreError> {
         let mut image = [0u8; PAGE as usize];
         let logical = self.file.logical_len();
