@@ -17,7 +17,7 @@
 //! tweaks do not open these files.
 
 use crate::error::StoreError;
-use crate::file::{GrowPolicy, TableFile, FILE_HEADER_LEN};
+use crate::file::{GrowPolicy, Synced, TableFile, FILE_HEADER_LEN};
 use rbitcoin_primitives::{
     le_u32, le_u64, read_uleb128, uleb128_len, write_uleb128, Fk, TableKind,
 };
@@ -234,6 +234,15 @@ pub struct TxStat {
     journal: Mutex<()>,
 }
 
+/// A block slot whose blob in `txstat.ovf` may not be durable yet.
+struct OvfSlot([u8; 16]);
+
+impl OvfSlot {
+    fn naming(self, _blob: &Synced<'_>) -> [u8; 16] {
+        self.0
+    }
+}
+
 /// Write stamp bytes in place, then sync them.
 ///
 /// Cells are 8 bytes at 8-aligned offsets and block slots 16 bytes at
@@ -245,7 +254,7 @@ fn stamp(file: &TableFile, start: u64, bytes: &[u8]) -> Result<(), StoreError> {
         return Ok(());
     }
     file.write_at_pwrite(start, bytes)?;
-    file.sync_data_only()
+    file.sync_data_only().map(drop)
 }
 
 impl TxStat {
@@ -583,9 +592,10 @@ impl TxStat {
         }
         // One overflow sync for the batch, before any slot names a blob. The
         // Class A barrier syncs the slots before Class C names the block.
-        self.ovf.sync_data_only()?;
+        let blobs = self.ovf.sync_data_only()?;
         for (hfk, slot) in slots {
-            self.blk.write_at_pwrite(Self::slot_offset(hfk), &slot)?;
+            self.blk
+                .write_at_pwrite(Self::slot_offset(hfk), &slot.naming(&blobs))?;
         }
         Ok(())
     }
@@ -598,8 +608,7 @@ impl TxStat {
             let slot = self.append_ovf_blob(blob)?;
             // The slot below is synced. The blob and the txstat.ovf length it
             // names go first, as in `flush`.
-            self.ovf.sync_data_only()?;
-            slot
+            slot.naming(&self.ovf.sync_data_only()?)
         };
         stamp(&self.blk, Self::slot_offset(hfk), &slot)?;
         Ok(())
@@ -610,7 +619,7 @@ impl TxStat {
     }
 
     /// Append `blob` to `txstat.ovf`, unsynced, and return the slot naming it.
-    fn append_ovf_blob(&self, blob: &[u8]) -> Result<[u8; 16], StoreError> {
+    fn append_ovf_blob(&self, blob: &[u8]) -> Result<OvfSlot, StoreError> {
         let _append = self.ovf_append.lock().unwrap_or_else(|e| e.into_inner());
         let at = FILE_HEADER_LEN as u64 + self.ovf.data_len();
         self.ovf.write_at_pwrite(at, blob)?;
@@ -620,7 +629,7 @@ impl TxStat {
         slot[0..8].copy_from_slice(&at.to_le_bytes());
         slot[8..12].copy_from_slice(&len.to_le_bytes());
         slot[12..16].copy_from_slice(&n.to_le_bytes());
-        Ok(slot)
+        Ok(OvfSlot(slot))
     }
 
     /// [`Self::header_blob`] for a reader: a slot past the end of

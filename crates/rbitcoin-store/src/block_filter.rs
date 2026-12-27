@@ -518,7 +518,7 @@ impl BlockFilterTable {
     /// commit is done. Only then does the write lock publish the new pairs,
     /// slot counts, and tail. A failed put leaves readers on the old prefix.
     pub fn put(&self, items: &[BlockFilterRecord<'_>]) -> Result<(), StoreError> {
-        self.put_with(items, page_guard::commit_appends)
+        self.put_with(items, |writes| page_guard::commit_appends(writes).map(drop))
     }
 
     /// [`Self::put`], with `commit` publishing the planned appends.
@@ -733,7 +733,7 @@ pub fn commit_filters_with_tweaks(
         let mut writes = Vec::with_capacity(filter_writes.len() + tweaks.len());
         writes.extend_from_slice(filter_writes);
         writes.extend(tweaks);
-        page_guard::commit_appends(&writes)
+        page_guard::commit_appends(&writes).map(drop)
     })
 }
 

@@ -114,7 +114,7 @@ fn four_shard_dir_table(dir: &std::path::Path) -> ScriptHashTable {
         f.ensure_capacity(payload0).unwrap();
         f.set_logical_len(payload0).unwrap();
         write_alloc_header(
-            &f,
+            &f.sync_data_only().unwrap(),
             &AllocState {
                 live_count: 0,
                 bump: payload0,
@@ -132,7 +132,7 @@ fn four_shard_dir_table(dir: &std::path::Path) -> ScriptHashTable {
     ovf.ensure_capacity(payload0).unwrap();
     ovf.set_logical_len(payload0).unwrap();
     write_alloc_header(
-        &ovf,
+        &ovf.sync_data_only().unwrap(),
         &AllocState {
             live_count: 0,
             bump: payload0,
@@ -1757,7 +1757,7 @@ fn check_alloc_header_and_undo_fields() {
     next.bump = 8192;
     next.free_head[3] = 4096;
     body.set_logical_len(next.bump).unwrap();
-    write_alloc_header(&body, &next).unwrap();
+    write_alloc_header(&body.sync_data_only().unwrap(), &next).unwrap();
     let (st2, ver2) = read_alloc_header(&body).unwrap();
     assert_eq!(
         (ver2, st2.live_count, st2.bump, st2.free_head[3]),
@@ -1765,12 +1765,12 @@ fn check_alloc_header_and_undo_fields() {
     );
 
     next.free_head[SH_MAX_CLASS as usize] = 4096;
-    write_alloc_header(&body, &next).unwrap();
+    write_alloc_header(&body.sync_data_only().unwrap(), &next).unwrap();
     assert!(
         matches!(read_alloc_header(&body), Err(StoreError::Corrupt(m)) if m.contains("out of range"))
     );
     next.free_head[SH_MAX_CLASS as usize] = 0;
-    write_alloc_header(&body, &next).unwrap();
+    write_alloc_header(&body.sync_data_only().unwrap(), &next).unwrap();
     for (v, want_ok) in [(1u16, true), (2, true), (99, false)] {
         body.write_at(FILE_HEADER_LEN as u64 + 4, &v.to_le_bytes())
             .unwrap();
@@ -1928,7 +1928,7 @@ fn shared_body_table(dir: &std::path::Path) -> Result<ScriptHashTable, StoreErro
     body.ensure_capacity(payload0).unwrap();
     body.set_logical_len(payload0).unwrap();
     write_alloc_header(
-        &body,
+        &body.sync_data_only().unwrap(),
         &AllocState {
             live_count: 0,
             bump: payload0,

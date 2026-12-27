@@ -12,7 +12,7 @@
 //! mark (the sector rule, crash-recovery.md).
 
 use crate::error::StoreError;
-use crate::file::{TableFile, FILE_HEADER_LEN};
+use crate::file::{Synced, TableFile, FILE_HEADER_LEN};
 use crate::tx_table::{pack_spent_field, unpack_spent_field};
 use rbitcoin_primitives::{le_u64, Fk, TableKind};
 use std::path::Path;
@@ -161,22 +161,21 @@ impl SpenderTable {
     }
 
     /// Sync the nodes, then write and sync the length that names them.
-    pub fn flush(&self) -> Result<(), StoreError> {
+    pub fn flush(&self) -> Result<Synced<'_>, StoreError> {
         let _one = self.flush_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.refuse_if_sync_failed()?;
         self.finish_sync(self.publish_synced())
     }
 
     /// A flush runs without the UTXO view, so an annotate append can land
-    /// during it. The end is sampled before the sync: every append that
-    /// published it had already written its node. One that lands after the
+    /// during it. The end is sampled before the sync ([`Synced`]): every append
+    /// that published it had already written its node. One that lands after the
     /// sample stays past the header until the next flush.
-    fn publish_synced(&self) -> Result<(), StoreError> {
-        let end = self.body.logical_len();
-        self.body.sync_data_only()?;
+    fn publish_synced(&self) -> Result<Synced<'_>, StoreError> {
+        let nodes = self.body.sync_data_only()?;
         #[cfg(debug_assertions)]
         run_after_node_sync(self);
-        self.body.publish_synced_len(end)
+        nodes.publish_len()
     }
 
     fn refuse_if_sync_failed(&self) -> Result<(), StoreError> {
@@ -191,7 +190,10 @@ impl SpenderTable {
 
     /// Latch the first sync error. A retried fsync can return 0 after the
     /// kernel dropped the dirty pages, so no later flush publishes a length.
-    fn finish_sync(&self, synced: Result<(), StoreError>) -> Result<(), StoreError> {
+    fn finish_sync<'f>(
+        &self,
+        synced: Result<Synced<'f>, StoreError>,
+    ) -> Result<Synced<'f>, StoreError> {
         if synced.is_err() {
             self.sync_failed.store(true, Ordering::Release);
         }

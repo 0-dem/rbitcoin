@@ -14,7 +14,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use rbitcoin_primitives::{schema_file_openable, SCHEMA_VERSION, STORE_MAGIC};
 
 use crate::error::StoreError;
-use crate::file::{fsync_parent_dir, handle_pwrite_all, write_file_synced_tmp_rename, TableFile};
+use crate::file::{
+    fsync_parent_dir, handle_pwrite_all, write_file_synced_tmp_rename, Synced, TableFile,
+};
 
 pub const PAGE: u64 = crate::tx_table::BODY_PAGE_SIZE;
 const HEAD: usize = 12;
@@ -368,8 +370,14 @@ pub fn restore_store_group(dir: &Path, mark: &str) -> Result<bool, StoreError> {
 /// Publish `dir/<mark>` as an empty flag.
 ///
 /// A flag names no pages. Its presence alone tells open how to read the
-/// files, so a crash leaves it or not, and nothing is copied back.
-pub(crate) fn arm_store_flag(dir: &Path, mark: &str) -> Result<(), StoreError> {
+/// files, so a crash leaves it or not, and nothing is copied back. `_header`
+/// is the file open reads differently: a flag over an unsynced header would
+/// keep open from replacing the store as an incomplete creation.
+pub(crate) fn arm_store_flag(
+    _header: &Synced<'_>,
+    dir: &Path,
+    mark: &str,
+) -> Result<(), StoreError> {
     let path = dir.join(mark);
     ensure_mark_parent(&path)?;
     crate::file::write_file_synced_tmp_rename(&path, &[])?;
@@ -743,6 +751,11 @@ pub struct Append<'a> {
     pub length_order: u32,
 }
 
+/// [`commit_appends`] returned `Ok`: rows and lengths are durable. An index
+/// that names the rows takes this.
+#[derive(Debug)]
+pub struct Appended(());
+
 /// Publish a group of appends with no mark, under the sector rule.
 ///
 /// Every file's bytes are written past its published end and synced
@@ -760,8 +773,8 @@ pub struct Append<'a> {
 /// be durable, so every file in the group is poisoned: it refuses writes
 /// until reopen fits the group.
 #[doc(hidden)]
-pub fn commit_appends(writes: &[Append<'_>]) -> Result<(), StoreError> {
-    let committed = commit_appends_once(writes);
+pub fn commit_appends(writes: &[Append<'_>]) -> Result<Appended, StoreError> {
+    let committed = commit_appends_once(writes).map(Appended);
     if committed.is_err() {
         for w in writes {
             w.file.poison();
@@ -808,31 +821,35 @@ fn commit_appends_once(writes: &[Append<'_>]) -> Result<(), StoreError> {
             }),
         }
     }
-    if !files.is_empty() {
-        let refs: Vec<&TableFile> = files.iter().map(|f| f.file).collect();
-        TableFile::sync_data_all(&refs)?;
+    if files.is_empty() {
+        return Ok(());
     }
+    let refs: Vec<&TableFile> = files.iter().map(|f| f.file).collect();
+    let rows: Vec<(Published<'_>, Synced<'_>)> = files
+        .into_iter()
+        .zip(TableFile::sync_data_all(&refs)?)
+        .collect();
     #[cfg(debug_assertions)]
     run_commit_hook()?;
-    let mut waves: Vec<u32> = files.iter().map(|f| f.wave).collect();
+    let mut waves: Vec<u32> = rows.iter().map(|(f, _)| f.wave).collect();
     waves.sort_unstable();
     waves.dedup();
     for wave in waves {
-        let mut orders: Vec<u32> = files
+        let mut orders: Vec<u32> = rows
             .iter()
-            .filter(|f| f.wave == wave)
-            .map(|f| f.order)
+            .filter(|(f, _)| f.wave == wave)
+            .map(|(f, _)| f.order)
             .collect();
         orders.sort_unstable();
         orders.dedup();
         for order in orders {
-            let group: Vec<&TableFile> = files
+            let mut group: Vec<&TableFile> = Vec::new();
+            for (f, synced) in rows
                 .iter()
-                .filter(|f| f.wave == wave && f.order == order)
-                .map(|f| f.file)
-                .collect();
-            for f in files.iter().filter(|f| f.wave == wave && f.order == order) {
-                f.file.set_logical_len(f.end)?;
+                .filter(|(f, _)| f.wave == wave && f.order == order)
+            {
+                synced.publish_len_at(f.end)?;
+                group.push(f.file);
             }
             TableFile::sync_length_wave(&group)?;
         }

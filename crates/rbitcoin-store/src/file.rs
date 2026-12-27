@@ -44,6 +44,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
+mod synced;
+pub use synced::{Landed, Synced};
+
 pub const FILE_HEADER_LEN: usize = 16;
 
 /// Bytes [`TableFile::create`] leaves past the header. A longer file is payload.
@@ -1447,23 +1450,6 @@ impl TableFile {
         true
     }
 
-    /// Write `end` as the header length and sync it. `end` names bytes the
-    /// caller already synced. A RAM-only append past `end` stays past the
-    /// header, so a later flush still cannot publish it unsynced.
-    pub fn publish_synced_len(&self, end: u64) -> Result<(), StoreError> {
-        {
-            let _hold = self.flush_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let cap = self.header_cap.load(Ordering::Acquire);
-            if cap != 0 && end > cap {
-                self.persist_hwm(end)?;
-                let ram = self.published_len.load(Ordering::Acquire);
-                self.header_cap
-                    .store(if ram > end { end } else { 0 }, Ordering::Release);
-            }
-        }
-        self.sync_data_only()
-    }
-
     /// Loc, overflow, and checkpoint headers for one locator family.
     #[must_use]
     pub(crate) fn catch_up_locator_headers(loc: &Self, ovf: &Self, off: &Self) -> bool {
@@ -1770,7 +1756,8 @@ impl TableFile {
     ///
     /// Does not publish the high-water mark and does not clear `needs_sync`.
     /// Uses the read fd so the grow lock is not held across the wait.
-    pub fn sync_data_only(&self) -> Result<(), StoreError> {
+    pub fn sync_data_only(&self) -> Result<Synced<'_>, StoreError> {
+        let end = self.logical_len();
         #[cfg(debug_assertions)]
         if crate::io_handle::take_fail_sync(self.io_handle()) {
             return Err(StoreError::io(
@@ -1789,7 +1776,7 @@ impl TableFile {
         note_fsynced_dir(&self.path);
         #[cfg(feature = "write-probe")]
         self.probe.synced(probe_n);
-        Ok(())
+        Ok(Synced::new(self, end))
     }
 
     /// [`Self::sync_data_only`] on every file, with the waits overlapped.
@@ -1799,8 +1786,8 @@ impl TableFile {
     /// shared pool's workers, or IOCP. The filesystem can then share journal
     /// commits and device cache flushes between them. With
     /// `RBITCOIN_IO=pread`, or for a file the session never submitted, they
-    /// run one after another.
-    pub fn sync_data_all(files: &[&TableFile]) -> Result<(), StoreError> {
+    /// run one after another. The proofs come back in the order of `files`.
+    pub fn sync_data_all<'f>(files: &[&'f TableFile]) -> Result<Vec<Synced<'f>>, StoreError> {
         Self::sync_data_all_with(files, &[])
     }
 
@@ -1808,10 +1795,11 @@ impl TableFile {
     ///
     /// Debug delay and fail injection stay on `files`. `extra` is the tear-guard
     /// tail that must hit disk with those stems, without a second stem sync.
-    pub fn sync_data_all_with(
-        files: &[&TableFile],
+    pub fn sync_data_all_with<'f>(
+        files: &[&'f TableFile],
         extra: &[(&Path, &File)],
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<Synced<'f>>, StoreError> {
+        let ends: Vec<u64> = files.iter().map(|f| f.logical_len()).collect();
         #[cfg(debug_assertions)]
         for f in files {
             if let Some(d) = crate::io_handle::take_sync_delay(f.io_handle()) {
@@ -1824,7 +1812,12 @@ impl TableFile {
                 ));
             }
         }
-        Self::sync_overlapped_barrier(files, extra)
+        Self::sync_overlapped_barrier(files, extra)?;
+        Ok(files
+            .iter()
+            .zip(ends)
+            .map(|(f, end)| Synced::new(f, end))
+            .collect())
     }
 
     /// One overlapped sync of lengths already written into the headers.
@@ -1922,7 +1915,14 @@ impl TableFile {
     /// successful sync (Class C tip barrier: avoid fsyncing multi‑GiB tables
     /// that were not dirtied this batch).
     pub fn flush(&self) -> Result<(), StoreError> {
-        self.flush_between(|_| {})
+        self.flush_synced().map(drop)
+    }
+
+    /// [`Self::flush`], for a caller whose next write names this file's bytes.
+    pub fn flush_synced(&self) -> Result<Synced<'_>, StoreError> {
+        let end = self.logical_len();
+        self.flush_between(|_| {})?;
+        Ok(Synced::new(self, end))
     }
 
     #[doc(hidden)]

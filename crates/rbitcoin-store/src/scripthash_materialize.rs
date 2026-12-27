@@ -22,7 +22,7 @@ use crate::scripthash_head::prefix_shard_of;
 use crate::scripthash_layout::{head_key_from_full, ShHeadKey, SH_HEAD_KEY_LEN};
 use crate::scripthash_mphf::{mphf_path, val_path, MixKey, MphfHead};
 use crate::store::Store;
-use crate::tx_table::TxTable;
+use crate::tx_table::{ClassASynced, TxTable};
 use crate::txid_body::chunk_ranges;
 use rbitcoin_primitives::{le_u32, le_u64, read_uleb128, write_uleb128, Fk};
 use std::collections::hash_map::Entry;
@@ -1305,10 +1305,11 @@ pub fn collect_keys_from_txs(
     table: &ScriptHashTable,
     dir: &Path,
     first: u64,
-    last: u64,
+    named: &ClassASynced,
     workers: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<UnsortedCollect, StoreError> {
+    let last = named.through();
     let n_shards = table.head_shard_count().max(1);
     if last < first {
         return Ok(UnsortedCollect {
@@ -1566,7 +1567,7 @@ pub fn collect_unsorted_covering_txs(
     let any_sealed_shards = any_sealed_shards && !discard_overrun_build(table, dir, n_shards)?;
     let last = txs.settled_count();
     // `DONE.keys` names creates through `last`; they reach the device first.
-    txs.sync_class_a_named(last)?;
+    let named = txs.sync_class_a_named(last)?;
     if leftover_legacy_unsorted(dir)
         && read_phase_done(dir, KEYS_DONE_NAME, KEYS_DONE_MAGIC, n_shards).is_none()
     {
@@ -1592,10 +1593,10 @@ pub fn collect_unsorted_covering_txs(
         }
         UnsortedCollectAction::Full => {
             clear_unsorted_shard_dir(dir);
-            collect_keys_from_txs(txs, table, dir, 1, last, workers, cancel)
+            collect_keys_from_txs(txs, table, dir, 1, &named, workers, cancel)
         }
-        UnsortedCollectAction::Append { first, last } => {
-            collect_keys_from_txs(txs, table, dir, first, last, workers, cancel)
+        UnsortedCollectAction::Append { first, .. } => {
+            collect_keys_from_txs(txs, table, dir, first, &named, workers, cancel)
         }
     }
 }
@@ -1788,10 +1789,11 @@ pub fn collect_posts_from_txs(
     table: &ScriptHashTable,
     dir: &Path,
     first: u64,
-    last: u64,
+    named: &ClassASynced,
     workers: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<UnsortedCollect, StoreError> {
+    let last = named.through();
     let n_shards = table.head_shard_count().max(1);
     if last < first {
         return Ok(UnsortedCollect {
@@ -1948,7 +1950,7 @@ pub fn collect_posts_covering(
     let settled = txs.settled_count();
     let last = unsorted_done_last_fk(dir, n_shards).map_or(settled, |keys| keys.min(settled));
     // `DONE.post` names creates through `last`; they reach the device first.
-    txs.sync_class_a_named(last)?;
+    let named = txs.sync_class_a_named(last)?;
     let done = read_phase_done(dir, POST_DONE_NAME, POST_DONE_MAGIC, n_shards);
     let action = plan_unsorted_collect(
         done.as_ref().map(|d| d.last_fk),
@@ -1969,10 +1971,10 @@ pub fn collect_posts_covering(
         UnsortedCollectAction::Full => {
             let post_dir = dir.join(POST_SUBDIR);
             let _ = fs::remove_dir_all(&post_dir);
-            collect_posts_from_txs(txs, table, dir, 1, last, workers, cancel)
+            collect_posts_from_txs(txs, table, dir, 1, &named, workers, cancel)
         }
-        UnsortedCollectAction::Append { first, last } => {
-            collect_posts_from_txs(txs, table, dir, first, last, workers, cancel)
+        UnsortedCollectAction::Append { first, .. } => {
+            collect_posts_from_txs(txs, table, dir, first, &named, workers, cancel)
         }
     }
 }

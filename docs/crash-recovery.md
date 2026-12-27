@@ -138,6 +138,22 @@ journals whole sectors instead
 ([psow](https://sqlite.org/psow.html),
 [atomic commit](https://www.sqlite.org/atomiccommit.html)).
 
+**The order is a type.** A write that names bytes needs a sync before it, and
+the compiler checks that. A sync of a table file returns `Synced`
+(`crates/rbitcoin-store/src/file/synced.rs`). Only the sync functions can make
+one, and the write that names the bytes takes it: an append's length, the
+scripthash free-list header, an undo record, a `txstat` overflow slot, a
+shard's pack mark, and a spend delta commit. A step that syncs several files
+returns its own proof, and the next step takes that: Class A and headers
+before the Class C barrier, the barrier before `tip_seal`, a spend delta
+commit before `spend_durable`. Leaving out the sync, or moving it below the
+write, does not compile. The proof covers order only. It does not say which
+offsets were written before the sync, or that the bytes are right, so the
+tests and the write probe below still check those. `set_logical_len`,
+`write_at` and `write_at_pwrite` take no proof: the bytes and the length they
+write may land in either order, under a mark, `scripthash.dirty`, or the
+`class_a.synced` floor.
+
 **The device the rules need.** Both rules describe an SSD that does two
 things: it keeps every write a completed flush acknowledged, and it writes
 each logical block whole or not at all when power fails. NVMe states the

@@ -7,8 +7,10 @@ use crate::array_table::{
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
 use crate::hashhead::HeadScale;
+use crate::header_table::HeadersSynced;
 use crate::page_guard;
 use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::tx_table::ClassASynced;
 use rbitcoin_primitives::{Fk, Height, TableKind};
 use std::fs::File;
 use std::path::Path;
@@ -159,7 +161,7 @@ impl ConfirmedTable {
     /// Write the synced image of the pages this flush rewrites, then the
     /// payload, then drop the image.
     pub fn flush(&self) -> Result<(), StoreError> {
-        flush_class_c_tables(&[&self.arr])
+        flush_class_c_tables(&[&self.arr]).map(drop)
     }
 }
 
@@ -526,7 +528,7 @@ impl StrongTxTable {
     /// Persist the dirty L2 bit image the grouped flush read while stores
     /// were excluded. The unstored mark clears only after the group mark is gone.
     pub fn flush_dirty(&self) -> Result<(), StoreError> {
-        flush_class_c_tables(&[&self.table])
+        flush_class_c_tables(&[&self.table]).map(drop)
     }
 
     /// Same flush as [`ArrayTable::flush_dirty_between`]. The hook sees this
@@ -544,7 +546,7 @@ impl StrongTxTable {
     }
 
     pub fn flush(&self) -> Result<(), StoreError> {
-        flush_class_c_tables(&[&self.table])
+        flush_class_c_tables(&[&self.table]).map(drop)
     }
 }
 
@@ -881,14 +883,28 @@ impl HeaderTxsTable {
 
     pub fn flush(&self) -> Result<(), StoreError> {
         let _write = self.write_guard();
-        flush_class_c_tables(&[&self.first, &self.count])
+        flush_class_c_tables(&[&self.first, &self.count]).map(drop)
     }
+}
+
+/// A Class C group is durable and its mark is gone. The tip seal takes this.
+#[derive(Debug)]
+pub(crate) struct ClassCSynced(());
+
+/// [`flush_class_c_tables`] for rows that name appended creates and headers,
+/// which must be durable first.
+pub(crate) fn flush_class_c_appended(
+    _creates: &ClassASynced,
+    _headers: &HeadersSynced,
+    tables: &[&ArrayTable],
+) -> Result<ClassCSynced, StoreError> {
+    flush_class_c_tables(tables)
 }
 
 /// One `store/guard/class_c` mark for every table in the group, then those
 /// images written as the live pages, then the clear. Unstored stays set until
 /// the mark is gone so a retry re-images every column.
-pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreError> {
+pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<ClassCSynced, StoreError> {
     let _hold = page_guard::hold_marks();
     // A barrier over a table whose fd write failed would report bytes that
     // only reopen makes whole. An fd write latches under this lock, so the
@@ -910,7 +926,7 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
         dirty.push((*t, name, span));
     }
     if dirty.is_empty() {
-        return Ok(());
+        return Ok(ClassCSynced(()));
     }
     let dir = dirty[0].0.store_dir()?;
     let refs: Vec<(&str, u64, &[u8])> = dirty
@@ -935,5 +951,5 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<(), StoreEr
     for (t, (n, gen)) in spans {
         t.publish_clean(n, gen);
     }
-    Ok(())
+    Ok(ClassCSynced(()))
 }

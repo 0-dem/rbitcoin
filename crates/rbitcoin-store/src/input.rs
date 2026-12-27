@@ -299,11 +299,13 @@ impl Input {
     /// Sync the staged rows, then publish and sync each length: body and
     /// checkpoints before the locator that counts creates.
     pub fn publish_staged(&self) -> Result<(), StoreError> {
-        let files = [&self.body, &self.off, &self.loc];
-        for f in files {
-            f.sync_data_only()?;
-        }
-        for f in files {
+        let rows = [
+            self.body.sync_data_only()?,
+            self.off.sync_data_only()?,
+            self.loc.sync_data_only()?,
+        ];
+        for synced in rows {
+            let f = synced.file();
             if !f.catch_up_header() {
                 return Err(StoreError::io(
                     f.path(),

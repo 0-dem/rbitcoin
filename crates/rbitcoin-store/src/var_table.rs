@@ -688,7 +688,7 @@ impl VarTable {
     }
 
     pub fn sync_data_only(&self) -> Result<(), StoreError> {
-        self.body.sync_data_only()
+        self.body.sync_data_only().map(drop)
     }
 
     /// HWM + MS_ASYNC (no fdatasync) — host-friendly process exit.

@@ -259,7 +259,16 @@ impl Store {
     /// Soft: if tip header is not loadable (synthetic Class C barrier tests, or
     /// mid-repair), skip the seal rather than failing the barrier — open
     /// revalidate still walks the tip window.
-    pub fn publish_tip_seal(&self) -> Result<(), StoreError> {
+    pub(crate) fn publish_tip_seal(
+        &self,
+        _barrier: &crate::chain::ClassCSynced,
+    ) -> Result<(), StoreError> {
+        self.write_tip_seal()
+    }
+
+    /// [`Self::publish_tip_seal`] with no barrier to prove. Only open calls
+    /// this: the tip it seals was read from disk or flushed by the shrink.
+    fn write_tip_seal(&self) -> Result<(), StoreError> {
         let Some(tip) = self.confirmed.tip_height() else {
             let p = TipSeal::path(self.path());
             let _ = std::fs::remove_file(&p);
@@ -404,7 +413,7 @@ impl Store {
         if report.bodies_cleared > 0 {
             self.header_txs.flush()?;
         }
-        let _ = self.publish_tip_seal();
+        let _ = self.write_tip_seal();
         progress.done(&report);
         Ok(report)
     }
