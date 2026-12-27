@@ -13,7 +13,6 @@ use crate::step_proof::ClassCSynced;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::tx_table::ClassASynced;
 use rbitcoin_primitives::{Fk, Height, TableKind};
-use std::fs::File;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -934,13 +933,13 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<ClassCSynce
     let mut spans = Vec::with_capacity(dirty.len());
     for (t, _, imaged) in &dirty {
         spans.push((*t, t.persist_dirty(&mark, imaged)?));
-        t.file.flush()?;
     }
-    let files: Vec<(&File, &Path)> = dirty
-        .iter()
-        .map(|(t, _, _)| (&t.file.read_file, t.file.path() as &Path))
-        .collect();
-    let cleared = page_guard::clear_page_guard_files(mark, &files)?;
+    // `persist_dirty` already wrote each length into its header. One sync
+    // covers the pages and the length; `flush` would write the length again
+    // and the mark clear would sync each file a second time.
+    let files: Vec<&TableFile> = dirty.iter().map(|(t, _, _)| &t.file).collect();
+    let synced = TableFile::sync_payload_and_length_wave(&files)?;
+    let cleared = page_guard::clear_page_guard_synced(mark, synced)?;
     for (t, (n, gen)) in spans {
         t.publish_clean(n, gen);
     }

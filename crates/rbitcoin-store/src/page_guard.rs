@@ -355,15 +355,36 @@ pub fn clear_page_guard_files(
             Ok(landed)
         })
         .collect::<Result<Vec<_>, StoreError>>()?;
-    let mut synced = HashSet::with_capacity(files.len());
-    for (_, data_path) in files {
+    let paths: Vec<&Path> = files.iter().map(|(_, p)| *p).collect();
+    let dropped = drop_synced_records(path, &paths)?;
+    Ok(MarkCleared::new(&live, dropped))
+}
+
+/// [`clear_page_guard_files`] for files whose writes `synced` already covers:
+/// drop their records without syncing them again.
+pub(crate) fn clear_page_guard_synced(
+    armed: Armed,
+    synced: Vec<Synced<'_>>,
+) -> Result<MarkCleared, StoreError> {
+    let path = armed.mark.as_path();
+    mark_parent(path)?;
+    let paths: Vec<&Path> = synced.iter().map(|s| s.file().path() as &Path).collect();
+    let dropped = drop_synced_records(path, &paths)?;
+    let live: Vec<_> = synced.into_iter().map(Synced::landed).collect();
+    Ok(MarkCleared::new(&live, dropped))
+}
+
+/// Drop the records of `paths`, whose data is durable, from the mark at `path`.
+fn drop_synced_records(path: &Path, paths: &[&Path]) -> Result<MarkDropped, StoreError> {
+    let mut synced = HashSet::with_capacity(paths.len());
+    for data_path in paths {
         synced.insert(guard_file_name(data_path)?.to_string());
     }
     let dropped = retain_unsynced(path, &synced)?;
-    for (_, data_path) in files {
+    for data_path in paths {
         forget_armed(data_path);
     }
-    Ok(MarkCleared::new(&live, dropped))
+    Ok(dropped)
 }
 
 /// Rewrite `path` without records for `synced`. Delete it when none remain.
