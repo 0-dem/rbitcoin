@@ -184,11 +184,16 @@ def parse(runner, raw, run):
 
 # --- sandbox ------------------------------------------------------------
 
+def git_dir():
+    return sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT).strip()
+
+
 def base_repo(ref):
     """A bare clone shared by every trial. The real .git is never mounted."""
     CACHE.mkdir(parents=True, exist_ok=True)
+    CACHE.chmod(0o700)  # it keeps transcripts and a copy of the memory
     base = CACHE / "base.git"
-    src = sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT).strip()
+    src = git_dir()
     if not base.exists():
         sh(["git", "init", "-q", "--bare", str(base)])
     sha = sh(["git", "rev-parse", ref], cwd=ROOT).strip()
@@ -362,7 +367,7 @@ def execute(run, runner, cfg, prompt, sysprompt, timeout, before=""):
             f.unlink()
     b += ["--bind", str(d / "claude-projects"), str(HOME / ".claude/projects")]
     # Other trials and this checkout hold the answers.
-    b += ["--tmpfs", str(ROOT), "--tmpfs", str(CACHE), "--ro-bind", str(CACHE / "base.git"), str(CACHE / "base.git")]
+    b += ["--tmpfs", git_dir(), "--tmpfs", str(ROOT), "--tmpfs", str(CACHE), "--ro-bind", str(CACHE / "base.git"), str(CACHE / "base.git")]
     b += ["--bind", str(d), str(d), "--bind", str(run.repo), str(MOUNT)]
     b += ["--bind", str(d / "skills"), str(HOME / ".agents/skills")]
     # No credential, and no socket of an agent, keyring, or daemon that holds one.

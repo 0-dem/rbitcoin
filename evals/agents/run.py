@@ -26,16 +26,25 @@ def load(p):
     return m
 
 
+def check_login(runner):
+    left = lib.login_expires(runner)
+    if left < 40:
+        raise SystemExit(f"the {runner} login renews in {left:.0f} minutes, and a trial must not renew it. "
+                         f"Use {runner} once after that, then start again.")
+
+
 def trial(case, runner, cfg, n, out, base, sha, tooling, skills, overlay, zshenv, sysprompt, timeout):
     d = out / f"{case.ID}__{runner}__{n}"
     t0 = time.time()
     r = {"case": case.ID, "runner": runner, "trial": n}
     try:
+        check_login(runner)  # again: a long run can outlast the check at its start
         run = lib.make_run(d, case, base, sha, tooling, skills, overlay, zshenv)
         r["timed_out"] = lib.execute(run, runner, cfg, case.PROMPT, sysprompt, timeout,
                                      getattr(case, "BEFORE", ""))
         r.update(grade(case, run, r["timed_out"]))
-    except Exception:
+    except (Exception, SystemExit):
+        d.mkdir(parents=True, exist_ok=True)
         r.update(error=traceback.format_exc(), checks=[], passed=False)
     r["seconds"] = round(time.time() - t0)
     (d / "result.json").write_text(json.dumps(r, indent=1))
@@ -128,10 +137,7 @@ def main():
         return
 
     for rn in o.runner.split(","):
-        left = lib.login_expires(rn)
-        if left < 40:
-            sys.exit(f"the {rn} login renews in {left:.0f} minutes, and a trial must not renew it. "
-                     f"Use {rn} once after that, then start again.")
+        check_login(rn)
 
     out = lib.CACHE / "runs" / f"{o.tag}-{time.strftime('%m%d-%H%M%S')}"
     out.mkdir(parents=True)
