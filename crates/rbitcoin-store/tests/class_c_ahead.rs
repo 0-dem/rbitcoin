@@ -868,3 +868,104 @@ fn a_waiting_pair_read_sees_a_failed_fd_pair_write() {
         }
     });
 }
+
+/// A dirty Class C flush syncs the table in a single barrier that already
+/// sees its final header length. It does not write the length again in a
+/// `flush`, nor sync the file again to clear the mark.
+#[cfg(debug_assertions)]
+#[test]
+fn class_c_flush_syncs_the_final_length_under_one_barrier() {
+    use rbitcoin_store::chain::ConfirmedTable;
+    use rbitcoin_store::file::TracedWrite;
+    let dir = rbitcoin_store::testutil::TempDir::labeled("class-c-one-sync").unwrap();
+    let t = ConfirmedTable::create(&dir.path).unwrap();
+    let write = rbitcoin_store::ClassCWrite::new();
+    for h in 0..520u32 {
+        t.set(&write, rbitcoin_primitives::Height(h), Fk(u64::from(h) + 1))
+            .unwrap();
+    }
+    let path = t.arr.file.path().to_path_buf();
+
+    rbitcoin_store::file::arm_write_trace();
+    rbitcoin_store::file::arm_sync_barrier_trace(std::slice::from_ref(&path));
+    t.flush().unwrap();
+    let barriers = rbitcoin_store::file::take_sync_barrier_trace();
+    let writes = rbitcoin_store::file::take_write_trace();
+    assert!(!class_c_mark(&dir.path).exists(), "the mark is cleared");
+
+    // A page write that extends the file publishes the length as it goes, so
+    // the last page's write names the final length and `set_logical_len`
+    // writes it once more. The flush must not add a third write, as `flush`
+    // used to before the barrier.
+    let is_length = |w: &TracedWrite| matches!(w, TracedWrite::Write { path: p, offset: 8, len: 8 } if *p == path);
+    let last_payload = writes
+        .iter()
+        .rposition(|w| {
+            matches!(w, TracedWrite::Write { path: p, .. } if *p == path) && !is_length(w)
+        })
+        .expect("the flush writes payload");
+    let final_length_writes = writes[last_payload..]
+        .iter()
+        .filter(|w| is_length(w))
+        .count();
+    assert_eq!(
+        final_length_writes, 2,
+        "no length write after `set_logical_len`: {writes:?}"
+    );
+
+    // Every data sync of the file is traced: the overlapped barrier, `flush`,
+    // and the per-file `sync_file_data` a mark clear would run. The dirty
+    // flush syncs the table exactly once.
+    let on_file: Vec<_> = barriers
+        .iter()
+        .filter(|b| b.synced.contains(&path))
+        .collect();
+    assert_eq!(on_file.len(), 1, "the table is synced once: {barriers:?}");
+    let logical = t.arr.file.logical_len();
+    assert_eq!(
+        on_file[0].headers,
+        vec![(path.clone(), logical)],
+        "the barrier covers the new header length"
+    );
+
+    // A clean table is not synced again.
+    rbitcoin_store::file::arm_sync_barrier_trace(std::slice::from_ref(&path));
+    t.flush().unwrap();
+    assert!(rbitcoin_store::file::take_sync_barrier_trace().is_empty());
+}
+
+/// Dirty Class C tables flushed together share one overlapped barrier: the
+/// flush does not sync them one after another. `HeaderTxsTable` flushes its
+/// `first` and `count` tables in one call.
+#[cfg(debug_assertions)]
+#[test]
+fn class_c_flush_syncs_several_dirty_tables_in_one_barrier() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("class-c-one-barrier").unwrap();
+    let t = rbitcoin_store::HeaderTxsTable::create(&dir.path).unwrap();
+    let write = rbitcoin_store::ClassCWrite::new();
+    for h in 1..=600u64 {
+        t.put_range(&write, Fk(h), Fk(h), 1).unwrap();
+    }
+    let first = t.first.file.path().to_path_buf();
+    let count = t.count.file.path().to_path_buf();
+    assert_ne!(first, count);
+
+    rbitcoin_store::file::arm_sync_barrier_trace(&[]);
+    t.flush().unwrap();
+    let barriers = rbitcoin_store::file::take_sync_barrier_trace();
+    assert!(!class_c_mark(&dir.path).exists(), "the mark is cleared");
+
+    let touching: Vec<_> = barriers
+        .iter()
+        .filter(|b| b.synced.contains(&first) || b.synced.contains(&count))
+        .collect();
+    assert_eq!(
+        touching.len(),
+        1,
+        "both tables sync in one barrier, not one each: {barriers:?}"
+    );
+    assert!(
+        touching[0].synced.contains(&first) && touching[0].synced.contains(&count),
+        "the barrier names both tables: {barriers:?}"
+    );
+}

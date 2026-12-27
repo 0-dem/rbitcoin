@@ -65,17 +65,23 @@ const PREALLOC_TRIM_BLOCK: u64 = 4096;
 
 /// Sync `file`'s data with debug `fail_sync` injection keyed on its handle.
 /// `path` is resolved lazily so release happy paths avoid allocating error paths.
+/// A debug build records the sync in the [`arm_sync_barrier_trace`] trace.
 pub(crate) fn sync_file_data<P: AsRef<Path>>(
     file: &File,
     path: impl FnOnce() -> P,
 ) -> Result<Landed, StoreError> {
     #[cfg(debug_assertions)]
-    if crate::io_handle::take_fail_sync(IoHandle::from_file(file)) {
-        return Err(StoreError::io(
-            path().as_ref(),
-            std::io::Error::from_raw_os_error(5),
-        ));
-    }
+    let path = {
+        let p = path();
+        if crate::io_handle::take_fail_sync(IoHandle::from_file(file)) {
+            return Err(StoreError::io(
+                p.as_ref(),
+                std::io::Error::from_raw_os_error(5),
+            ));
+        }
+        note_sync_barrier(&[p.as_ref()]);
+        move || p
+    };
     file.durable_sync_data()
         .map(|()| Landed::new())
         .map_err(|e| StoreError::io(path().as_ref(), e))
@@ -1833,8 +1839,11 @@ impl TableFile {
     /// One overlapped sync of lengths already written into the headers.
     ///
     /// `fail_flush` still applies. `fail_sync` does not: that injection is
-    /// the payload barrier. A successful return clears `needs_sync`.
-    pub(crate) fn sync_length_wave(files: &[&TableFile]) -> Result<(), StoreError> {
+    /// the payload barrier. A successful return clears `needs_sync` and
+    /// proves the sync, one [`Synced`] per file in order.
+    pub(crate) fn sync_length_wave<'f>(
+        files: &[&'f TableFile],
+    ) -> Result<Vec<Synced<'f>>, StoreError> {
         #[cfg(debug_assertions)]
         for f in files {
             if crate::io_handle::take_fail_flush(f.io_handle()) {
@@ -1844,16 +1853,40 @@ impl TableFile {
                 ));
             }
         }
+        let ends: Vec<u64> = files.iter().map(|f| f.logical_len()).collect();
         for f in files {
             f.needs_sync.store(false, Ordering::Release);
         }
-        let synced = Self::sync_overlapped_barrier(files, &[]);
-        if synced.is_err() {
+        if let Err(e) = Self::sync_overlapped_barrier(files, &[]) {
             for f in files {
                 f.needs_sync.store(true, Ordering::Release);
             }
+            return Err(e);
         }
-        synced
+        Ok(files
+            .iter()
+            .zip(ends)
+            .map(|(f, end)| Synced::new(f, end))
+            .collect())
+    }
+
+    /// [`Self::sync_length_wave`] when that one sync is also the payload
+    /// barrier: the payload and the header length were both written, and
+    /// nothing has synced either. So `fail_sync` applies as well as
+    /// `fail_flush`.
+    pub(crate) fn sync_payload_and_length_wave<'f>(
+        files: &[&'f TableFile],
+    ) -> Result<Vec<Synced<'f>>, StoreError> {
+        #[cfg(debug_assertions)]
+        for f in files {
+            if crate::io_handle::take_fail_sync(f.io_handle()) {
+                return Err(StoreError::io(
+                    &f.path,
+                    std::io::Error::from_raw_os_error(5),
+                ));
+            }
+        }
+        Self::sync_length_wave(files)
     }
 
     fn sync_overlapped_barrier(
