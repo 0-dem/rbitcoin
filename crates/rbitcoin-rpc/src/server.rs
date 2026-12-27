@@ -773,10 +773,9 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
             }
         }
     };
-    let adjust_deadline = state.rest_reply_bytes.deadline();
     let Some(reply_permit) = state
         .rest_reply_bytes
-        .adjust_until(reply_permit, reply.body.len(), adjust_deadline, || {})
+        .adjust_until(reply_permit, reply.body.len(), deadline, || {})
         .await
     else {
         return rest_queue_full();

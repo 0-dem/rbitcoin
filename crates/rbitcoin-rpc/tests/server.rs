@@ -2932,6 +2932,7 @@ async fn rest_reply_byte_budget_backpressure_and_last_frame_hold() {
         assert_eq!(rb.available(), 0);
         let refused = get(state.clone()).await;
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(rb.wait_count(), 1, "it waited before the 503");
         let body = axum::body::to_bytes(refused.into_body(), 64).await.unwrap();
         assert_eq!(&body[..], b"Work queue depth exceeded\n");
         let body = axum::body::to_bytes(held.into_body(), 1 << 20)
@@ -2964,10 +2965,16 @@ async fn rest_reply_byte_budget_backpressure_and_last_frame_hold() {
         }
         assert!(!large.is_finished());
         let next = tokio::spawn(get(state));
+        while rb.wait_count() < 2 {
+            assert!(!next.is_finished(), "answered without a wait");
+            assert!(tokio::time::Instant::now() < deadline, "next never waited");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         drop(unwritten);
         let large = large.await.unwrap();
         assert_eq!(large.status(), StatusCode::OK);
         assert_eq!(rb.available(), 0);
+        assert!(!next.is_finished(), "it answered while `large` held it all");
         drop(large);
         let next = next.await.unwrap();
         assert_eq!(next.status(), StatusCode::OK);
