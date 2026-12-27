@@ -4544,7 +4544,9 @@ fn tip_wait_outside_the_http_server_is_not_a_method() {
         .mine(1, bitcoin::ScriptBuf::from_bytes(vec![0x51]), vec![])
         .unwrap();
     let reorg = rbitcoin_net::tip_accept::default_lane().enter_job();
-    ctx.chain.disconnect_to(0).unwrap();
+    ctx.chain
+        .disconnect_to(&ctx.chain.connect_lock.lock(), 0)
+        .unwrap();
     let missing = "00".repeat(32);
     let answers: Vec<_> = [
         ("waitfornewblock", serde_json::json!([0])),

@@ -100,7 +100,7 @@ pub use progress::{read_progress_published, StatusSnap};
 use progress::{spawn_status_thread, work_chain_progress_at, StatusBoard, TipRateTracker};
 pub use published::spawn_header_thread;
 pub use state::IbdWorkState;
-use state::{enqueue_header_cmd, HeaderCmd};
+use state::{enqueue_header_cmd, HeaderCmd, IbdShared};
 pub use status::LoopStats;
 
 use bitcoin::p2p::Magic;
@@ -108,6 +108,7 @@ use rbitcoin_log::{info, warn};
 use rbitcoin_net::chain::ChainHub;
 use rbitcoin_net::codec::MAX_HEADERS_RESULTS;
 use rbitcoin_net::error::NetError;
+use rbitcoin_net::lock_order::Ordered;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -209,12 +210,12 @@ fn received_tip_idle_snapshot(st: &IbdWorkState, hub: &ChainHub) -> bool {
 
 /// Coordinator hold of `shared`. The flag drops with the guard.
 struct HeldShared<'a> {
-    guard: MutexGuard<'a, state::IbdWorkState>,
+    guard: Ordered<MutexGuard<'a, state::IbdWorkState>>,
     _coord: rbitcoin_store::CoordSharedLock,
 }
 
 impl<'a> HeldShared<'a> {
-    fn lock(shared: &'a std::sync::Mutex<state::IbdWorkState>) -> Self {
+    fn lock(shared: &'a IbdShared) -> Self {
         let guard = shared.lock().unwrap_or_else(|err| err.into_inner());
         Self {
             guard,
@@ -241,7 +242,7 @@ impl std::ops::DerefMut for HeldShared<'_> {
 /// appears while the lock is down is absent from the map and waits.
 fn settle_off_path_splits<'a>(
     mut st_guard: HeldShared<'a>,
-    shared: &'a std::sync::Mutex<state::IbdWorkState>,
+    shared: &'a IbdShared,
     hub: &ChainHub,
 ) -> HeldShared<'a> {
     let off_path = header_walk::split_heights_off_path(&st_guard);
@@ -261,7 +262,7 @@ fn settle_off_path_splits<'a>(
 /// Same drop, read, and apply as the coordinator assign turn.
 #[cfg(feature = "testutil")]
 #[doc(hidden)]
-pub fn settle_off_path_for_test(shared: &std::sync::Mutex<state::IbdWorkState>, hub: &ChainHub) {
+pub fn settle_off_path_for_test(shared: &IbdShared, hub: &ChainHub) {
     let st_guard = HeldShared::lock(shared);
     drop(settle_off_path_splits(st_guard, shared, hub));
 }
@@ -272,7 +273,7 @@ pub fn settle_off_path_for_test(shared: &std::sync::Mutex<state::IbdWorkState>, 
 /// moved the tip.
 fn settle_disconnected_heavier<'a>(
     mut st_guard: HeldShared<'a>,
-    shared: &'a std::sync::Mutex<state::IbdWorkState>,
+    shared: &'a IbdShared,
     hub: &ChainHub,
 ) -> HeldShared<'a> {
     let (cands, invalid) = match reorg::heavier_fork_candidates(&mut st_guard, hub) {
@@ -293,7 +294,7 @@ fn settle_disconnected_heavier<'a>(
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 fn release_archived_clears<'a>(
     mut st_guard: HeldShared<'a>,
-    shared: &'a std::sync::Mutex<state::IbdWorkState>,
+    shared: &'a IbdShared,
     hub: &ChainHub,
     rx: &std::sync::mpsc::Receiver<confirm::ConfirmEvent>,
     archive_write_next: &AtomicU32,
@@ -334,7 +335,7 @@ fn install_unproven_confirm_bounds(st: &state::IbdWorkState, feed: &confirm::Con
 #[cfg(feature = "testutil")]
 #[doc(hidden)]
 pub fn apply_confirm_events_for_test(
-    shared: &std::sync::Mutex<state::IbdWorkState>,
+    shared: &IbdShared,
     hub: &ChainHub,
     rx: &std::sync::mpsc::Receiver<confirm::ConfirmEvent>,
 ) {
@@ -1181,7 +1182,7 @@ pub async fn ibd_outcome_cancellable(
     );
     update_confirm_lag(&confirm_lag, hub.tip_height(), st.max_ready_height);
 
-    let shared = Arc::new(std::sync::Mutex::new(st));
+    let shared = Arc::new(state::ibd_shared(st));
     let header_thread = spawn_header_thread(Arc::clone(&shared), Arc::clone(&hub), header_rx);
     hub.query.publish_progress_snapshots();
     let _ = header_tx.try_send(HeaderCmd::Reseed);

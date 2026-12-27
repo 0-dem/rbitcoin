@@ -3290,7 +3290,7 @@ fn ancestry_walks_never_reread_a_held_chain_lock() {
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 drop(hub.header_tips.write().unwrap());
-                drop(hub.held_bodies.write().unwrap());
+                hub.held_bodies.remove(&[]);
             }
         })
     };
@@ -7033,7 +7033,7 @@ fn chain_pin_wait_and_stuck_disconnect() {
         .set_pruneheight(Some(Height(height)))
         .expect("prune height");
     let err = hub
-        .disconnect_to(0)
+        .disconnect_to(&hub.connect_lock.lock(), 0)
         .expect_err("the tip block is inside the prune window");
     assert!(
         err.to_string().contains("pruned") || err.is_local_fault(),
@@ -7624,7 +7624,7 @@ fn invalidate_waits_for_a_connect_and_marks_its_block() {
     let next = mine(hashes[2], hub.tip_header().unwrap().time + 600, 4);
     let next_hash = next.block_hash();
 
-    let connecting = hub.connect_lock.lock().unwrap();
+    let connecting = hub.connect_lock.lock();
     std::thread::scope(|s| {
         let invalidate = s.spawn(|| hub.invalidate_block_inner(hashes[1]));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -7841,7 +7841,7 @@ fn trim_prealloc_for_tip_waits_for_connect_lock_and_tightens_store() {
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done_bg = std::sync::Arc::clone(&done);
     let hub_bg = std::sync::Arc::clone(&hub);
-    let guard = hub.connect_lock.lock().unwrap();
+    let guard = hub.connect_lock.lock();
     let worker = std::thread::spawn(move || {
         let released = hub_bg.trim_prealloc_for_tip(true).unwrap();
         done_bg.store(true, std::sync::atomic::Ordering::Release);
@@ -7916,7 +7916,7 @@ fn flush_for_shutdown_waits_for_connect_lock() {
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done_bg = std::sync::Arc::clone(&done);
     let hub_bg = std::sync::Arc::clone(&hub);
-    let guard = hub.connect_lock.lock().unwrap();
+    let guard = hub.connect_lock.lock();
     let worker = std::thread::spawn(move || {
         hub_bg.flush_for_shutdown().unwrap();
         done_bg.store(true, std::sync::atomic::Ordering::Release);
@@ -8255,7 +8255,9 @@ fn side_work_cache_does_not_poison_on_concurrent_disconnect() {
         // Inject a disconnect to height 97 right after `height_of_hash(A99)` hits.
         let hub_hook = Arc::clone(&hub);
         rbitcoin_query::chain_view::after_next_height_of_hash_hit(move |_| {
-            hub_hook.disconnect_to(97).unwrap();
+            hub_hook
+                .disconnect_to(&hub_hook.connect_lock.lock(), 97)
+                .unwrap();
         });
         assert!(
             hub.header_below_anti_dos(&s_child.header),
@@ -8306,7 +8308,9 @@ fn side_work_cache_does_not_poison_on_concurrent_disconnect() {
 
         let hub_hook = Arc::clone(&hub);
         rbitcoin_query::chain_view::after_next_height_of_hash_hit(move |_| {
-            hub_hook.disconnect_to(98).unwrap();
+            hub_hook
+                .disconnect_to(&hub_hook.connect_lock.lock(), 98)
+                .unwrap();
             hub_hook.accept_block(alt99).unwrap();
         });
         assert!(
@@ -8350,7 +8354,7 @@ fn equal_work_sibling_does_not_deadlock_with_park_body() {
     let hub_w = Arc::clone(&hub);
     let writer = std::thread::spawn(move || {
         while !stop_w.load(Ordering::Relaxed) {
-            drop(hub_w.held_bodies.write().unwrap());
+            hub_w.held_bodies.remove(&[]);
         }
     });
     let stop_i = Arc::clone(&stop);
@@ -8377,7 +8381,9 @@ fn equal_work_sibling_does_not_deadlock_with_park_body() {
             hub_r
                 .accept_received_block(a_r.clone())
                 .expect("accept equal-work sibling");
-            hub_r.disconnect_to(102).expect("disconnect back to 102");
+            hub_r
+                .disconnect_to(&hub_r.connect_lock.lock(), 102)
+                .expect("disconnect back to 102");
             iters += 1;
         }
         let _ = tx.send(iters);

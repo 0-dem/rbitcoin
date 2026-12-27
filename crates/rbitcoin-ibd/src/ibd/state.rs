@@ -15,6 +15,7 @@ use super::assign_plan::compact_ordered;
 use super::body::{BodyPresence, BodyPresenceSizes};
 use super::reorg::IbdReorgState;
 use bitcoin::BlockHash;
+use rbitcoin_net::lock_order::{LockRank, OrderedMutex};
 use rbitcoin_net::NetAddr;
 use rbitcoin_primitives::Fk;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -334,6 +335,14 @@ impl MutatedCopies {
     pub fn keeps_off(&self, ip: rbitcoin_net::NetAddr, now_ms: u64) -> bool {
         now_ms < self.kept_off_until_ms && self.sent_by(ip)
     }
+}
+
+/// The coordinator's lock over [`IbdWorkState`] (`shared`). It comes after the
+/// header rewind and before `connect_lock` in [`LockRank`].
+pub type IbdShared = OrderedMutex<IbdWorkState>;
+
+pub fn ibd_shared(state: IbdWorkState) -> IbdShared {
+    OrderedMutex::new(LockRank::Coordinator, state)
 }
 
 /// Core mutable state for the IBD event loop.

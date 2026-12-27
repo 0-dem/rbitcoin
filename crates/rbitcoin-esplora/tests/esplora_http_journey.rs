@@ -3461,7 +3461,7 @@ async fn coin_reads_refuse_until_a_disconnect_reaccepts() {
     let disconnect = pad.park(
         rbitcoin_net::chain::ParkAt::DisconnectBeforeReaccept,
         move || {
-            chain.disconnect_to(102).expect("disconnects");
+            chain.disconnect_to(&chain.connect_lock.lock(), 102).expect("disconnects");
         },
     );
     assert!(!pad.mp.contains(&spend.compute_txid()), "not back yet");

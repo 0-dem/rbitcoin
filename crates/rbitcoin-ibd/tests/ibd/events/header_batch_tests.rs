@@ -4,8 +4,6 @@ use rbitcoin_ibd::ibd::state::IbdWorkState;
 
 use rbitcoin_ibd::ibd::events::run_header_batch;
 
-use std::sync::Mutex;
-
 /// A batch classification drops is not written. The header thread used to
 /// persist every batch before it knew the batch was stray.
 #[test]
@@ -33,7 +31,7 @@ fn stray_batch_is_not_persisted() {
     };
     let mut st = IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
     let _ = rbitcoin_ibd::ibd::header_walk::send_getheaders(&mut st, &hub);
-    let shared = Mutex::new(st);
+    let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
     run_header_batch(&shared, &hub, 0, vec![header]);
     assert_eq!(side_count(&hub), 0);
 }

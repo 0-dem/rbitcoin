@@ -3660,7 +3660,7 @@ fn batched_scripts_reject_offers_the_wave_back() {
 #[test]
 fn mutated_clear_deferral_lock_release_and_height_replacement() {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     let (_dir, hub) = crate::ibd::tiny_genesis_hub("mutated-clear");
     let tip = hub.tip_hash().unwrap();
@@ -3719,7 +3719,7 @@ fn mutated_clear_deferral_lock_release_and_height_replacement() {
         st.body.mark_archived(hash);
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
         hub.query.attach_confirm_write(tx);
-        let shared = Arc::new(Mutex::new(st));
+        let shared = Arc::new(rbitcoin_ibd::ibd::state::ibd_shared(st));
         let shared_w = Arc::clone(&shared);
         let missing_during = Arc::new(AtomicBool::new(false));
         let missing_w = Arc::clone(&missing_during);

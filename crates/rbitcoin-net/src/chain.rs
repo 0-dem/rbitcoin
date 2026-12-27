@@ -1,11 +1,15 @@
 //! Shared chain accept path for P2P: tip extension and most-work reorg.
 //!
-//! Lock order: `connect_lock` then inner maps (`held_bodies`, `confirmed`,
-//! `invalidated`, `header_tips`, …). Never acquire `connect_lock` while holding
-//! an inner guard.
+//! Lock order: [`crate::lock_order::LockRank`] for the main locks.
+//! `connect_lock` comes before the inner maps (`confirmed`, `invalidated`,
+//! `header_tips`, …). Never acquire `connect_lock` while holding an inner
+//! guard.
 
 use crate::cache::BlockCache;
 use crate::error::NetError;
+pub use crate::held_bodies::HeldBodies;
+use crate::held_bodies::HeldRow;
+use crate::lock_order::{ConnectLock, ConnectTurn, LockRank, OrderedMutex};
 use arc_swap::ArcSwap;
 use bitcoin::block::Header;
 use bitcoin::hashes::Hash;
@@ -121,139 +125,6 @@ pub struct HeaderSyncNode {
     /// Bits a non-gap child inherits from this header. `None` on a row that
     /// was only remembered, so the child walks once.
     pub min_diff_walk: Option<CompactTarget>,
-}
-
-/// One parked body. `waive` is the session bit from the accept that first
-/// held it. A later hold of the same hash does not change it.
-#[doc(hidden)]
-pub struct HeldRow {
-    pub block: Arc<Block>,
-    pub seq: u64,
-    pub waive: bool,
-}
-
-/// Never-confirmed side-branch bodies plus first-seen seq (equal-work FIFO).
-#[doc(hidden)]
-pub struct HeldBodies {
-    pub by_hash: HashMap<BlockHash, HeldRow>,
-    pub next_seq: u64,
-}
-
-impl HeldBodies {
-    #[doc(hidden)]
-    pub const CAP: usize = 320;
-    #[doc(hidden)]
-    pub const STALE_BELOW: u32 = 288;
-    /// One honest max block. A larger body is not held.
-    #[doc(hidden)]
-    pub const MAX_BLOCK_SERIALIZED: usize = 4_000_000;
-
-    #[doc(hidden)]
-    pub fn new() -> Self {
-        Self {
-            by_hash: HashMap::new(),
-            next_seq: 1,
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn wire_len(block: &Block) -> usize {
-        block.total_size()
-    }
-
-    #[doc(hidden)]
-    pub fn get(&self, hash: &BlockHash) -> Option<&Arc<Block>> {
-        self.by_hash.get(hash).map(|row| &row.block)
-    }
-
-    /// Session waive bit recorded with the first hold. Absent is strict.
-    #[doc(hidden)]
-    pub fn waive(&self, hash: &BlockHash) -> bool {
-        self.hold_waive(hash).unwrap_or(false)
-    }
-
-    /// `Some` when this hash is held. The bool is that hold's waive bit.
-    #[doc(hidden)]
-    pub fn hold_waive(&self, hash: &BlockHash) -> Option<bool> {
-        self.by_hash.get(hash).map(|row| row.waive)
-    }
-
-    #[allow(clippy::len_without_is_empty)]
-    #[doc(hidden)]
-    pub fn len(&self) -> usize {
-        self.by_hash.len()
-    }
-
-    #[doc(hidden)]
-    pub fn contains(&self, hash: &BlockHash) -> bool {
-        self.by_hash.contains_key(hash)
-    }
-
-    #[doc(hidden)]
-    pub fn keys(&self) -> impl Iterator<Item = BlockHash> + '_ {
-        self.by_hash.keys().copied()
-    }
-
-    #[doc(hidden)]
-    pub fn blocks(&self) -> impl Iterator<Item = &Block> + '_ {
-        self.by_hash.values().map(|row| row.block.as_ref())
-    }
-
-    #[doc(hidden)]
-    pub fn entries(&self) -> impl Iterator<Item = (BlockHash, &Block)> + '_ {
-        self.by_hash.iter().map(|(h, row)| (*h, row.block.as_ref()))
-    }
-
-    #[doc(hidden)]
-    pub fn seq(&self, hash: BlockHash) -> u64 {
-        self.by_hash
-            .get(&hash)
-            .map(|row| row.seq)
-            .unwrap_or(u64::MAX)
-    }
-
-    #[doc(hidden)]
-    pub fn insert(&mut self, block: Arc<Block>, keep: &HashSet<BlockHash>, waive: bool) {
-        let hash = block.block_hash();
-        if let Some(row) = self.by_hash.get_mut(&hash) {
-            // A later trusted-session hold may waive. A local hold does not clear it.
-            if waive {
-                row.waive = true;
-            }
-            return;
-        }
-        let nbytes = Self::wire_len(&block);
-        if nbytes > Self::MAX_BLOCK_SERIALIZED {
-            return;
-        }
-        while self.by_hash.len() >= Self::CAP {
-            let victim = self
-                .by_hash
-                .iter()
-                .filter(|(h, _)| !keep.contains(*h))
-                .min_by_key(|(_, row)| row.seq)
-                .map(|(h, _)| *h)
-                .or_else(|| {
-                    self.by_hash
-                        .iter()
-                        .min_by_key(|(_, row)| row.seq)
-                        .map(|(h, _)| *h)
-                });
-            if let Some(k) = victim {
-                self.by_hash.remove(&k);
-            } else {
-                break;
-            }
-        }
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.by_hash.insert(hash, HeldRow { block, seq, waive });
-    }
-
-    #[doc(hidden)]
-    pub fn remove(&mut self, hash: &BlockHash) {
-        self.by_hash.remove(hash);
-    }
 }
 
 /// Dial and reconsider hints. Not a validity set: the oldest drops at the cap.
@@ -1184,7 +1055,7 @@ pub struct ChainHub {
     pub notify: Arc<Notify>,
     pub tip_tx: broadcast::Sender<TipEvent>,
     /// Serializes tip connect / reorg so multi-peer accept cannot double Class A+C.
-    pub connect_lock: std::sync::Mutex<()>,
+    pub connect_lock: ConnectLock,
     /// Set once shutdown begins draining tip accepts or flushes the store so no
     /// queued or late connect mutates the chain after the final checkpoint.
     shutdown_closed: AtomicBool,
@@ -1237,7 +1108,7 @@ pub struct ChainHub {
     pub invalidated: Invalidated,
     /// Never-confirmed side-branch bodies, keyed by hash. Small cap.
     /// Not a block index: once-confirmed losers stay in Class A.
-    pub held_bodies: RwLock<HeldBodies>,
+    pub held_bodies: HeldBodies,
     pub precious: RwLock<Option<BlockHash>>,
     /// Losing tips after a most-work reorg (hashes only). Bodies via archive.
     pub fork_tips: RwLock<ForkTips>,
@@ -1285,7 +1156,7 @@ pub struct ChainHub {
     /// Held by an off-lock header rewind of this chain from its select
     /// through its commit. Take it before the IBD work state. A reject or
     /// explore rewind already holds that state and does not take this.
-    pub header_rewind: std::sync::Mutex<()>,
+    pub header_rewind: OrderedMutex<()>,
     #[cfg(debug_assertions)]
     pub block_at_height_calls: AtomicU64,
     /// Side branches assembled from the hold or the archive.
@@ -1468,7 +1339,7 @@ impl ChainHub {
             milestone,
             notify: Arc::new(Notify::new()),
             tip_tx,
-            connect_lock: std::sync::Mutex::new(()),
+            connect_lock: ConnectLock::new(),
             shutdown_closed: AtomicBool::new(false),
             on_disk_failure: std::sync::OnceLock::new(),
             #[cfg(all(debug_assertions, feature = "testutil"))]
@@ -1488,7 +1359,7 @@ impl ChainHub {
             self_weak: std::sync::OnceLock::new(),
             clock: rbitcoin_consensus::NodeClock::new(),
             invalidated,
-            held_bodies: RwLock::new(HeldBodies::new()),
+            held_bodies: HeldBodies::new(),
             precious: RwLock::new(None),
             fork_tips: RwLock::new(ForkTips::new()),
             header_tips: RwLock::new(HeaderTips::new()),
@@ -1516,7 +1387,7 @@ impl ChainHub {
             })),
             header_inv_challenge: AtomicBool::new(false),
             tip_wtx: std::sync::Mutex::new(None),
-            header_rewind: std::sync::Mutex::new(()),
+            header_rewind: OrderedMutex::new(LockRank::HeaderRewind, ()),
             #[cfg(debug_assertions)]
             block_at_height_calls: AtomicU64::new(0),
             #[cfg(debug_assertions)]
@@ -2221,7 +2092,7 @@ impl ChainHub {
     /// `try_rewind_to_height_at` still run; every other connect returns
     /// [`NetError::CatchUpOwnsChain`].
     pub fn catch_up_takes_chain(&self, lease: &CatchUpLease) {
-        let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.connect_lock.lock();
         lease.0.write().unwrap().phase = CatchUpPhase::OwnsChain;
     }
 
@@ -2285,7 +2156,7 @@ impl ChainHub {
 
     /// `connect_lock` for a tip connect, refused while catch-up owns the chain
     /// or once shutdown has closed the chain.
-    fn tip_connect_lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, NetError> {
+    fn tip_connect_lock(&self) -> Result<ConnectTurn<'_>, NetError> {
         let guard = self.lock_connect_with_contention_note();
         if self.catch_up_owns_chain() {
             return Err(NetError::CatchUpOwnsChain);
@@ -2319,18 +2190,12 @@ impl ChainHub {
         net
     }
 
-    fn lock_connect_with_contention_note(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn lock_connect_with_contention_note(&self) -> ConnectTurn<'_> {
         #[cfg(all(debug_assertions, feature = "testutil"))]
-        {
-            match self.connect_lock.try_lock() {
-                Ok(guard) => return guard,
-                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    self.connect_lock_waiters.fetch_add(1, Ordering::Release);
-                }
-            }
+        if self.connect_lock.is_taken() {
+            self.connect_lock_waiters.fetch_add(1, Ordering::Release);
         }
-        self.connect_lock.lock().unwrap_or_else(|e| e.into_inner())
+        self.connect_lock.lock()
     }
 
     #[cfg(all(debug_assertions, feature = "testutil"))]
@@ -2414,9 +2279,21 @@ impl ChainHub {
         crate::tip_accept::run_on_tip_accept(|| self.ensure_genesis_inner())
     }
 
+    /// [`Self::ensure_genesis`] for a task. A caller that goes on to
+    /// `rbtc-off-pool` runs this first: a job there may not wait for
+    /// `tip-accept`.
+    #[doc(hidden)]
+    pub async fn ensure_genesis_async(self: &std::sync::Arc<Self>) -> Result<(), NetError> {
+        if self.tip_height().is_some() {
+            return Ok(());
+        }
+        let hub = std::sync::Arc::clone(self);
+        crate::tip_accept::run_on_tip_accept_async(move || hub.ensure_genesis_inner()).await
+    }
+
     #[doc(hidden)]
     pub fn ensure_genesis_inner(&self) -> Result<(), NetError> {
-        let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.connect_lock.lock();
         if self.shutdown_closed.load(Ordering::Acquire) {
             return Err(NetError::Cancelled);
         }
@@ -2555,9 +2432,9 @@ impl ChainHub {
             };
             record(&mut out, h, status);
         }
-        // The header and held walks below re-read `header_tips` and
-        // `held_bodies` (`prev_of`, `held_body`), so each set is copied out
-        // and its guard dropped first; see `best_header_height`.
+        // The header walk below re-reads `header_tips` (`prev_of`), so the
+        // set is copied out and its guard dropped first; see
+        // `best_header_height`.
         {
             let (covered, hashes): (HashSet<BlockHash>, Vec<BlockHash>) = {
                 let headers = self.header_tips.read().unwrap();
@@ -2579,10 +2456,12 @@ impl ChainHub {
         }
         {
             let (parents, hashes): (HashSet<BlockHash>, Vec<BlockHash>) = {
-                let held = self.held_bodies.read().unwrap();
+                let held = self.held_bodies.rows();
                 (
-                    held.blocks().map(|b| b.header.prev_blockhash).collect(),
-                    held.keys().collect(),
+                    held.iter()
+                        .map(|(_, row)| row.block.header.prev_blockhash)
+                        .collect(),
+                    held.iter().map(|(h, _)| *h).collect(),
                 )
             };
             for hash in hashes {
@@ -3970,11 +3849,7 @@ impl ChainHub {
         // the request must not leave a connected block's txs in the pool.
         let hub = std::sync::Arc::clone(self);
         crate::reactor::spawn_with_store_budget(async move {
-            if hub.tip_height().is_none() {
-                let hub_g = std::sync::Arc::clone(&hub);
-                crate::tip_accept::run_on_tip_accept_async(move || hub_g.ensure_genesis_inner())
-                    .await?;
-            }
+            hub.ensure_genesis_async().await?;
             let _guard = hub.generate_lock.lock().await;
             let mut hashes = Vec::with_capacity(nblocks as usize);
             let mut extras = match first {
@@ -4138,7 +4013,7 @@ impl ChainHub {
         // below, and before the template hold, the order a connect takes the
         // two in. Kept until the replacement fork is active, which reorgs
         // under that hold.
-        let guard = self.tip_connect_lock()?;
+        let turn = self.tip_connect_lock()?;
         let tip = self.tip_height().unwrap_or(0);
         let on_tip = self
             .query
@@ -4158,7 +4033,7 @@ impl ChainHub {
         let mut template_hold = held_mp
             .as_ref()
             .filter(|_| on_tip.is_some())
-            .map(|mp| mp.template_hold());
+            .map(|mp| mp.reorg_hold(&turn));
         let was_ibd = on_tip.is_some() && self.in_ibd();
         if let Some(h) = on_tip {
             let mut path = Vec::new();
@@ -4179,7 +4054,7 @@ impl ChainHub {
             }
             let keep = h.0.saturating_sub(1);
             let removed = tip.saturating_sub(keep);
-            let disconnected = self.disconnect_to(keep);
+            let disconnected = self.disconnect_to(&turn, keep);
             self.revalidate_header_report();
             disconnected?;
             let stump = self.tip_hash();
@@ -4200,7 +4075,7 @@ impl ChainHub {
         } else {
             return Err(NetError::Consensus("Block not found".into()));
         }
-        let activated = self.activate_best_side_branch(&guard, &[], &HashSet::new());
+        let activated = self.activate_best_side_branch(&turn, &[], &HashSet::new());
         // The fork's own hold is nested, so it did not publish. Commit the
         // tip this call leaves, then drop: one send, after that tip is final.
         // Activation may already have moved the tip, including before a fault.
@@ -4214,7 +4089,7 @@ impl ChainHub {
             }
         }
         drop(template_hold);
-        drop(guard);
+        drop(turn);
         if on_tip.is_some() {
             self.maintain_pool_after_ibd(was_ibd);
         }
@@ -4345,7 +4220,7 @@ impl ChainHub {
     ) -> Result<(), NetError> {
         let activated = self
             .tip_connect_lock()
-            .and_then(|guard| self.activate_best_side_branch(&guard, leaves, restored));
+            .and_then(|turn| self.activate_best_side_branch(&turn, leaves, restored));
         // The paths that named these leaves are gone, so park before a fault
         // is returned.
         self.park_restored_leaves(leaves, restored, validated);
@@ -4358,7 +4233,7 @@ impl ChainHub {
     /// does; it is not the caller's error. A store fault is.
     fn activate_best_side_branch(
         &self,
-        _connect: &std::sync::MutexGuard<'_, ()>,
+        turn: &ConnectTurn<'_>,
         leaves: &[BlockHash],
         restored: &HashSet<BlockHash>,
     ) -> Result<(), NetError> {
@@ -4373,7 +4248,7 @@ impl ChainHub {
             };
             let branch_tip = branch[branch.len() - 1].block_hash();
             tried.insert(branch_tip);
-            match self.accept_branch_prefix(&branch) {
+            match self.accept_branch_prefix(turn, &branch) {
                 Ok((AcceptOutcome::Accepted { .. }, Some(_))) => {}
                 Ok(_) => break,
                 Err(NetError::Protocol(s)) if s.contains("branch parent not on chain") => {}
@@ -4438,7 +4313,7 @@ impl ChainHub {
     ) -> impl Iterator<Item = Vec<Arc<Block>>> + 'a {
         let inv = self.invalidated.set.read().unwrap().clone();
         let mut starts: Vec<BlockHash> = self.fork_tips.read().unwrap().iter().collect();
-        starts.extend(self.held_bodies.read().unwrap().keys());
+        starts.extend(self.held_bodies.hashes());
         starts.extend(*self.precious.read().unwrap());
         starts.extend(leaves.iter().copied());
         let mut seen = HashSet::new();
@@ -4473,7 +4348,7 @@ impl ChainHub {
             };
             let tip = branch[branch.len() - 1].block_hash();
             let is_p = Some(tip) == precious;
-            let seq = self.held_bodies.read().unwrap().seq(tip);
+            let seq = self.held_bodies.seq(&tip);
             let take = match &best {
                 None => true,
                 Some((bw, was_p, bseq, _)) => held_branch_beats(w, is_p, seq, *bw, *was_p, *bseq),
@@ -4521,7 +4396,7 @@ impl ChainHub {
             .collect();
         let mut tips: Vec<BlockHash> = self.fork_tips.read().unwrap().iter().collect();
         tips.extend(self.header_tips.read().unwrap().hashes());
-        tips.extend(self.held_bodies.read().unwrap().keys());
+        tips.extend(self.held_bodies.hashes());
         tips.extend(*self.precious.read().unwrap());
         let mut seen = HashSet::new();
         let mut beside = Vec::new();
@@ -4677,7 +4552,7 @@ impl ChainHub {
             ));
         }
 
-        let _guard = self.tip_connect_lock()?;
+        let turn = self.tip_connect_lock()?;
         // Same hash already tip/confirmed (or won a concurrent accept): drop —
         // do not plan Class A or assign create fks a second time (I4).
         if self.already_have(hash) {
@@ -4710,7 +4585,7 @@ impl ChainHub {
                     if block.txdata.len() > 1 {
                         if let Some(branch) = self.held_heavier_branch(block.as_ref()) {
                             let branch_tip = branch.last().map(|b| b.block_hash());
-                            match self.accept_branch_locked(&branch) {
+                            match self.accept_branch_locked(&turn, &branch) {
                                 Ok(AcceptOutcome::IgnoredWeaker) => {}
                                 Ok(_) => {
                                     // The branch connected, not this child.
@@ -4793,13 +4668,12 @@ impl ChainHub {
                     // Park before the branch attempt so connect reads this
                     // session bit. Only an equal-work loser stays parked.
                     // A hold that was already here stays across a fault.
-                    let already =
-                        hold_unconnected && self.held_bodies.read().unwrap().contains(&hash);
+                    let already = hold_unconnected && self.held_bodies.contains(&hash);
                     if hold_unconnected {
                         // Re-hold so a trusted session can set the waive bit.
                         self.hold_body(Arc::clone(&block), waive);
                     }
-                    let out = self.accept_branch_locked(std::slice::from_ref(&block));
+                    let out = self.accept_branch_locked(&turn, std::slice::from_ref(&block));
                     if hold_unconnected
                         && !already
                         && !matches!(out, Ok(AcceptOutcome::IgnoredWeaker))
@@ -4824,14 +4698,18 @@ impl ChainHub {
     }
 
     fn accept_branch_inner(&self, blocks: &[Arc<Block>]) -> Result<AcceptOutcome, NetError> {
-        let _guard = self.tip_connect_lock()?;
-        self.accept_branch_locked(blocks)
+        let turn = self.tip_connect_lock()?;
+        self.accept_branch_locked(&turn, blocks)
     }
 
     /// Err when any block of `blocks` fails connect, even when a heavier
     /// valid prefix stays the tip.
-    fn accept_branch_locked(&self, blocks: &[Arc<Block>]) -> Result<AcceptOutcome, NetError> {
-        let (out, failed) = self.accept_branch_prefix(blocks)?;
+    fn accept_branch_locked(
+        &self,
+        turn: &ConnectTurn<'_>,
+        blocks: &[Arc<Block>],
+    ) -> Result<AcceptOutcome, NetError> {
+        let (out, failed) = self.accept_branch_prefix(turn, blocks)?;
         failed.map_or(Ok(out), Err)
     }
 
@@ -4840,6 +4718,7 @@ impl ChainHub {
     /// the tip and the failure is returned beside `Accepted`.
     fn accept_branch_prefix(
         &self,
+        turn: &ConnectTurn<'_>,
         blocks: &[Arc<Block>],
     ) -> Result<(AcceptOutcome, Option<NetError>), NetError> {
         self.accept_branch_precheck(blocks)?;
@@ -4860,7 +4739,7 @@ impl ChainHub {
                 if old_path.is_empty() {
                     mp.connect_hold()
                 } else {
-                    mp.template_hold()
+                    mp.reorg_hold(turn)
                 }
             }),
             window: None,
@@ -4875,12 +4754,8 @@ impl ChainHub {
         let (connected, failed) = res?;
         self.announce_reorg_len.store(0, Ordering::Relaxed);
         let height = base + (connected.len() as u32) - 1;
-        {
-            let mut held = self.held_bodies.write().unwrap();
-            for b in connected {
-                held.remove(&b.block_hash());
-            }
-        }
+        let hashes: Vec<BlockHash> = connected.iter().map(|b| b.block_hash()).collect();
+        self.held_bodies.remove(&hashes);
         {
             let mut forks = self.fork_tips.write().unwrap();
             if let Some(old) = old_path.last() {
@@ -5292,8 +5167,8 @@ impl ChainHub {
 
     #[doc(hidden)]
     pub fn rewind_to_height_inner(&self, keep_height: u32, wait: bool) -> Result<bool, NetError> {
-        let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.rewind_to_height_checked(keep_height, wait, None)
+        let turn = self.connect_lock.lock();
+        self.rewind_to_height_checked(&turn, keep_height, wait, None)
     }
 
     fn rewind_to_height_at_inner(
@@ -5301,12 +5176,13 @@ impl ChainHub {
         keep_height: u32,
         expect: (u32, BlockHash),
     ) -> Result<bool, NetError> {
-        let _guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.rewind_to_height_checked(keep_height, false, Some(expect))
+        let turn = self.connect_lock.lock();
+        self.rewind_to_height_checked(&turn, keep_height, false, Some(expect))
     }
 
     fn rewind_to_height_checked(
         &self,
+        turn: &ConnectTurn<'_>,
         keep_height: u32,
         wait: bool,
         expect: Option<(u32, BlockHash)>,
@@ -5328,7 +5204,7 @@ impl ChainHub {
         // already holds that lock, so it cannot call `disconnect_to`, and the
         // mark would stay on the block that was just disconnected.
         let mp_hold = self.mempool().cloned();
-        let mut template_hold = mp_hold.as_ref().map(|mp| mp.template_hold());
+        let mut template_hold = mp_hold.as_ref().map(|mp| mp.reorg_hold(turn));
         let _commit = if wait {
             self.query
                 .lock_tip_commit()
@@ -5378,17 +5254,17 @@ impl ChainHub {
         waive: bool,
     ) -> Result<AcceptOutcome, NetError> {
         let hash = block.block_hash();
-        let was_held = self.held_bodies.read().unwrap().contains(&hash);
+        let was_held = self.held_bodies.contains(&hash);
         match self.accept_incoming(block, true, waive) {
             Ok(AcceptOutcome::Accepted { height }) => {
-                self.held_bodies.write().unwrap().remove(&hash);
+                self.held_bodies.remove(&[hash]);
                 match self.apply_held_for(hash)? {
                     Some(o @ AcceptOutcome::Accepted { .. }) => Ok(o),
                     _ => Ok(AcceptOutcome::Accepted { height }),
                 }
             }
             Ok(AcceptOutcome::AlreadyHave) => {
-                self.held_bodies.write().unwrap().remove(&hash);
+                self.held_bodies.remove(&[hash]);
                 Ok(AcceptOutcome::AlreadyHave)
             }
             Ok(AcceptOutcome::IgnoredWeaker)
@@ -5624,12 +5500,7 @@ impl ChainHub {
     pub fn trim_held_bodies(&self, tip: u32) {
         const TRIM_HELD_WALK_BUDGET: usize = 1024;
         const TRIM_HELD_PER_ENTRY_MAX: usize = 256;
-        let entries: Vec<(BlockHash, BlockHash)> = {
-            let held = self.held_bodies.read().unwrap();
-            held.entries()
-                .map(|(h, b)| (h, b.header.prev_blockhash))
-                .collect()
-        };
+        let entries = self.held_bodies.rows();
         if entries.is_empty() {
             return;
         }
@@ -5637,7 +5508,8 @@ impl ChainHub {
         let mut budget = TRIM_HELD_WALK_BUDGET;
         let drop: Vec<BlockHash> = entries
             .into_iter()
-            .filter_map(|(hash, prev)| {
+            .filter_map(|(hash, row)| {
+                let prev = row.block.header.prev_blockhash;
                 let h = if prev.to_byte_array() == [0u8; 32] {
                     0
                 } else {
@@ -5655,15 +5527,12 @@ impl ChainHub {
         if drop.is_empty() {
             return;
         }
-        let mut held = self.held_bodies.write().unwrap();
-        for h in drop {
-            held.remove(&h);
-        }
+        self.held_bodies.remove(&drop);
     }
 
     #[doc(hidden)]
     pub fn drop_held(&self, hash: BlockHash) {
-        self.held_bodies.write().unwrap().remove(&hash);
+        self.held_bodies.remove(&[hash]);
     }
 
     /// A fully assembled branch in `held_bodies` that is strictly heavier
@@ -5672,7 +5541,7 @@ impl ChainHub {
     fn held_heavier_branch(&self, child: &Block) -> Option<Vec<Arc<Block>>> {
         use crate::most_work::{checked_add_work, work_better};
         let child_work = crate::most_work::header_work_checked(&child.header).ok()?;
-        let held: Vec<BlockHash> = self.held_bodies.read().unwrap().keys().collect();
+        let held = self.held_bodies.hashes();
         if held.is_empty() {
             return None;
         }
@@ -5741,18 +5610,16 @@ impl ChainHub {
         use crate::most_work::{header_work_checked, work_better};
         let prev = block.header.prev_blockhash;
         let mine = header_work_checked(&block.header).ok()?;
-        let candidates: Vec<(BlockHash, Arc<Block>)> = {
-            let held = self.held_bodies.read().unwrap();
-            held.keys()
-                .filter(|h| *h != hash)
-                .filter_map(|h| {
-                    let b = held.get(&h)?;
-                    (b.header.prev_blockhash == prev && held.waive(&h) == waive)
-                        .then(|| (h, Arc::clone(b)))
-                })
-                .collect()
-        };
-        for (h, b) in candidates {
+        for (
+            h,
+            HeldRow {
+                block: b, waive: w, ..
+            },
+        ) in self.held_bodies.rows()
+        {
+            if h == hash || b.header.prev_blockhash != prev || w != waive {
+                continue;
+            }
             if self.is_block_invalid(&h) {
                 continue;
             }
@@ -5810,10 +5677,7 @@ impl ChainHub {
             }
         }
         let keep = self.asked_blocks.snapshot();
-        self.held_bodies
-            .write()
-            .unwrap()
-            .insert(block, &keep, waive);
+        self.held_bodies.insert(block, &keep, waive);
     }
 
     /// Waive only a body this session held. Flag-off returns before any lock.
@@ -5823,14 +5687,14 @@ impl ChainHub {
         if !self.query.trust_peer() {
             return false;
         }
-        self.held_bodies.read().unwrap().waive(hash)
+        self.held_bodies.waive(hash)
     }
 
     /// Never-confirmed side-branch body in RAM, shared with the hold. Once-
     /// confirmed disconnected blocks are reconstructed from Class A — they
     /// are not held here.
     pub fn held_body(&self, hash: &BlockHash) -> Option<Arc<Block>> {
-        self.held_bodies.read().unwrap().get(hash).cloned()
+        self.held_bodies.get(hash)
     }
 
     pub fn cache_body_count(&self) -> usize {
@@ -5838,23 +5702,21 @@ impl ChainHub {
     }
 
     pub fn held_body_count(&self) -> usize {
-        self.held_bodies.read().unwrap().len()
+        self.held_bodies.count()
     }
 
     /// Parents of held bodies that are neither on the best chain nor held
     /// (nor reconstructable from archive). Peer download window uses this.
     pub fn held_missing_parents(&self) -> Vec<BlockHash> {
         let mut prevs = Vec::new();
-        {
-            let held = self.held_bodies.read().unwrap();
-            for b in held.blocks() {
-                let prev = b.header.prev_blockhash;
-                if prev.to_byte_array() == [0u8; 32] || held.contains(&prev) {
-                    continue;
-                }
-                if !prevs.contains(&prev) {
-                    prevs.push(prev);
-                }
+        let held: HashMap<BlockHash, HeldRow> = self.held_bodies.rows().into_iter().collect();
+        for row in held.values() {
+            let prev = row.block.header.prev_blockhash;
+            if prev.to_byte_array() == [0u8; 32] || held.contains_key(&prev) {
+                continue;
+            }
+            if !prevs.contains(&prev) {
+                prevs.push(prev);
             }
         }
         prevs
@@ -5934,10 +5796,9 @@ impl ChainHub {
         // has covered it. Leaves go first: one walk per held tip.
         let rows: Vec<(BlockHash, BlockHash)> = self
             .held_bodies
-            .read()
-            .unwrap()
-            .entries()
-            .map(|(h, b)| (h, b.header.prev_blockhash))
+            .rows()
+            .into_iter()
+            .map(|(h, row)| (h, row.block.header.prev_blockhash))
             .collect();
         let parents: HashSet<BlockHash> = rows.iter().map(|(_, prev)| *prev).collect();
         let (mut starts, inner): (Vec<BlockHash>, Vec<BlockHash>) = rows
@@ -5972,7 +5833,7 @@ impl ChainHub {
             covered.extend(branch.iter().map(|b| b.block_hash()));
             let tip = branch[branch.len() - 1].block_hash();
             let is_p = Some(tip) == precious;
-            let seq = self.held_bodies.read().unwrap().seq(tip);
+            let seq = self.held_bodies.seq(&tip);
             let take = match &best {
                 None => true,
                 Some((bw, was_p, bseq, _)) => held_branch_beats(w, is_p, seq, *bw, *was_p, *bseq),
@@ -6003,8 +5864,8 @@ impl ChainHub {
             };
             let branch_tip = branch[branch.len() - 1].block_hash();
             let attempt = {
-                let _guard = self.tip_connect_lock()?;
-                self.accept_branch_prefix(&branch)
+                let turn = self.tip_connect_lock()?;
+                self.accept_branch_prefix(&turn, &branch)
             };
             let e = match attempt {
                 Ok((o @ AcceptOutcome::Accepted { .. }, None)) => {
@@ -6227,7 +6088,7 @@ impl ChainHub {
                 block = p;
                 hash = winner_hash;
                 header = block.header;
-                self.held_bodies.write().unwrap().remove(&winner_hash);
+                self.held_bodies.remove(&[winner_hash]);
                 if let Some(pr) = pair_pres {
                     pres = pr;
                 }
@@ -6315,7 +6176,7 @@ impl ChainHub {
     }
 
     #[doc(hidden)]
-    pub fn disconnect_to(&self, keep_height: u32) -> Result<(), NetError> {
+    pub fn disconnect_to(&self, turn: &ConnectTurn<'_>, keep_height: u32) -> Result<(), NetError> {
         // Before the commit lock: the relay-on purge takes this same mutex
         // and then reads the query. The pool matches `keep_height` once the
         // disconnected transactions are back in it.
@@ -6324,7 +6185,7 @@ impl ChainHub {
         // Do not commit this height. The drop would publish it on
         // template_watch before invalidate applies a heavier fork, and a
         // one-shot wait would return the stump.
-        let template_hold = mp_hold.as_ref().map(|mp| mp.template_hold());
+        let template_hold = mp_hold.as_ref().map(|mp| mp.reorg_hold(turn));
         let _commit = self
             .query
             .lock_tip_commit()

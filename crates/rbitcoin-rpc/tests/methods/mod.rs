@@ -7263,6 +7263,26 @@ fn addpeeraddress_and_getnodeaddresses_filters_and_row_time() {
     );
 }
 
+/// `generateblock` with `submit=false` on a store without genesis connects
+/// genesis first, and the block it returns connects on it.
+#[test]
+fn generateblock_unsubmitted_on_an_empty_store() {
+    let dir = TempDir::labeled("rpc-gen").expect("temp dir");
+    let params = rbitcoin_consensus::ChainParams::regtest();
+    let hub = open_regtest_hub(dir.join("store"), params);
+    let (ctx, _dir, _hub) = regtest_ctx(dir, hub, 300_000_000, true);
+    assert_eq!(ctx.chain.tip_height(), None);
+    let block = rpc_ok(
+        &ctx,
+        "generateblock",
+        vec![json!("raw(51)"), json!([]), json!(false)],
+    );
+    assert_eq!(ctx.chain.tip_height(), Some(0));
+    let sent = rpc_ok(&ctx, "submitblock", vec![block["hex"].clone()]);
+    assert_eq!(sent, Value::Null);
+    assert_eq!(ctx.chain.tip_height(), Some(1));
+}
+
 /// Empty-context `testmempoolaccept` (1..=25 count gate, missing-inputs with
 /// and without orphan parking) and REST chaininfo/blockhash/filter/getutxos.
 #[test]
@@ -8928,10 +8948,16 @@ fn submitblock_compact_relay_ordering_and_unchecked_body_guard() {
         during_next_submit_inputs(move |point| {
             if point == SubmitInputsPoint::AfterBlockChecks {
                 let (p1, p2) = parents.take().unwrap();
-                chain.accept_received_block(p1).unwrap();
-                if chain.tip_hash() != Some(p2.block_hash()) {
-                    chain.accept_received_block(p2).unwrap();
-                }
+                // A peer's thread connects them. This one is the off-pool
+                // thread, which may not wait for a connect.
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        chain.accept_received_block(p1).unwrap();
+                        if chain.tip_hash() != Some(p2.block_hash()) {
+                            chain.accept_received_block(p2).unwrap();
+                        }
+                    });
+                });
             }
         });
         let r = rpc_ok(&ctx, "submitblock", vec![json!(block_hex(&swapped))]);

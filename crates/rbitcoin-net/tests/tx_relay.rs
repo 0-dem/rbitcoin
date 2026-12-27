@@ -696,6 +696,28 @@ fn reorg_reaccept_unindexes_the_tx_it_replaces() {
     assert_eq!(hub.unbroadcast_count(), 0);
 }
 
+/// A store that cannot take the returning tx puts the pool tx it displaced
+/// back. That is an ordinary admit, so it waits for the end of the reorg's
+/// template hold: inside, it would wait for `rbtc-off-pool` with the lock a
+/// job there can be waiting for.
+#[cfg(debug_assertions)]
+#[test]
+fn reorg_reaccept_restores_a_displaced_tx_after_the_hold() {
+    let (_store, _mp, _q, cbs, hub) = pad_relay_hub(12);
+    let old = spend_true(cbs[0], 1_000, op_true_script());
+    let old_id = old.compute_txid();
+    hub.admit(&old).unwrap();
+    let back = spend_true(cbs[0], 100_000, op_true_script());
+
+    let hold = hub.template_hold();
+    hub.lock_write().store.fail_next_append = true;
+    assert_eq!(hub.reorg_reaccept(std::slice::from_ref(&back)), 0);
+    assert!(!hub.contains(&old_id), "no admit runs inside the hold");
+    drop(hold);
+    assert!(hub.contains(&old_id), "restored");
+    assert!(!hub.contains(&back.compute_txid()));
+}
+
 /// A disconnected block's cheap parent comes back before its paying child.
 /// Core `MaybeUpdateMempoolForReorg` bypasses the size limit and trims once,
 /// so the pair displaces cheaper residents and the parent is not lost first.

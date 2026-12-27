@@ -18,7 +18,7 @@ use bitcoin::{BlockHash, CompactTarget, TxMerkleNode};
 use rbitcoin_net::seeds::AddrMan;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
@@ -556,7 +556,7 @@ fn ctrl_headers_are_applied_while_the_header_thread_has_room() {
     let mut st = IbdWorkState::new(vec![s0], hub.tip_hash(), hub.tip_height());
     let (tx, rx) = mpsc::channel(1);
     st.header_cmd = Some(tx.clone());
-    let shared = Arc::new(Mutex::new(st));
+    let shared = Arc::new(rbitcoin_ibd::ibd::state::ibd_shared(st));
     let join = spawn_header_thread(Arc::clone(&shared), Arc::clone(&hub), rx);
     let gen = hub.tip_hash().unwrap();
     let hdr = mine(gen, 7);

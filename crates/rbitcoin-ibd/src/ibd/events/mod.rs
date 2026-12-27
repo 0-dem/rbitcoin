@@ -13,7 +13,7 @@ use super::exit::{
     should_reseed_work_path_on_empty_lag,
 };
 use super::peer_io::{note_block_progress, note_block_rx, PeerCmd, PeerEvent};
-use super::state::{HeaderCmd, HeaderCmdTx, IbdWorkState};
+use super::state::{HeaderCmd, HeaderCmdTx, IbdShared, IbdWorkState};
 use super::status::LoopStats;
 use super::{CONTIG_DENSIFY_AHEAD, MAX_ORDERED_HEADERS, MAX_PEER_POOL, ORDERED_HEADERS_SOFT_CAP};
 use bitcoin::hashes::Hash;
@@ -577,7 +577,7 @@ pub fn apply_headers_event(
         return;
     }
     let owned = std::mem::replace(st, IbdWorkState::new(Vec::new(), None, None));
-    let shared = std::sync::Mutex::new(owned);
+    let shared = super::state::ibd_shared(owned);
     run_header_batch(&shared, hub, peer, headers);
     *st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
 }
@@ -621,7 +621,7 @@ pub fn finish_mark(st: &mut IbdWorkState, hub: &ChainHub, peer: usize, mark: &Ba
 /// Classify under the lock, persist only the new suffix outside it, then
 /// commit the in-memory path. This is the only header-batch apply.
 pub fn run_header_batch(
-    shared: &std::sync::Mutex<IbdWorkState>,
+    shared: &IbdShared,
     hub: &ChainHub,
     peer: usize,
     headers: Vec<bitcoin::block::Header>,

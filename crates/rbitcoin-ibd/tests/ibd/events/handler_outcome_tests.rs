@@ -27,7 +27,7 @@ use rbitcoin_net::seeds::AddrMan;
 use rbitcoin_primitives::Fk;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 fn hash_n(n: u32) -> BlockHash {
@@ -295,7 +295,7 @@ fn ctrl_headers_wait_for_a_full_header_queue_and_are_written() {
     let (tx, mut rx) = mpsc::channel(1);
     tx.try_send(HeaderCmd::Ask).unwrap();
     st.header_cmd = Some(tx.clone());
-    let shared = Arc::new(Mutex::new(st));
+    let shared = Arc::new(rbitcoin_ibd::ibd::state::ibd_shared(st));
     let hdr = mine(hub.tip_hash().unwrap(), 1_600_000_100, 1).header;
     let hash = hdr.block_hash();
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
@@ -308,7 +308,7 @@ fn ctrl_headers_wait_for_a_full_header_queue_and_are_written() {
     let (body_tx, mut body_rx) = mpsc::unbounded_channel();
     let mut book = AddrMan::new();
     let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
-    let mut drain = |shared: &Mutex<IbdWorkState>, ctrl_rx: &mut _| {
+    let mut drain = |shared: &rbitcoin_ibd::ibd::state::IbdShared, ctrl_rx: &mut _| {
         let mut st = shared.lock().unwrap();
         drain_ready_peer_and_body_events(
             &mut st,

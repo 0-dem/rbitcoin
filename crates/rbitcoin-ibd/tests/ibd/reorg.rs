@@ -355,7 +355,7 @@ fn ancestor_and_disconnected_path_classification() {
         st.record_height(*hash, (idx + 2) as u32);
     }
     st.max_ordered_height = 8;
-    let shared = Mutex::new(st);
+    let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
     assert!(!consider_disconnected_heavier(&shared, &hub).unwrap());
     let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
     assert!(st.reorg.need_getdata().is_empty());
@@ -375,7 +375,7 @@ fn consider_disconnected_from_work_path_without_resume_seed() {
     st.note_path_prev(fork[2], fork[1]);
     st.record_height(fork[3], 4);
     st.max_ordered_height = 4;
-    let shared = std::sync::Mutex::new(st);
+    let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
     assert!(rewind_off_coord_lock(&shared, &hub).unwrap());
     let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
     assert_eq!(hub.tip_height(), Some(0));
@@ -396,7 +396,7 @@ fn a_walk_candidate_forked_below_the_tip_is_rewound_to() {
     let fork = side_headers(&hub, &chain, 0, 3, t + 1);
     let w4 = mine(fork[2], t + 301, 4);
 
-    let shared = Mutex::new(work_state(&hub));
+    let shared = rbitcoin_ibd::ibd::state::ibd_shared(work_state(&hub));
     {
         let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
         st.header_walk.tip.hash = Some(w4.block_hash());
@@ -433,8 +433,7 @@ impl Drop for ClearRewindHook {
 }
 
 static HOOK_HUB: Mutex<Option<Arc<ChainHub>>> = Mutex::new(None);
-static HOOK_SHARED: Mutex<Option<Arc<Mutex<rbitcoin_ibd::ibd::state::IbdWorkState>>>> =
-    Mutex::new(None);
+static HOOK_SHARED: Mutex<Option<Arc<rbitcoin_ibd::ibd::state::IbdShared>>> = Mutex::new(None);
 static HOOK_G1: Mutex<Option<BlockHash>> = Mutex::new(None);
 static HOOK_RAN: AtomicBool = AtomicBool::new(false);
 
@@ -494,7 +493,7 @@ fn stale_heavier_rewind_does_not_commit_after_the_tip_moves() {
         rbitcoin_ibd::ibd::state::IbdWorkState::new(Vec::new(), hub.tip_hash(), hub.tip_height());
     st.header_walk.tip.hash = Some(w5.block_hash());
     st.header_walk.tip.height = 5;
-    let shared = Arc::new(Mutex::new(st));
+    let shared = Arc::new(rbitcoin_ibd::ibd::state::ibd_shared(st));
     let hub = Arc::new(hub);
     *HOOK_HUB.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&hub));
     *HOOK_SHARED.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&shared));
@@ -613,7 +612,7 @@ fn rewind_selected_against_an_older_tip_is_skipped() {
         arm_before_header_rewind_prepare_for_test(Some(extend_confirmed_tip_after_select));
 
         let rewound = if off_lock {
-            let shared = Mutex::new(st);
+            let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
             let r = rewind_off_coord_lock(&shared, &hub).unwrap();
             st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
             r
@@ -816,7 +815,7 @@ fn rewind_commit_survives_a_busy_tip_commit() {
         arm_after_header_rewind_prepare_for_test(Some(hold_commit_after_prepare));
 
         let rewound = if off_lock {
-            let shared = Mutex::new(st);
+            let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
             let r = rewind_off_coord_lock(&shared, &hub).unwrap();
             st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
             r
@@ -879,7 +878,7 @@ fn a_refused_path_still_cleans_up_what_the_prepare_disconnected() {
     st.headers_done = true;
     st.reorg
         .register_explore(std::iter::empty::<BlockHash>(), Some(fork[4]));
-    let shared = Arc::new(Mutex::new(st));
+    let shared = Arc::new(rbitcoin_ibd::ibd::state::ibd_shared(st));
     *HOOK_SHARED.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&shared));
     *HOOK_G1.lock().unwrap_or_else(|err| err.into_inner()) = Some(fork[2]);
     arm_after_header_rewind_prepare_for_test(Some(refuse_path_after_prepare));
@@ -1013,7 +1012,7 @@ fn selection_walk_depth_and_cap_bounds() {
     let mut st = work_state(&hub);
     st.header_walk.tip.hash = Some(fork[2]);
     st.header_walk.tip.height = 2 + widest as u32;
-    let shared = Mutex::new(st);
+    let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
     assert!(!consider_disconnected_heavier(&shared, &hub).unwrap());
     assert_eq!(hub.tip_height(), Some(2));
     shared
@@ -1133,7 +1132,7 @@ fn hand_off_both(
     }
     let _ = maybe_rewind_to_best_work_n(&mut st, hub, 3).unwrap();
     st.reorg.clear_explore();
-    let shared = Mutex::new(st);
+    let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
     let _ = rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, hub);
     let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
     assert!(st.reorg.deferred.is_empty(), "nothing is left to retry");
@@ -1177,7 +1176,7 @@ fn deferred_and_off_lock_fork_ranking_matrix() {
     st.reorg.defer(&[deferred[3]]);
     st.reorg
         .register_explore(std::iter::empty::<BlockHash>(), Some(named[1]));
-    let shared = Mutex::new(st);
+    let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
     assert!(rewind_off_coord_lock(&shared, &hub).unwrap());
     assert_eq!(hub.tip_height(), Some(1));
     let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
@@ -1193,7 +1192,7 @@ fn deferred_and_off_lock_fork_ranking_matrix() {
     assert!(!maybe_rewind_to_best_work_n(&mut st, &hub, 2).unwrap());
     assert_eq!(hub.tip_height(), Some(2));
     st.reorg.clear_explore();
-    let shared = Mutex::new(st);
+    let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
     let _ = rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, &hub);
     assert_eq!(hub.tip_height(), Some(0));
     let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
@@ -1218,7 +1217,7 @@ fn a_fork_refused_by_a_busy_tip_commit_is_retried() {
         assert!(!maybe_rewind_to_best_work(&mut st, &hub).unwrap());
         st.reorg.clear_explore();
         assert_eq!(st.reorg.deferred, vec![fork[2]]);
-        let shared = Mutex::new(st);
+        let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
         let _ = rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, &hub);
         assert_eq!(hub.tip_height(), Some(2), "confirm still holds the tip");
         shared
@@ -1244,7 +1243,7 @@ fn connecting_search_candidates_matrix() {
     }
     st.max_ordered_height = 20;
     assert!(connecting_search_candidates(&st, &hub).unwrap().is_empty());
-    let shared = Mutex::new(st);
+    let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
     assert!(!consider_disconnected_heavier(&shared, &hub).unwrap());
     assert!(shared
         .into_inner()
@@ -1293,7 +1292,7 @@ fn connecting_search_candidates_matrix() {
     st.record_height(fork[3], 4);
     st.max_ordered_height = 4;
     assert!(connecting_search_candidates(&st, &hub).unwrap().is_empty());
-    let shared = Mutex::new(st);
+    let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
     assert!(!consider_disconnected_heavier(&shared, &hub).unwrap());
 }
 
@@ -1418,7 +1417,7 @@ fn refused_unservable_and_invalid_paths_do_not_commit() {
                 st.reorg.invalid.mark(fork[2].to_byte_array());
             }
         }
-        let shared = Mutex::new(st);
+        let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
         let none = std::collections::HashSet::new();
 
         assert!(

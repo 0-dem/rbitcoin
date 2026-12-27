@@ -4,6 +4,7 @@
 //! [`rbitcoin_query::confirm_wire_run_preverified`] (lookup → load →
 //! `rbtc-scripts-*` steal → write). Not the IBD body-queue pipeline.
 
+use crate::lock_order::{check_wait, jobs_after, LockRank};
 use std::collections::VecDeque;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -135,22 +136,26 @@ impl TipAcceptLane {
         let inner_w = Arc::clone(&inner);
         let worker = thread::Builder::new()
             .name(TIP_ACCEPT_THREAD_NAME.into())
-            .spawn(move || loop {
-                let job = {
-                    let mut q = inner_w.queue.lock().unwrap_or_else(|e| e.into_inner());
-                    while q.jobs.is_empty() && !q.closed {
-                        q = inner_w.has_job.wait(q).unwrap_or_else(|e| e.into_inner());
-                    }
-                    let Some(job) = q.jobs.pop_front() else {
-                        break;
+            .spawn(move || {
+                // The coordinator waits for a rewind with its state locked.
+                let _jobs = jobs_after(LockRank::Coordinator);
+                loop {
+                    let job = {
+                        let mut q = inner_w.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.jobs.is_empty() && !q.closed {
+                            q = inner_w.has_job.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let Some(job) = q.jobs.pop_front() else {
+                            break;
+                        };
+                        inner_w.has_space_cv.notify_one();
+                        // Held under `q` so any async waiter that called `enable()`
+                        // before locking `q` is guaranteed to be woken.
+                        inner_w.has_space_async.notify_waiters();
+                        job
                     };
-                    inner_w.has_space_cv.notify_one();
-                    // Held under `q` so any async waiter that called `enable()`
-                    // before locking `q` is guaranteed to be woken.
-                    inner_w.has_space_async.notify_waiters();
-                    job
-                };
-                let _ = panic::catch_unwind(AssertUnwindSafe(job));
+                    let _ = panic::catch_unwind(AssertUnwindSafe(job));
+                }
             })
             .expect("spawn tip-accept");
         let worker_id = worker.thread().id();
@@ -221,6 +226,7 @@ impl TipAcceptLane {
             !self.on_lane_thread(),
             "nested tip-accept run would deadlock"
         );
+        check_wait(TIP_ACCEPT_THREAD_NAME, LockRank::Connect);
         crate::reactor::assert_not_reactor("tip-accept wait");
         let (tx, rx) = mpsc::sync_channel(1);
         let inner = Arc::clone(&self.inner);
@@ -245,6 +251,7 @@ impl TipAcceptLane {
             !self.on_lane_thread(),
             "nested tip-accept run_async would deadlock"
         );
+        check_wait(TIP_ACCEPT_THREAD_NAME, LockRank::Connect);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let inner = Arc::clone(&self.inner);
         let job: Job = Box::new(move || {
@@ -267,6 +274,7 @@ impl TipAcceptLane {
         if self.on_lane_thread() {
             return;
         }
+        check_wait(TIP_ACCEPT_THREAD_NAME, LockRank::Connect);
         let i = &self.inner.inflight;
         let mut g = i.mu.lock().unwrap_or_else(|e| e.into_inner());
         while i.n.load(Ordering::SeqCst) > 0 {
@@ -282,6 +290,7 @@ impl TipAcceptLane {
         if self.on_lane_thread() {
             return;
         }
+        check_wait(TIP_ACCEPT_THREAD_NAME, LockRank::Connect);
         let i = &self.inner.inflight;
         let mut g = i.mu.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = i.gen.load(Ordering::SeqCst);
@@ -308,6 +317,7 @@ impl TipAcceptLane {
             !self.on_lane_thread(),
             "nested tip-accept sample_idle would deadlock"
         );
+        check_wait(TIP_ACCEPT_THREAD_NAME, LockRank::Connect);
         let i = &self.inner.inflight;
         loop {
             let idle = i.idle.notified();

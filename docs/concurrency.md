@@ -106,6 +106,29 @@ There is **no** global “pause queries during confirm write.” Tip-as-commit +
 
 `--datadir-hdd` is the spindle exception. The write thread holds it across the Class A body pwrites, then starts the `tx.head` insert after annotate. Annotate does not hold the spindle. The spend delta checkpoint does not take it: its fold rounds can seek against Class A on rotating media. Lookup and load call `spindle_wait` once before each bulk read (identity / `create.loc`, then pin / stamp). The flag off does not lock. The write thread never waits on this gate. Script threads, RPC, scripthash extract, and the index builder do not wait. Pending `tx.head` keys stay in RAM until the insert starts.
 
+### Order of the main locks
+
+A thread takes these in this order and never the same one twice, also not as a
+second read. [`lock_order.rs`](../crates/rbitcoin-net/src/lock_order.rs) owns
+the order.
+
+| Rank | Lock | Held for |
+|------|------|----------|
+| 1 | `ChainHub::header_rewind` | One IBD header rewind, select through commit |
+| 2 | IBD work state (`IbdShared`) | A coordinator or header-thread turn. A header rewind under it waits on `tip-accept` |
+| 3 | `ChainHub::connect_lock` | A tip connect, disconnect or reorg |
+| 4 | `MempoolHub::template_prev` | A `TemplateHold`: the whole connect or reorg. The confirm write takes it without rank 3, because IBD owns the chain then |
+| 5 | `MempoolHub::inner` | One graph read or mutation |
+
+What keeps it:
+
+- The std lock is private to the ordered type. Every blocking `lock`, `read` and `write` checks the ranks its thread holds and panics on a wrong one, in release builds too, so a wrong path fails on its first run and not only when it loses a race. A `try_` lock cannot wait, so it is not checked, but what it takes counts as held. Code that tries and then waits calls `check_order` before the try.
+- Waiting for another thread is the same rule. `tip-accept` jobs take rank 3 and later, so a holder of those may not wait for that thread. `rbtc-off-pool` jobs take rank 4 and later: a connect may wait for one once its template hold is gone (orphan promotion does), and a template hold may not, so an admit that comes up inside one (an orphan, or a transaction a failed commit displaced) runs when the hold drops. Each of the two threads is marked with the rank its jobs start after, so a job that takes an earlier lock, or an off-pool job that waits for `tip-accept`, is refused too.
+- A disconnect or reorg takes its template hold with a `ConnectTurn`, the guard of `connect_lock`. Without the lock there is nothing to pass, and the code does not compile. A nested hold on the same thread does not lock again.
+- `ChainHub::held_bodies` has no rank. Its lock does not leave [`held_bodies.rs`](../crates/rbitcoin-net/src/held_bodies.rs): it hands out copies and calls nothing while locked.
+
+The other `ChainHub` maps (`invalidated`, `header_tips`, `fork_tips`, `precious`) are plain locks after rank 3. Copy out and drop the guard before calling back into the hub.
+
 ### Confirmed-tx readers: pin + retry (not a lock)
 
 A wallet response must not mix two chain prefixes. It names the tip hash
