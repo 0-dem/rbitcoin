@@ -115,6 +115,61 @@ fn an_unreadable_txid_fails_the_wave() {
     );
 }
 
+/// A P2TR tx whose parent is in the same wave reads the parent's outputs
+/// from the wave: it is not fetched again as an out-of-wave parent.
+#[test]
+fn a_parent_in_the_same_wave_is_not_fetched_again() {
+    let dir = tmp_dir();
+    let t = tiny_table(&dir);
+    let p2tr = {
+        let mut s = vec![0x51, 0x20];
+        s.extend_from_slice(&[3u8; 32]);
+        s
+    };
+    let rec = |b: u8| TxRecord {
+        txid: [b; 32],
+        version: 1,
+        locktime: 0,
+        input_count: 1,
+        output_count: 1,
+    };
+    let spend = InputRecord::prevout(
+        [2u8; 32],
+        rbitcoin_primitives::Fk(2),
+        0,
+        0xffff_ffff,
+        Vec::new(),
+        Vec::new(),
+    );
+    let coinbase = InputRecord::coinbase(u32::MAX, vec![0x01], vec![]);
+    let fks = t
+        .put_full_batch_indexed(
+            &[
+                (rec(1), vec![spend], vec![OutputRecord::unspent(1, p2tr)]),
+                (
+                    rec(2),
+                    vec![coinbase],
+                    vec![OutputRecord::unspent(2, vec![0x51])],
+                ),
+            ],
+            true,
+        )
+        .unwrap();
+    assert_eq!(fks[1].0, 2, "the spend names the second row");
+
+    let alone = load_tweak_wave(&t, &fks[..1]).unwrap();
+    assert!(alone.parents.contains_key(&2), "out of wave: fetched");
+
+    let both = load_tweak_wave(&t, &fks).unwrap();
+    assert_eq!(both.txs.len(), 2);
+    assert_eq!(both.txs[0].inputs.as_ref().map(Vec::len), Some(1));
+    assert!(
+        both.parents.is_empty(),
+        "in the wave: not fetched again, got {:?}",
+        both.parents.keys().collect::<Vec<_>>()
+    );
+}
+
 /// Neighborhood of `jobs_from_ranges` empty-len skip.
 #[test]
 fn jobs_from_ranges_skips_zero_len() {
