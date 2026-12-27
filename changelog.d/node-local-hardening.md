@@ -17,6 +17,8 @@ Changed
 - **The API log redacts every SLIP-0132 private key prefix,** and keys that an
   earlier redaction pulls into the logged text (#2900).
 - **The NixOS module keeps the data directories at 0700** when a socket, token
-  file, or API log is inside one (#2900).
+  file, or API log is inside one (#2900). A client that reached an RPC or
+  Esplora socket there through the service group no longer can: move the socket
+  to `/run/rbitcoin`.
 - **Tor onion keys are written through a rename** into a directory only the
   node's user can open (#2900).

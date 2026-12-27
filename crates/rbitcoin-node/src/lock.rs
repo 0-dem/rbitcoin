@@ -35,23 +35,31 @@ pub fn lock_busy_msg(dir: &Path) -> String {
 
 /// Exclusive-lock the datadir and, when set, `--datadir-cold`.
 pub fn lock_node_dirs(config: &NodeConfig) -> Result<DirLocks, NodeError> {
+    let cold = config.datadir.cold.as_ref();
+    if cold.is_some_and(|cold| same_dir(config.datadir.path(), cold)) {
+        return Err(NodeError::Config(
+            "datadir-cold must differ from datadir".into(),
+        ));
+    }
     let mut locks = DirLocks {
         _files: vec![lock_dir(config.datadir.path())?],
     };
-    if let Some(cold) = &config.datadir.cold {
+    if let Some(cold) = cold {
         locks._files.push(lock_dir(cold)?);
     }
     Ok(locks)
 }
 
+/// One directory under two names, through a symlink or a relative path.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 #[doc(hidden)]
 pub fn lock_dir(dir: &Path) -> Result<File, NodeError> {
     let path = dir.join(".lock");
-    match open_lockfile(&path) {
-        Ok(file) => match try_exclusive(&file) {
-            Ok(()) => Ok(file),
-            Err(LockBusy) => Err(NodeError::Locked(dir.to_path_buf())),
-        },
+    match open_lockfile(&path).and_then(|file| try_exclusive(&file).map(|()| file)) {
+        Ok(file) => Ok(file),
         Err(e) if is_lock_busy_io(&e) => Err(NodeError::Locked(dir.to_path_buf())),
         Err(source) => Err(NodeError::Datadir {
             path: path.clone(),
@@ -69,13 +77,9 @@ pub fn is_lock_busy_io(e: &io::Error) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = e;
-        false
+        e.kind() == io::ErrorKind::WouldBlock
     }
 }
-
-#[doc(hidden)]
-pub struct LockBusy;
 
 #[doc(hidden)]
 pub fn open_lockfile(path: &Path) -> io::Result<File> {
@@ -116,34 +120,30 @@ pub fn exclusive_nonblock_flags() -> i32 {
 }
 
 #[doc(hidden)]
-pub fn try_exclusive(file: &File) -> Result<(), LockBusy> {
+pub fn try_exclusive(file: &File) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         // EINTR is a caught signal, not another node. A short EAGAIN retry
         // covers a lock that was released in the same millisecond. A live
         // node still loses.
-        for attempt in 0..8 {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
             // SAFETY: `file` is open. `LOCK_NB` returns instead of blocking.
             let rc = unsafe { libc::flock(file.as_raw_fd(), exclusive_nonblock_flags()) };
             if rc == 0 {
                 return Ok(());
             }
             let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+            let interrupted = err.kind() == io::ErrorKind::Interrupted;
+            if attempt == 8 || !(interrupted || is_lock_busy_io(&err)) {
+                return Err(err);
             }
-            let again = err.raw_os_error() == Some(libc::EAGAIN)
-                || err.raw_os_error() == Some(libc::EWOULDBLOCK);
-            if !again {
-                return Err(LockBusy);
+            if !interrupted {
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            if attempt + 1 == 8 {
-                return Err(LockBusy);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        Err(LockBusy)
     }
     #[cfg(windows)]
     {
