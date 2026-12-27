@@ -163,9 +163,23 @@ mkdir -p "$BAD"
 seed_dev_tree "$BAD"
 mkdir -p "$BAD/changelog.d"
 printf '%s\n' "Bogus" "- **No:**" >"$BAD/changelog.d/bad.md"
+cp -a "$BAD" "$BAD.before"
+assert_fail_msg "gate rejects a fragment with an unknown category" \
+  "category must be" \
+  "$GATE" --root "$BAD"
 assert_fail_msg "cut rejects a fragment with an unknown category" \
   "category must be" \
   bash "$CUT" --root "$BAD" --minor --date 2026-09-07
+assert_ok "a cut refused for a fragment writes nothing" \
+  diff -r "$BAD.before" "$BAD"
+printf '%s\n' "Changed" "" "- **One.**" "" "Fixed" "" "- **Two.**" >"$BAD/changelog.d/bad.md"
+assert_fail_msg "gate rejects a second category in one fragment" \
+  "one category per file" \
+  "$GATE" --root "$BAD"
+printf '%s\n' "Changed" "" "### Testing" "" "- **One.**" >"$BAD/changelog.d/bad.md"
+assert_fail_msg "gate rejects a heading in a fragment" \
+  "one category per file" \
+  "$GATE" --root "$BAD"
 assert_ok "gate kind is ship after minor cut" \
   bash -c "[[ \$(bash '$GATE' --root '$MINOR' --kind) == ship ]]"
 assert_fail_msg "gate fails ship until Highlights has a bullet" \

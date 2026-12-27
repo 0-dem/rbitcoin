@@ -126,6 +126,7 @@ if [[ "$MODE" == "dev-next" ]]; then
   exit 0
 fi
 
+release_check_fragments
 release_set_cargo_version "$REL_SHIP"
 release_set_nix_version "$REL_SHIP"
 release_set_lock_versions "$ver" "$REL_SHIP"

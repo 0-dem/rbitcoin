@@ -65,8 +65,10 @@ Fixed
 ```
 
 The first non-empty line is the category: `Added`, `Changed`, `Deprecated`,
-`Removed`, `Fixed`, or `Security`. The rest is the Keep a Changelog bullets.
-One fragment per pull. A stack adds one file on each branch.
+`Removed`, `Fixed`, or `Security`. The rest is the Keep a Changelog bullets,
+with no heading. `release-gate.sh` checks this on every pull.
+One category per file. A pull that needs two adds two files. A stack adds
+its files on each branch. A pull that changes only tests needs none.
 `thanks.md` is not a category fragment. It is one release's thanks
 paragraph. The cut places it under `### Highlights` and deletes it.
 Write it as prose, not a `- ` bullet, so it does not count toward the
