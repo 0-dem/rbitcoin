@@ -2192,31 +2192,153 @@ fn check_packed_tx_secret_xor_and_script_hashes() {
     );
 
     let vsec = rbitcoin_store::store_secret::StoreSecret::from_bytes([0x3cu8; 32]);
-    let vtx = tx_rec([9u8; 32], 1, 3);
-    let vin = vec![InputRecord::coinbase(u32::MAX, vec![], vec![])];
-    let mut tr = vec![0x51, 0x20];
-    tr.extend_from_slice(&[0xbb; 32]);
+    let mut op_ret_75 = vec![0x6a, 75];
+    op_ret_75.extend_from_slice(&[0x42; 75]);
+    let mut op_ret_76 = vec![0x6a, 0x4c, 76];
+    op_ret_76.extend_from_slice(&[0x76; 76]);
+    let mut op_ret_255 = vec![0x6a, 0x4c, 255];
+    op_ret_255.extend_from_slice(&[0x77; 255]);
+    let raw_short = vec![0x00, 0x14, 0xaa];
+    let raw_258 = vec![0x52; 258];
+    let raw_320 = vec![0x53; 320];
+    let raw_259 = vec![0x54; 259];
     let vout = vec![
+        OutputRecord::unspent(0, vec![]),
         OutputRecord::unspent(50, vec![0x51]),
-        OutputRecord::unspent(25, vec![0x00, 0x14, 0xaa]),
-        OutputRecord::unspent(1, tr),
+        OutputRecord::unspent(330, vec![0x51, 0x02, 0x4e, 0x73]),
+        OutputRecord::unspent(1_000, p2pkh_script([0x11; 20])),
+        OutputRecord::unspent(2_000, p2sh_script([0x22; 20])),
+        OutputRecord::unspent(3_000, p2wpkh_script([0x33; 20])),
+        OutputRecord::unspent(4_000, p2wsh_script([0x44; 32])),
+        OutputRecord::unspent(5_000, p2tr_script([0xbb; 32])),
+        OutputRecord::unspent(0, op_ret_75),
+        OutputRecord::unspent(0, op_ret_76),
+        OutputRecord::unspent(0, op_ret_255),
+        OutputRecord::unspent(25, raw_short),
+        OutputRecord::unspent(98, raw_258),
+        OutputRecord::unspent(99, raw_320),
+        // Shorter >258 B RAW after 320 B ensures reusable overflow buffer clears properly.
+        OutputRecord::unspent(100, raw_259),
     ];
-    let mut vraw = Vec::new();
-    encode_packed_tx_with_secret(&vtx, &vin, &vout, &mut vraw, Some(&vsec));
-    let expect: Vec<[u8; 32]> =
-        decode_packed_tx_outs_with_spender_rels_secret(&vraw, 3, Some(&vsec))
-            .unwrap()
-            .1
+    let n_out = vout.len() as u32;
+    let vtx = tx_rec([9u8; 32], 1, n_out);
+    let vin = vec![InputRecord::coinbase(u32::MAX, vec![], vec![])];
+
+    for sec in [None, Some(&vsec)] {
+        let mut vraw = Vec::new();
+        encode_packed_tx_with_secret(&vtx, &vin, &vout, &mut vraw, sec);
+        let (_, decoded, _) =
+            decode_packed_tx_outs_with_spender_rels_secret(&vraw, n_out, sec).unwrap();
+        let expect_scripts: Vec<Vec<u8>> = vout.iter().map(|o| o.script.clone()).collect();
+        let decoded_scripts: Vec<Vec<u8>> = decoded.iter().map(|o| o.script.clone()).collect();
+        assert_eq!(decoded_scripts, expect_scripts);
+
+        let mut got_scripts = Vec::new();
+        visit_packed_scripts(&vraw, n_out, sec, |s| {
+            got_scripts.push(s.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got_scripts, expect_scripts);
+
+        let expect_hashes: Vec<[u8; 32]> = expect_scripts
             .iter()
-            .map(|o| rbitcoin_store::scripthash::script_hash(&o.script))
+            .map(|s| rbitcoin_store::scripthash::script_hash(s))
             .collect();
-    let mut got = Vec::new();
-    visit_packed_script_hashes(&vraw, 3, Some(&vsec), |h| {
-        got.push(h);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(got, expect);
+        let mut got_hashes = Vec::new();
+        visit_packed_script_hashes(&vraw, n_out, sec, |h| {
+            got_hashes.push(h);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got_hashes, expect_hashes);
+    }
+
+    check_visit_packed_scripts_corrupt_cases(&vtx, &vsec);
+}
+
+fn check_visit_packed_scripts_corrupt_cases(
+    vtx: &TxRecord,
+    vsec: &rbitcoin_store::store_secret::StoreSecret,
+) {
+    let meta_only = {
+        let mut m = Vec::new();
+        vtx.encode_body_meta_into(&mut m);
+        m
+    };
+    let mut bad_kind = meta_only.clone();
+    bad_kind.push(10);
+    bad_kind.push(0);
+    assert!(matches!(
+        visit_packed_scripts(&bad_kind, 1, Some(vsec), |_| Ok(())),
+        Err(StoreError::Corrupt("v17 reserved script kind"))
+    ));
+
+    let mut short_h160 = meta_only.clone();
+    short_h160.push(SCRIPT_KIND_V17_P2PKH);
+    short_h160.push(0);
+    short_h160.extend_from_slice(&[0u8; 19]);
+    assert!(matches!(
+        visit_packed_scripts(&short_h160, 1, Some(vsec), |_| Ok(())),
+        Err(StoreError::Corrupt("short v17 hash160 script payload"))
+    ));
+
+    let mut short_h256 = meta_only.clone();
+    short_h256.push(SCRIPT_KIND_V17_P2TR);
+    short_h256.push(0);
+    short_h256.extend_from_slice(&[0u8; 31]);
+    assert!(matches!(
+        visit_packed_scripts(&short_h256, 1, Some(vsec), |_| Ok(())),
+        Err(StoreError::Corrupt("short v17 hash256 script payload"))
+    ));
+
+    let mut bad_opret_zero = meta_only.clone();
+    bad_opret_zero.push(SCRIPT_KIND_V17_OP_RETURN_PUSH);
+    bad_opret_zero.push(0);
+    bad_opret_zero.push(0);
+    assert!(matches!(
+        visit_packed_scripts(&bad_opret_zero, 1, Some(vsec), |_| Ok(())),
+        Err(StoreError::Corrupt("v17 OP_RETURN push length"))
+    ));
+
+    let mut bad_opret_big = meta_only.clone();
+    bad_opret_big.push(SCRIPT_KIND_V17_OP_RETURN_PUSH);
+    bad_opret_big.push(0);
+    write_compact_size(&mut bad_opret_big, 256);
+    bad_opret_big.extend_from_slice(&[0xaa; 256]);
+    assert!(matches!(
+        visit_packed_scripts(&bad_opret_big, 1, Some(vsec), |_| Ok(())),
+        Err(StoreError::Corrupt("v17 OP_RETURN push length"))
+    ));
+
+    let mut trunc_opret = meta_only.clone();
+    trunc_opret.push(SCRIPT_KIND_V17_OP_RETURN_PUSH);
+    trunc_opret.push(0);
+    write_compact_size(&mut trunc_opret, 10);
+    trunc_opret.extend_from_slice(&[0xaa; 5]);
+    assert!(matches!(
+        visit_packed_scripts(&trunc_opret, 1, Some(vsec), |_| Ok(())),
+        Err(StoreError::Corrupt("v17 script payload truncated"))
+    ));
+
+    let mut trunc_raw = meta_only.clone();
+    trunc_raw.push(SCRIPT_KIND_V17_RAW);
+    trunc_raw.push(0);
+    write_compact_size(&mut trunc_raw, 10);
+    trunc_raw.extend_from_slice(&[0xaa; 5]);
+    assert!(matches!(
+        visit_packed_scripts(&trunc_raw, 1, Some(vsec), |_| Ok(())),
+        Err(StoreError::Corrupt("v17 script payload truncated"))
+    ));
+
+    let mut trailing_nonzero = meta_only;
+    trailing_nonzero.push(SCRIPT_KIND_V17_OP_TRUE);
+    trailing_nonzero.push(0);
+    trailing_nonzero.push(0x01);
+    assert!(matches!(
+        visit_packed_scripts(&trailing_nonzero, 1, Some(vsec), |_| Ok(())),
+        Err(StoreError::Corrupt("packed Class A trailing non-zero"))
+    ));
 }
 
 #[test]

@@ -118,8 +118,7 @@ pub const SCRIPT_KIND_V17_P2TR: u8 = 7;
 pub const SCRIPT_KIND_V17_OP_RETURN_PUSH: u8 = 8;
 pub const SCRIPT_KIND_V17_P2A: u8 = 9;
 
-#[doc(hidden)]
-pub const SCRIPT_KIND_V17_MAX: u8 = SCRIPT_KIND_V17_P2A;
+pub(crate) const SCRIPT_KIND_V17_INLINE_MAX: usize = 258;
 
 /// Classify a wire scriptPubKey into a v17 kind and template payload (no CompactSize).
 pub fn classify_script(script: &[u8]) -> (u8, &[u8]) {
@@ -155,61 +154,13 @@ pub fn classify_script(script: &[u8]) -> (u8, &[u8]) {
 
 /// Expand a v17 kind + classify payload to the wire scriptPubKey.
 pub fn expand_script_kind(kind: u8, payload: &[u8]) -> Result<Vec<u8>, StoreError> {
-    match kind {
-        SCRIPT_KIND_V17_RAW => Ok(payload.to_vec()),
-        SCRIPT_KIND_V17_EMPTY => {
-            if !payload.is_empty() {
-                return Err(StoreError::Corrupt("v17 empty script kind has payload"));
-            }
-            Ok(Vec::new())
-        }
-        SCRIPT_KIND_V17_OP_TRUE => {
-            if !payload.is_empty() {
-                return Err(StoreError::Corrupt("v17 OP_TRUE kind has payload"));
-            }
-            Ok(vec![OP_TRUE])
-        }
-        SCRIPT_KIND_V17_P2PKH => {
-            let h = hash160_payload(payload)?;
-            let mut s = P2PKH_PREFIX.to_vec();
-            s.extend_from_slice(h);
-            s.extend_from_slice(&P2PKH_SUFFIX);
-            Ok(s)
-        }
-        SCRIPT_KIND_V17_P2SH => {
-            let h = hash160_payload(payload)?;
-            let mut s = P2SH_PREFIX.to_vec();
-            s.extend_from_slice(h);
-            s.push(OP_EQUAL);
-            Ok(s)
-        }
-        SCRIPT_KIND_V17_P2WPKH => {
-            let h = hash160_payload(payload)?;
-            let mut s = P2WPKH_PREFIX.to_vec();
-            s.extend_from_slice(h);
-            Ok(s)
-        }
-        SCRIPT_KIND_V17_P2WSH => {
-            let h = hash256_payload(payload)?;
-            let mut s = P2WSH_PREFIX.to_vec();
-            s.extend_from_slice(h);
-            Ok(s)
-        }
-        SCRIPT_KIND_V17_P2TR => {
-            let h = hash256_payload(payload)?;
-            let mut s = P2TR_PREFIX.to_vec();
-            s.extend_from_slice(h);
-            Ok(s)
-        }
-        SCRIPT_KIND_V17_OP_RETURN_PUSH => Ok(encode_op_return_push(payload)?),
-        SCRIPT_KIND_V17_P2A => {
-            if !payload.is_empty() {
-                return Err(StoreError::Corrupt("v17 P2A kind has payload"));
-            }
-            Ok(P2A_SCRIPT.to_vec())
-        }
-        _ => Err(StoreError::Corrupt("v17 reserved script kind")),
-    }
+    let mut overflow = Vec::new();
+    let mut script = Vec::new();
+    visit_expanded_script_kind(kind, payload, None, &mut overflow, |s| {
+        script = s.to_vec();
+        Ok(())
+    })?;
+    Ok(script)
 }
 
 /// Write the on-disk v17 script payload (after the output value). Returns the kind.
@@ -233,37 +184,206 @@ pub fn span_fits(buf_len: usize, off: usize, n: u64) -> bool {
     }
 }
 
-/// Read an on-disk v17 script payload and expand it to the wire scriptPubKey.
-pub fn decode_script_kind_v17(kind: u8, buf: &[u8]) -> Result<(Vec<u8>, usize), StoreError> {
-    if kind > SCRIPT_KIND_V17_MAX {
-        return Err(StoreError::Corrupt("v17 reserved script kind"));
-    }
+#[inline]
+fn extract_v17_payload(kind: u8, buf: &[u8]) -> Result<(&[u8], usize), StoreError> {
     match kind {
-        SCRIPT_KIND_V17_EMPTY | SCRIPT_KIND_V17_OP_TRUE | SCRIPT_KIND_V17_P2A => {
-            Ok((expand_script_kind(kind, &[])?, 0))
-        }
+        SCRIPT_KIND_V17_EMPTY | SCRIPT_KIND_V17_OP_TRUE | SCRIPT_KIND_V17_P2A => Ok((&[], 0)),
         SCRIPT_KIND_V17_P2PKH | SCRIPT_KIND_V17_P2SH | SCRIPT_KIND_V17_P2WPKH => {
             if buf.len() < 20 {
                 return Err(StoreError::Corrupt("short v17 hash160 script payload"));
             }
-            Ok((expand_script_kind(kind, &buf[..20])?, 20))
+            Ok((&buf[..20], 20))
         }
         SCRIPT_KIND_V17_P2WSH | SCRIPT_KIND_V17_P2TR => {
             if buf.len() < 32 {
                 return Err(StoreError::Corrupt("short v17 hash256 script payload"));
             }
-            Ok((expand_script_kind(kind, &buf[..32])?, 32))
+            Ok((&buf[..32], 32))
         }
         SCRIPT_KIND_V17_RAW | SCRIPT_KIND_V17_OP_RETURN_PUSH => {
             let (slen, n) = read_compact_size(buf)?;
+            if kind == SCRIPT_KIND_V17_OP_RETURN_PUSH && !(1..=255).contains(&slen) {
+                return Err(StoreError::Corrupt("v17 OP_RETURN push length"));
+            }
             if !span_fits(buf.len(), n, slen) {
                 return Err(StoreError::Corrupt("v17 script payload truncated"));
             }
             let slen = slen as usize;
-            Ok((expand_script_kind(kind, &buf[n..n + slen])?, n + slen))
+            Ok((&buf[n..n + slen], n + slen))
         }
         _ => Err(StoreError::Corrupt("v17 reserved script kind")),
     }
+}
+
+#[inline]
+fn visit_op_return_push(
+    data: &[u8],
+    secret: Option<&crate::store_secret::StoreSecret>,
+    mut f: impl FnMut(&[u8]) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let slen = data.len();
+    if slen == 0 || slen > 255 {
+        return Err(StoreError::Corrupt("v17 OP_RETURN push length"));
+    }
+    if slen <= usize::from(OP_PUSHBYTES_75) {
+        let mut out = [0u8; 77];
+        out[0] = OP_RETURN;
+        out[1] = slen as u8;
+        out[2..2 + slen].copy_from_slice(data);
+        if let Some(sec) = secret {
+            sec.xor_bytes(0, &mut out[2..2 + slen]);
+        }
+        f(&out[..2 + slen])
+    } else {
+        let mut out = [0u8; SCRIPT_KIND_V17_INLINE_MAX];
+        out[0] = OP_RETURN;
+        out[1] = OP_PUSHDATA1;
+        out[2] = slen as u8;
+        out[3..3 + slen].copy_from_slice(data);
+        if let Some(sec) = secret {
+            sec.xor_bytes(0, &mut out[3..3 + slen]);
+        }
+        f(&out[..3 + slen])
+    }
+}
+
+#[inline]
+fn visit_expanded_script_kind(
+    kind: u8,
+    payload: &[u8],
+    secret: Option<&crate::store_secret::StoreSecret>,
+    overflow: &mut Vec<u8>,
+    mut f: impl FnMut(&[u8]) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    match kind {
+        SCRIPT_KIND_V17_EMPTY => {
+            if !payload.is_empty() {
+                return Err(StoreError::Corrupt("v17 empty script kind has payload"));
+            }
+            f(&[])
+        }
+        SCRIPT_KIND_V17_OP_TRUE => {
+            if !payload.is_empty() {
+                return Err(StoreError::Corrupt("v17 OP_TRUE kind has payload"));
+            }
+            f(&[OP_TRUE])
+        }
+        SCRIPT_KIND_V17_P2A => {
+            if !payload.is_empty() {
+                return Err(StoreError::Corrupt("v17 P2A kind has payload"));
+            }
+            f(&P2A_SCRIPT)
+        }
+        SCRIPT_KIND_V17_P2PKH => {
+            let h = hash160_payload(payload)?;
+            let mut out = [0u8; 25];
+            out[0..3].copy_from_slice(&P2PKH_PREFIX);
+            out[3..23].copy_from_slice(h);
+            if let Some(sec) = secret {
+                sec.xor_bytes(0, &mut out[3..23]);
+            }
+            out[23..25].copy_from_slice(&P2PKH_SUFFIX);
+            f(&out)
+        }
+        SCRIPT_KIND_V17_P2SH => {
+            let h = hash160_payload(payload)?;
+            let mut out = [0u8; 23];
+            out[0..2].copy_from_slice(&P2SH_PREFIX);
+            out[2..22].copy_from_slice(h);
+            if let Some(sec) = secret {
+                sec.xor_bytes(0, &mut out[2..22]);
+            }
+            out[22] = OP_EQUAL;
+            f(&out)
+        }
+        SCRIPT_KIND_V17_P2WPKH => {
+            let h = hash160_payload(payload)?;
+            let mut out = [0u8; 22];
+            out[0..2].copy_from_slice(&P2WPKH_PREFIX);
+            out[2..22].copy_from_slice(h);
+            if let Some(sec) = secret {
+                sec.xor_bytes(0, &mut out[2..22]);
+            }
+            f(&out)
+        }
+        SCRIPT_KIND_V17_P2WSH => {
+            let h = hash256_payload(payload)?;
+            let mut out = [0u8; 34];
+            out[0..2].copy_from_slice(&P2WSH_PREFIX);
+            out[2..34].copy_from_slice(h);
+            if let Some(sec) = secret {
+                sec.xor_bytes(0, &mut out[2..34]);
+            }
+            f(&out)
+        }
+        SCRIPT_KIND_V17_P2TR => {
+            let h = hash256_payload(payload)?;
+            let mut out = [0u8; 34];
+            out[0..2].copy_from_slice(&P2TR_PREFIX);
+            out[2..34].copy_from_slice(h);
+            if let Some(sec) = secret {
+                sec.xor_bytes(0, &mut out[2..34]);
+            }
+            f(&out)
+        }
+        SCRIPT_KIND_V17_OP_RETURN_PUSH => visit_op_return_push(payload, secret, f),
+        SCRIPT_KIND_V17_RAW => match secret {
+            None => f(payload),
+            Some(sec) if payload.len() <= SCRIPT_KIND_V17_INLINE_MAX => {
+                let mut out = [0u8; SCRIPT_KIND_V17_INLINE_MAX];
+                out[..payload.len()].copy_from_slice(payload);
+                sec.xor_bytes(0, &mut out[..payload.len()]);
+                f(&out[..payload.len()])
+            }
+            Some(sec) => {
+                overflow.clear();
+                overflow.extend_from_slice(payload);
+                sec.xor_bytes(0, overflow);
+                f(overflow)
+            }
+        },
+        _ => Err(StoreError::Corrupt("v17 reserved script kind")),
+    }
+}
+
+#[inline]
+pub(crate) fn visit_script_kind_v17(
+    kind: u8,
+    buf: &[u8],
+    secret: Option<&crate::store_secret::StoreSecret>,
+    overflow: &mut Vec<u8>,
+    f: impl FnMut(&[u8]) -> Result<(), StoreError>,
+) -> Result<usize, StoreError> {
+    let (payload, used) = extract_v17_payload(kind, buf)?;
+    visit_expanded_script_kind(kind, payload, secret, overflow, f)?;
+    Ok(used)
+}
+
+pub(crate) fn decode_script_kind_v17_secret(
+    kind: u8,
+    buf: &[u8],
+    secret: Option<&crate::store_secret::StoreSecret>,
+) -> Result<(Vec<u8>, usize), StoreError> {
+    let (payload, used) = extract_v17_payload(kind, buf)?;
+    if kind == SCRIPT_KIND_V17_RAW {
+        let mut script = payload.to_vec();
+        if let Some(sec) = secret {
+            sec.xor_bytes(0, &mut script);
+        }
+        return Ok((script, used));
+    }
+    let mut overflow = Vec::new();
+    let mut script = Vec::new();
+    visit_expanded_script_kind(kind, payload, secret, &mut overflow, |s| {
+        script = s.to_vec();
+        Ok(())
+    })?;
+    Ok((script, used))
+}
+
+/// Read an on-disk v17 script payload and expand it to the wire scriptPubKey.
+pub fn decode_script_kind_v17(kind: u8, buf: &[u8]) -> Result<(Vec<u8>, usize), StoreError> {
+    decode_script_kind_v17_secret(kind, buf, None)
 }
 
 #[doc(hidden)]
@@ -308,46 +428,15 @@ pub fn canonical_op_return_push(script: &[u8]) -> Option<&[u8]> {
 
 #[doc(hidden)]
 pub fn encode_op_return_push(data: &[u8]) -> Result<Vec<u8>, StoreError> {
-    if data.is_empty() || data.len() > 255 {
-        return Err(StoreError::Corrupt("v17 OP_RETURN push length"));
-    }
-    let mut s = vec![OP_RETURN];
-    if data.len() <= usize::from(OP_PUSHBYTES_75) {
-        s.push(data.len() as u8);
-    } else {
-        s.push(OP_PUSHDATA1);
-        s.push(data.len() as u8);
-    }
-    s.extend_from_slice(data);
-    Ok(s)
+    let mut script = Vec::new();
+    visit_op_return_push(data, None, |s| {
+        script = s.to_vec();
+        Ok(())
+    })?;
+    Ok(script)
 }
 
 /// On-disk payload length for a v17 script kind (no expand).
 pub fn script_kind_v17_disk_used(kind: u8, buf: &[u8]) -> Result<usize, StoreError> {
-    match kind {
-        SCRIPT_KIND_V17_EMPTY | SCRIPT_KIND_V17_OP_TRUE | SCRIPT_KIND_V17_P2A => Ok(0),
-        SCRIPT_KIND_V17_P2PKH | SCRIPT_KIND_V17_P2SH | SCRIPT_KIND_V17_P2WPKH => {
-            if buf.len() < 20 {
-                return Err(StoreError::Corrupt("short v17 hash160 script payload"));
-            }
-            Ok(20)
-        }
-        SCRIPT_KIND_V17_P2WSH | SCRIPT_KIND_V17_P2TR => {
-            if buf.len() < 32 {
-                return Err(StoreError::Corrupt("short v17 hash256 script payload"));
-            }
-            Ok(32)
-        }
-        SCRIPT_KIND_V17_RAW | SCRIPT_KIND_V17_OP_RETURN_PUSH => {
-            let (slen, n) = read_compact_size(buf)?;
-            if kind == SCRIPT_KIND_V17_OP_RETURN_PUSH && !(1..=255).contains(&slen) {
-                return Err(StoreError::Corrupt("v17 OP_RETURN push length"));
-            }
-            if !span_fits(buf.len(), n, slen) {
-                return Err(StoreError::Corrupt("v17 script payload truncated"));
-            }
-            Ok(n + slen as usize)
-        }
-        _ => Err(StoreError::Corrupt("v17 reserved script kind")),
-    }
+    Ok(extract_v17_payload(kind, buf)?.1)
 }
