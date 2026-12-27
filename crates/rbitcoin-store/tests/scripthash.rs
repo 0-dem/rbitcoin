@@ -4941,7 +4941,7 @@ fn check_plan_extent_suffix_and_predecessor() {
     sh_page_init_empty(&mut head);
     sh_page_set_next(&mut head, page).unwrap();
     linked.write_at(0, &head).unwrap();
-    assert_eq!(predecessor(&linked, 0, page).unwrap(), Some(0));
+    assert_eq!(predecessor(&linked, 0, 1, page).unwrap(), Some(0));
 
     let offgrid = TableFile::create(dir.join("offgrid.body"), TableKind::ScriptHash).unwrap();
     offgrid.set_logical_len(page * 3).unwrap();
@@ -4949,14 +4949,167 @@ fn check_plan_extent_suffix_and_predecessor() {
     sh_page_init_empty(&mut mid);
     sh_page_set_next(&mut mid, page * 2).unwrap();
     offgrid.write_at(page, &mid).unwrap();
-    assert_eq!(predecessor(&offgrid, 1, page * 2).unwrap(), None);
+    assert_eq!(predecessor(&offgrid, 1, 1, page * 2).unwrap(), None);
 
     let short = TableFile::create(dir.join("short.body"), TableKind::ScriptHash).unwrap();
     short.set_logical_len(1 + page).unwrap();
     let mut at_one = [0u8; SH_PAGE_SIZE];
     sh_page_init_empty(&mut at_one);
     short.write_at(1, &at_one).unwrap();
-    assert!(predecessor(&short, 1, 1 + page * 2).is_err());
+    assert!(predecessor(&short, 1, 1, 1 + page * 2).is_err());
+}
+
+/// Page at `off` linking to `next` (0 ends the list).
+fn link_page(body: &TableFile, off: u64, next: u64) {
+    let mut p = [0u8; SH_PAGE_SIZE];
+    sh_page_init_empty(&mut p);
+    sh_page_set_next(&mut p, next).unwrap();
+    body.write_at(off, &p).unwrap();
+}
+
+#[test]
+fn predecessor_of_a_tail_page_walks_from_the_extent_last_page() {
+    let page = SH_PAGE_SIZE as u64;
+    let dir = tmp();
+    let body = TableFile::create(dir.join("tail.body"), TableKind::ScriptHash).unwrap();
+    body.set_logical_len(page * 12).unwrap();
+    // Extent of 3 pages at `base`, then a linked tail at 10 and 11 (off the
+    // extent's grid). The base page's `next` is cut, so a walk from `base`
+    // cannot reach the tail: only a walk from the extent's last page can.
+    let base = page;
+    link_page(&body, base, 0);
+    link_page(&body, base + page, base + 2 * page);
+    link_page(&body, base + 2 * page, page * 10);
+    link_page(&body, page * 10, page * 11);
+    link_page(&body, page * 11, 0);
+    assert_eq!(
+        predecessor(&body, base, 3, page * 10).unwrap(),
+        Some(base + 2 * page)
+    );
+    assert_eq!(
+        predecessor(&body, base, 3, page * 11).unwrap(),
+        Some(page * 10)
+    );
+    // Inside the extent: found by the geometric neighbour.
+    assert_eq!(
+        predecessor(&body, base, 3, base + 2 * page).unwrap(),
+        Some(base + page)
+    );
+}
+
+#[test]
+fn predecessor_falls_back_to_base_when_extent_n_is_inflated() {
+    let page = SH_PAGE_SIZE as u64;
+    let dir = tmp();
+    let body = TableFile::create(dir.join("inflated.body"), TableKind::ScriptHash).unwrap();
+    body.set_logical_len(page * 12).unwrap();
+    // base -> tail(10) -> glued(base + page). `extent_n = 2` names the glued
+    // page as the extent's last, but the tail sits before it on the list.
+    let base = page;
+    link_page(&body, base, page * 10);
+    link_page(&body, page * 10, base + page);
+    link_page(&body, base + page, 0);
+    assert_eq!(predecessor(&body, base, 2, page * 10).unwrap(), Some(base));
+    // Not on the list at all.
+    assert_eq!(predecessor(&body, base, 2, page * 11).unwrap(), None);
+}
+
+/// Two suffix unlinks on an inflated extent. The first frees the glued page
+/// that `extent_n` names and keeps `extent_n`. Freeing writes an 8-byte
+/// freelist link over that page's header, and the link reads back as a
+/// `next`. The second unlink must find its predecessor from `base` whatever
+/// the link decodes to:
+/// - a link back to the freed page itself (a false loop), or
+/// - a link to the tail page being dropped (a false hit, which would name
+///   the freed page as the predecessor).
+#[test]
+fn extent_inflated_consecutive_tail_unlinks_fall_back_to_base() {
+    use rbitcoin_store::scripthash::unlink::{page_fks, read_page};
+    for false_hit in [false, true] {
+        let (_dir, t) = sh_tiny();
+        let mut sh = [0u8; 32];
+        sh[0] = 0x21;
+        sh[1] = 0xe0;
+        let (base, glue, _) = write_inflated_after_tail(&t, sh, true);
+        let all = t.create_fks(&sh).unwrap();
+        let body = t.body_for(&sh, t.key_home(&sh).unwrap());
+        let fks_on = |off: u64| page_fks(&read_page(body, off).unwrap()).unwrap();
+
+        let glue_fks = fks_on(glue);
+        t.unlink_creates_batch(&[(sh, glue_fks.clone())]).unwrap();
+        let (base1, tail, n1) = extent_meta(&t, &sh);
+        assert_eq!((base1, n1), (base, 3), "extent_n outlives the freed page");
+        assert_ne!(tail, glue);
+
+        // A page-aligned freelist link whose bytes 3..8 decode as `next`.
+        let target = if false_hit { tail } else { glue };
+        let link = ((target / SH_PAGE_SIZE as u64) << 1) << 24;
+        assert_eq!(link % SH_PAGE_SIZE as u64, 0);
+        body.write_at(glue, &link.to_le_bytes()).unwrap();
+        let freed = read_page(body, glue).unwrap();
+        assert_eq!(
+            rbitcoin_store::scripthash_pages::sh_page_next(&freed).unwrap(),
+            target
+        );
+
+        let tail_fks = fks_on(tail);
+        t.unlink_creates_batch(&[(sh, tail_fks.clone())])
+            .unwrap_or_else(|e| panic!("false_hit={false_hit}: {e:?}"));
+        let want: Vec<Fk> = all
+            .iter()
+            .copied()
+            .filter(|fk| !glue_fks.contains(fk) && !tail_fks.contains(fk))
+            .collect();
+        assert_eq!(t.create_fks(&sh).unwrap(), want, "false_hit={false_hit}");
+        let (_, last, _) = extent_meta(&t, &sh);
+        assert_eq!(last, base + SH_PAGE_SIZE as u64, "false_hit={false_hit}");
+    }
+}
+
+#[test]
+fn predecessor_rejects_a_freed_extent_last_page_linking_to_the_target() {
+    let page = SH_PAGE_SIZE as u64;
+    let dir = tmp();
+    let body = TableFile::create(dir.join("freed-hit.body"), TableKind::ScriptHash).unwrap();
+    body.set_logical_len(page * 12).unwrap();
+    // List 1 -> 2 -> 10 with `extent_n = 3`. Pages 3 and 9 were freed: each
+    // header is a page-aligned freelist link whose bytes decode as
+    // `next = 10`. Page 9 is the geometric neighbour of page 10, page 3 the
+    // extent's last page.
+    link_page(&body, page, page * 2);
+    link_page(&body, page * 2, page * 10);
+    link_page(&body, page * 10, 0);
+    let link = (10u64 << 1) << 24;
+    for freed_page in [page * 3, page * 9] {
+        body.write_at(freed_page, &link.to_le_bytes()).unwrap();
+        let freed = rbitcoin_store::scripthash::unlink::read_page(&body, freed_page).unwrap();
+        assert_eq!(
+            rbitcoin_store::scripthash_pages::sh_page_next(&freed).unwrap(),
+            page * 10
+        );
+    }
+    assert_eq!(
+        predecessor(&body, page, 3, page * 10).unwrap(),
+        Some(page * 2),
+        "neither freed page may be taken as the predecessor"
+    );
+}
+
+#[test]
+fn predecessor_tail_cycle_is_corrupt() {
+    let page = SH_PAGE_SIZE as u64;
+    let dir = tmp();
+    let body = TableFile::create(dir.join("cycle.body"), TableKind::ScriptHash).unwrap();
+    body.set_logical_len(page * 12).unwrap();
+    let base = page;
+    link_page(&body, base, base + page);
+    link_page(&body, base + page, page * 10);
+    link_page(&body, page * 10, page * 11);
+    link_page(&body, page * 11, page * 10);
+    assert!(matches!(
+        predecessor(&body, base, 2, page * 5),
+        Err(StoreError::Corrupt(m)) if m.contains("loops")
+    ));
 }
 
 #[test]

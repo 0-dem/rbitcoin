@@ -14,7 +14,8 @@ use crate::file::{BatchSynced, WriteBatch, FILE_HEADER_LEN};
 use crate::scripthash_dirty::ShMarked;
 use crate::scripthash_layout::ShHeadValue;
 use crate::scripthash_pages::{
-    sh_page_entries_into, sh_page_extent_creates, sh_page_set_extent_creates,
+    sh_page_entries_into, sh_page_extent_creates, sh_page_set_extent_creates, SH_PAGE_DELTA_VER,
+    SH_PAGE_EXTENT_VER, SH_PAGE_OFF_VER,
 };
 use crate::step_proof::HeadsSynced;
 use rbitcoin_primitives::{le_u16, le_u64, Fk};
@@ -1157,7 +1158,7 @@ pub fn plan_extent_suffix(
         let page = read_page(body, off)?;
         let fks = page_fks(&page)?;
         if fks.is_empty() {
-            let Some(pred) = predecessor(body, base, off)? else {
+            let Some(pred) = predecessor(body, base, old_n, off)? else {
                 return if found.is_empty() {
                     Ok(SuffixPlan::Absent)
                 } else {
@@ -1219,7 +1220,7 @@ pub fn plan_extent_suffix(
                 found.len() as u64,
             );
         }
-        let Some(pred) = predecessor(body, base, off)? else {
+        let Some(pred) = predecessor(body, base, old_n, off)? else {
             return if found.is_empty() {
                 Ok(SuffixPlan::Absent)
             } else {
@@ -1243,7 +1244,7 @@ pub fn finish_dropped_page(
     dropped_pages: Vec<u64>,
     removed: u64,
 ) -> Result<SuffixPlan, StoreError> {
-    let Some(pred) = predecessor(body, base, off)? else {
+    let Some(pred) = predecessor(body, base, old_n, off)? else {
         return Ok(SuffixPlan::DropAll { removed });
     };
     let pred_page = read_page(body, pred)?;
@@ -1264,27 +1265,142 @@ pub fn finish_dropped_page(
     })
 }
 
+/// The page whose `next` names `page` in an extent list, or `None` when
+/// `page` is the first page or is not on the list.
+///
+/// `old_n` is the extent's page count from its last page. A page inside the
+/// extent is found by its geometric neighbour. A linked tail page hangs off
+/// the extent's last page, so the walk starts there, not at `base`, and
+/// costs the tail's length instead of the whole extent. When `extent_n` is
+/// inflated (a page glued after a linked tail) the tail is not reachable
+/// from that page, and the walk falls back to `base`.
+///
+/// The neighbour check and the walk from the extent's last page are both
+/// shortcuts, and either can land on a freed page. An inflated `extent_n`
+/// can outlive the page it names: a suffix unlink frees that page and keeps
+/// `extent_n`. Freeing writes an 8-byte freelist link over the page header,
+/// and the link reads back as a `next` that can name any page, `page`
+/// included. So a shortcut accepts only pages that pass [`live_page_fks`]
+/// with create ids rising into `page`; on anything else, or a miss, the walk
+/// from `base` decides, and its errors are returned. A false rejection costs
+/// that walk, never a wrong predecessor.
 #[doc(hidden)]
-pub fn predecessor(body: &TableFile, base: u64, page: u64) -> Result<Option<u64>, StoreError> {
-    if page >= base.saturating_add(SH_PAGE_SIZE as u64)
-        && (page - base).is_multiple_of(SH_PAGE_SIZE as u64)
-    {
-        let pred = page - SH_PAGE_SIZE as u64;
+pub fn predecessor(
+    body: &TableFile,
+    base: u64,
+    old_n: u32,
+    page: u64,
+) -> Result<Option<u64>, StoreError> {
+    let step = SH_PAGE_SIZE as u64;
+    if page >= base.saturating_add(step) && (page - base).is_multiple_of(step) {
+        let pred = page - step;
         if pred >= base {
             let prev = read_page(body, pred)?;
-            if sh_page_next(sh_page_as_array(&prev)?)? == page {
+            if sh_page_next(sh_page_as_array(&prev)?)? == page
+                && neighbour_links_live(body, &prev, page)
+            {
                 return Ok(Some(pred));
             }
         }
     }
-    let mut prev = None;
-    let mut cur = base;
-    if cur == 0 {
+    if base == 0 {
         return Ok(None);
     }
-    for _ in 0..100_000 {
+    if old_n > 1 {
+        let extent_last = base.saturating_add(u64::from(old_n - 1).saturating_mul(step));
+        if extent_last != page && extent_last.saturating_add(step) <= body.logical_len() {
+            if let Some(pred) = shortcut_walk_to(body, extent_last, page) {
+                return Ok(Some(pred));
+            }
+        }
+    }
+    Ok(walk_to(body, base, page)?.flatten())
+}
+
+/// The entries of a page that can sit on a live list: a current page
+/// version (`ver` 1 or 2) whose entries decode. `None` otherwise, as for a
+/// freed page: a page-aligned freelist link always puts 0 in `ver`.
+fn live_page_fks(bytes: &[u8; SH_PAGE_SIZE]) -> Option<Vec<Fk>> {
+    if !matches!(
+        bytes[SH_PAGE_OFF_VER],
+        SH_PAGE_DELTA_VER | SH_PAGE_EXTENT_VER
+    ) {
+        return None;
+    }
+    let mut fks = Vec::new();
+    sh_page_entries_into(bytes, &mut fks).ok()?;
+    Some(fks)
+}
+
+/// Whether the neighbour page `prev`, whose `next` names `page`, is a live
+/// list page whose create ids sit below `page`'s, as readers require.
+fn neighbour_links_live(body: &TableFile, prev: &[u8; SH_PAGE_SIZE], page: u64) -> bool {
+    let Some(prev_fks) = live_page_fks(prev) else {
+        return false;
+    };
+    let Ok(bytes) = read_page(body, page) else {
+        return false;
+    };
+    let mut page_fks = Vec::new();
+    if sh_page_entries_into(&bytes, &mut page_fks).is_err() {
+        return false;
+    }
+    match (prev_fks.last(), page_fks.first()) {
+        (Some(last), Some(first)) => last.0 < first.0,
+        _ => true,
+    }
+}
+
+/// The shortcut walk from an extent's last page: the page before `page`, or
+/// `None` to fall back to the walk from `base`. Every page on the path must
+/// pass [`live_page_fks`] and its create ids must rise past the previous
+/// page's. Anything else, an error, a loop or a miss returns `None`.
+fn shortcut_walk_to(body: &TableFile, from: u64, page: u64) -> Option<u64> {
+    let mut prev = None;
+    let mut prev_last_fk: Option<u64> = None;
+    let mut cur = from;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..super::SH_PAGE_CHAIN_MAX {
+        if !seen.insert(cur) {
+            return None;
+        }
+        let bytes = read_page(body, cur).ok()?;
+        let fks = live_page_fks(&bytes)?;
+        if let (Some(last), Some(first)) = (prev_last_fk, fks.first()) {
+            if first.0 <= last {
+                return None;
+            }
+        }
+        if let Some(last) = fks.last() {
+            prev_last_fk = Some(last.0);
+        }
         if cur == page {
-            return Ok(prev);
+            return prev;
+        }
+        let next = sh_page_next(sh_page_as_array(&bytes).ok()?).ok()?;
+        if next == 0 {
+            return None;
+        }
+        prev = Some(cur);
+        cur = next;
+    }
+    None
+}
+
+/// Follow `next` from `from` to `page`. `Some(prev)` when `page` is reached
+/// (`prev` is `None` when `page == from`), `None` when the list ends first.
+fn walk_to(body: &TableFile, from: u64, page: u64) -> Result<Option<Option<u64>>, StoreError> {
+    let mut prev = None;
+    let mut cur = from;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..super::SH_PAGE_CHAIN_MAX {
+        if cur == page {
+            return Ok(Some(prev));
+        }
+        if !seen.insert(cur) {
+            return Err(StoreError::Corrupt(
+                "scripthash extent predecessor walk loops",
+            ));
         }
         let page_bytes = read_page(body, cur)?;
         let next = sh_page_next(sh_page_as_array(&page_bytes)?)?;
