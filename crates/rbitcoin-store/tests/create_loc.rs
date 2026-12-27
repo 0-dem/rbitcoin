@@ -548,6 +548,23 @@ fn create_loc_v22_legacy_ovf_migration_and_order() {
     }
     assert_eq!(ovf_data_len(dir4.path()), 64);
 
+    // Rows already 16 B under a schema 22 header: only the header changes.
+    let wide = TempDir::labeled("create-ovf-v22-wide").unwrap();
+    let loc = CreateLoc::create(wide.path()).unwrap();
+    loc.append(&chain(&[300], &[56])).unwrap();
+    drop(loc);
+    let path = wide.path().join("create.loc.ovf");
+    let new = std::fs::read(&path).unwrap();
+    let mut old = new.clone();
+    old[4..6].copy_from_slice(&22u16.to_le_bytes());
+    std::fs::write(&path, &old).unwrap();
+    for _ in 0..2 {
+        let loc = CreateLoc::open(wide.path()).unwrap();
+        let g = loc.range_batch(&[Fk(1)]).unwrap()[0].unwrap();
+        assert_eq!((g.n_out, g.spent.1), (300, 300 * IDX_STRIDE));
+        assert!(std::fs::read(&path).unwrap() == new);
+    }
+
     for (label, rows) in [
         ("create-ovf-fk0", &[(0, 1, 1)][..]),
         ("create-ovf-order", &[(2, 1, 1), (1, 1, 1)][..]),

@@ -3689,19 +3689,26 @@ fn open_seals_unsealed_nontail_after_copied_roll() {
             "the open tail is not a file until shutdown"
         );
     }
+    let rows_found = |t: &TxTable| {
+        for i in [1u64, 100, 204, 205] {
+            let txid = txid_u64(i);
+            assert_eq!(t.probe_body_match_fk(&txid).unwrap(), Some(Fk(i)), "fk={i}");
+        }
+    };
     let t2 = TxTable::open_tiny(&copy).unwrap();
     assert!(
         t2.head.sealed_segment_count() >= 1,
         "open must rebuild keys and seal leftover nontail"
     );
-    for i in [1u64, 100, 204, 205] {
-        let txid = txid_u64(i);
-        assert_eq!(
-            t2.probe_body_match_fk(&txid).unwrap(),
-            Some(Fk(i)),
-            "fk={i}"
-        );
-    }
+    rows_found(&t2);
+    drop(t2);
+
+    // Creates start at 1. A segment said to start at 0 is a corrupt meta, and
+    // open rebuilds the head from Class A.
+    let bits = rbitcoin_store::segmented_head::read_meta(&copy).unwrap().0;
+    let from_zero = [(0, 5, 0, 0), (5, 2, 1, 0)];
+    rbitcoin_store::segmented_head::write_meta(&copy, bits, &from_zero).unwrap();
+    rows_found(&TxTable::open_tiny(&copy).expect("a corrupt meta rebuilds"));
 }
 
 /// Kill right after a roll, with the open cut landing in the new tail:

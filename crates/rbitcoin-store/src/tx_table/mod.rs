@@ -2289,19 +2289,12 @@ impl TxTable {
     }
 
     /// Seal unsealed non-tails from Class A (crash/restart). Keys are not retained.
+    /// Open has already dropped every segment past the creates it kept, so
+    /// `txid.body` holds each range here.
     #[doc(hidden)]
     pub fn seal_unsealed_nontail_from_body(&self) -> Result<(), StoreError> {
-        let n_body = self.count();
         for (file_id, first_fk, count) in self.head.unsealed_nontail_ranges() {
             if count == 0 {
-                continue;
-            }
-            let last_fk = first_fk.saturating_add(count).saturating_sub(1);
-            if first_fk == 0 || first_fk > n_body || last_fk > n_body {
-                rbitcoin_log::warn!(
-                    "store: skip unsealed fuse rebuild file_id={file_id} first={first_fk} \
-                     count={count} body={n_body}; head may lead truncated Class A"
-                );
                 continue;
             }
             let pairs = self.fuse_pairs_for_range(first_fk, count)?;

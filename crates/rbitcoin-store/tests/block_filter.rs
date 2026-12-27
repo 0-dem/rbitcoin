@@ -208,6 +208,20 @@ fn open_keeps_the_committed_prefix_after_torn_commits() {
     assert_eq!(t.next_height(), Height(3), "record 3 is torn");
     put_range(&t, 3, 4);
     assert_eq!(t.filter(Height(4)).unwrap().unwrap().0, vec![4u8; 7]);
+    drop(t);
+
+    // The idx stops inside slot 5, and no byte of body 5 landed.
+    let idx = BlockFilterTable::seg_dirs(&dir).idx_path(0);
+    set_file_hwm(&idx, HDR + 5 * SLOT + 7);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(5));
+    let named = u64::from_le_bytes(fs::read(&idx).unwrap()[8..16].try_into().unwrap());
+    assert_eq!(named, HDR + 5 * SLOT, "the part slot is cut");
+    put_range(&t, 5, 6);
+    drop(t);
+    let t = BlockFilterTable::open_or_create(&dir).unwrap();
+    assert_eq!(t.next_height(), Height(7));
+    assert_eq!(t.filter(Height(6)).unwrap().unwrap().0, vec![6u8; 9]);
 }
 
 /// Segment-rolling boundaries at `u32::MAX` (stays in open segment),
