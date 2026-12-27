@@ -69,6 +69,40 @@ fn a_cold_dir_in_use_by_another_node_is_busy() {
     lock_node_dirs(&config(&second)).expect("the first node stopped");
 }
 
+/// A filesystem that cannot lock (`ENOLCK` on some network mounts) is not
+/// another node. An `O_PATH` file is one that `flock` refuses with `EBADF`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lock_the_filesystem_refuses_is_not_a_running_node() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tmp();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(dir.path())
+        .unwrap();
+    let err = try_exclusive(&file).expect_err("no lock on O_PATH");
+    assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+    assert!(!is_lock_busy_io(&err));
+}
+
+/// `--datadir-cold` that links back to the datadir is the config error, not a
+/// second node.
+#[cfg(unix)]
+#[test]
+fn a_cold_dir_that_links_to_the_datadir_is_a_config_error() {
+    let (dir, links) = (tmp(), tmp());
+    let link = links.join("cold");
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    let mut cfg = NodeConfig::default().with_datadir(&dir).with_tiny_heads();
+    cfg.datadir.cold = Some(link);
+    let err = lock_node_dirs(&cfg).expect_err("one directory twice");
+    assert_eq!(
+        format!("{err}"),
+        "configuration error: datadir-cold must differ from datadir"
+    );
+}
+
 /// A duplicated fd shares the flock. Dropping the guard must release it,
 /// or the next launch in this process reports the datadir as busy.
 #[cfg(unix)]
