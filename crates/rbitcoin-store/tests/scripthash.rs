@@ -4103,7 +4103,7 @@ fn dirty_mark_ingest_sync_seed_and_stage_failure_contracts() {
     let h3 = t3.ovf_file().io_handle();
     rbitcoin_store::io_handle::arm_fail_pread_after(h3, 1, 1);
     let err3 = t3.put_create_batch_append(&[rec(sh3, 3, 0)]);
-    rbitcoin_store::io_handle::disarm_handle(h3);
+    rbitcoin_store::io_handle::disarm_thread();
     assert!(matches!(err3, Err(StoreError::Io { .. })), "{err3:?}");
     assert!(marker3.exists());
     t3.put_create_batch_append(&[rec(script_hash(&[0x64]), 1, 0)])

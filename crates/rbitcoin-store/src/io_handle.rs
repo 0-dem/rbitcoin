@@ -88,7 +88,7 @@ impl IoHandle {
             std::thread::sleep(d);
         }
         #[cfg(debug_assertions)]
-        if take_fail_pread(self) || take_fail_pread_len(buf.len()) {
+        if take_fail_pread(self) || take_fail_pread_after(self) || take_fail_pread_len(buf.len()) {
             return -disk_full_errno();
         }
         #[cfg(debug_assertions)]
@@ -278,7 +278,7 @@ struct FaultRule {
 
 /// Process-wide handle fault-injection table (debug builds only).
 ///
-/// Thread-scoped rules (`pread_len`, `dir_sync`) stay in `thread_local!` cells
+/// Thread-scoped rules (`pread_len`, `pread_after`, `dir_sync`) stay in `thread_local!` cells
 /// so they auto-reap on thread exit/panic and never defeat the `FAULT_COUNT`
 /// fast path for other threads.
 ///
@@ -292,6 +292,9 @@ static FAULT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 #[cfg(debug_assertions)]
 thread_local! {
     static THREAD_PREAD_LEN: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// `(handle, skip, remaining)` for [`arm_fail_pread_after`].
+    static THREAD_PREAD_AFTER: std::cell::Cell<Option<(IoHandle, u32, u32)>> =
+        const { std::cell::Cell::new(None) };
     /// `(skip, remaining)` for the calling thread's directory-sync arm.
     static THREAD_DIR_SYNC: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -360,7 +363,8 @@ fn take_fail_locked(rules: &mut Vec<FaultRule>, handle: IoHandle, op: FaultOp) -
     fire
 }
 
-/// Drop every fault rule armed on `handle` (all ops, including `fallocate`).
+/// Drop every process-wide fault rule armed on `handle` (all ops, including
+/// `fallocate`). [`arm_fail_pread_after`] needs [`disarm_thread`].
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn disarm_handle(handle: IoHandle) {
@@ -375,11 +379,13 @@ pub fn disarm_handle(handle: IoHandle) {
     }
 }
 
-/// Drop every fault rule armed on the calling thread (`pread_len` and `dir_sync`).
+/// Drop every fault rule armed on the calling thread (`pread_len`,
+/// `pread_after` and `dir_sync`).
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn disarm_thread() {
     THREAD_PREAD_LEN.with(|slot| slot.set((0, 0)));
+    THREAD_PREAD_AFTER.with(|slot| slot.set(None));
     THREAD_DIR_SYNC.with(|slot| slot.set((0, 0)));
 }
 
@@ -588,16 +594,32 @@ pub fn arm_short_preads_in_process() {
     SHORT_PREADS.store(true, std::sync::atomic::Ordering::Release);
 }
 
-/// Let `skip` preads on `handle` succeed, then fail the next `n`.
-/// Re-arming replaces any prior count or skip; `n == 0` disarms.
+/// Let `skip` preads this thread makes on `handle` succeed, then fail the
+/// next `n`. Preads on other threads neither count nor fail, and only
+/// [`disarm_thread`] on this thread drops the rule.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_fail_pread_after(handle: IoHandle, skip: u32, n: u32) {
-    arm_fail(handle, FaultOp::Pread, skip, n);
+    THREAD_PREAD_AFTER.with(|slot| slot.set(Some((handle, skip, n))));
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_pread_after(handle: IoHandle) -> bool {
+    THREAD_PREAD_AFTER.with(|slot| match slot.get() {
+        Some((h, skip, n)) if h == handle && skip > 0 => {
+            slot.set(Some((h, skip - 1, n)));
+            false
+        }
+        Some((h, 0, n)) if h == handle && n > 0 => {
+            slot.set(Some((h, 0, n - 1)));
+            true
+        }
+        _ => false,
+    })
 }
 
 /// Fail the next `n` preads on `handle` before any byte is returned. Passing
-/// `0` disarms the handle's pread rule (including any prior skip).
+/// `0` disarms this rule, not [`arm_fail_pread_after`].
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn arm_fail_preads(handle: IoHandle, n: u32) {
