@@ -2917,6 +2917,57 @@ async fn accept_pushes_a_subscribed_outpoint_it_creates_or_replaces() {
     );
 }
 
+/// A subscribe answered with an error leaves the subscriptions as they were:
+/// a new outpoint is not added, so nothing about it is pushed, and one the
+/// client already holds stays.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_failed_outpoint_subscribe_changes_no_subscription() {
+    let mut pad = pool_pad().await;
+    let funded = pad_funded_outpoint(&pad.q);
+    pad.mp.set_relay_enabled(true);
+    let op = json!([funded.txid.to_string(), 0]);
+    let fail_next_read = |q: &Query| {
+        set_outpoint_read_hook_for_test(q, OutpointReadStep::StatusStart, |_| {
+            Err("read failed".into())
+        });
+    };
+
+    fail_next_read(&pad.q);
+    let sub = pad
+        .call(1, "blockchain.outpoint.subscribe", op.clone())
+        .await;
+    assert_eq!(sub["error"]["message"], "read failed", "{sub}");
+    let spender = pad_spend(funded, 90_000);
+    pad.mp.admit(&spender).expect("accept spender");
+    let ping = pad.call(2, "server.ping", json!([])).await;
+    assert_eq!(ping["id"], 2, "pushed after a failed subscribe: {ping}");
+    let unsub = pad
+        .call(3, "blockchain.outpoint.unsubscribe", op.clone())
+        .await;
+    assert_eq!(unsub["result"], false, "{unsub}");
+
+    let sub = pad
+        .call(4, "blockchain.outpoint.subscribe", op.clone())
+        .await;
+    assert_eq!(
+        sub["result"]["spender_txhash"],
+        spender.compute_txid().to_string(),
+        "{sub}"
+    );
+    fail_next_read(&pad.q);
+    let again = pad.call(5, "blockchain.outpoint.subscribe", op).await;
+    assert_eq!(again["error"]["message"], "read failed", "{again}");
+    let replacement = pad_spend(funded, 85_000);
+    pad.mp.admit(&replacement).expect("accept replacement");
+    let push = pad.read().await;
+    assert_eq!(
+        push["params"][2]["spender_txhash"],
+        replacement.compute_txid().to_string(),
+        "{push}"
+    );
+}
+
 /// An expired tx takes its descendants along, and the subscribed scripthash
 /// and outpoints of both are pushed at once, without a new block.
 #[tokio::test]
@@ -4359,6 +4410,29 @@ async fn param_type_edges_and_subscribe_cap() {
         .await
         .unwrap();
 
+    // Over the cap, an outpoint is refused before its status is read: the
+    // armed failure is still there for the next read.
+    #[cfg(debug_assertions)]
+    {
+        let op = |n: u8| json!([format!("{n:02x}").repeat(32), 0]);
+        let held = electrum_tcp_call(&mut stream, "blockchain.outpoint.subscribe", op(1)).await;
+        assert_eq!(held.unwrap(), json!({}));
+        set_outpoint_read_hook_for_test(&q, OutpointReadStep::StatusStart, |_| {
+            Err("read failed".into())
+        });
+        for (method, want) in [
+            (
+                "blockchain.outpoint.subscribe",
+                "too many outpoint subscriptions (max 1)",
+            ),
+            ("blockchain.outpoint.get_status", "read failed"),
+        ] {
+            let err = electrum_tcp_call(&mut stream, method, op(2))
+                .await
+                .unwrap_err();
+            assert!(err.contains(want), "{method}: {err}");
+        }
+    }
     handle.shutdown().await;
 }
 

@@ -4427,21 +4427,23 @@ fn dispatch_method(
             outpoint_status(query, mempool, params).map(|s| s.to_json())
         }
         "blockchain.outpoint.subscribe" => {
-            let (txid, vout) = param_outpoint(params)?;
+            let op = param_outpoint(params)?;
+            let cap = config.max_scripthash_subs;
+            if !conn.outpoint_subs.contains_key(&op) && conn.outpoint_subs.len() >= cap {
+                return Err(format!("too many outpoint subscriptions (max {cap})"));
+            }
+            // Read before the status: a block that connects during the read
+            // is above this watermark, so its tip restatuses the outpoint.
+            let tip = query.tip_height().map(|h| h.0);
+            // A read that fails leaves the subscriptions as they were.
+            let status = outpoint_status(query, mempool, params)?;
             let first = conn.outpoint_subs.is_empty();
-            admit_outpoint_sub(
-                &mut conn.outpoint_subs,
-                txid,
-                vout,
-                config.max_scripthash_subs,
-            )?;
+            conn.outpoint_subs.insert(op, status.pool);
             // With other subscriptions, an unset watermark is a pending
             // restatus of all of them, not a fresh connection.
             if first {
-                conn.outpoint_tip = query.tip_height().map(|h| h.0);
+                conn.outpoint_tip = tip;
             }
-            let status = outpoint_status(query, mempool, params)?;
-            note_pool_status(&mut conn.outpoint_subs, (txid, vout), status.pool);
             Ok(status.to_json())
         }
         "blockchain.outpoint.unsubscribe" => {
@@ -4561,21 +4563,6 @@ pub fn protocol_ge_1_6(protocol: &str) -> bool {
         Some(v) => v.first() == Some(&1) && v.get(1).copied().unwrap_or(0) >= 6,
         None => false,
     }
-}
-
-#[doc(hidden)]
-pub fn admit_outpoint_sub(
-    subs: &mut HashMap<([u8; 32], u32), PoolOutpoint>,
-    txid: [u8; 32],
-    vout: u32,
-    cap: usize,
-) -> Result<(), String> {
-    let key = (txid, vout);
-    if !subs.contains_key(&key) && subs.len() >= cap {
-        return Err(format!("too many outpoint subscriptions (max {cap})"));
-    }
-    subs.entry(key).or_default();
-    Ok(())
 }
 
 #[doc(hidden)]
