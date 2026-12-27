@@ -1,5 +1,5 @@
 use crate::error::StoreError;
-use crate::file::{self, TableFile, FILE_HEADER_LEN};
+use crate::file::{self, Landed, TableFile, FILE_HEADER_LEN};
 use crate::hashhead::{initial_slots_for, HashHead, HeadScale};
 use crate::page_guard;
 use bitcoin_hashes::{sha256, Hash, HashEngine};
@@ -294,6 +294,17 @@ impl HeaderHead {
     }
 }
 
+/// Every header row written before the flush is durable. A Class C row that
+/// names a header takes this.
+#[derive(Debug)]
+pub struct HeadersSynced(());
+
+impl HeadersSynced {
+    fn new(_rows: Landed) -> Self {
+        Self(())
+    }
+}
+
 pub struct HeaderTable {
     pub body: TableFile,
     pub head: HeaderHead,
@@ -555,6 +566,14 @@ impl HeaderTable {
         stored.map(|(fk, _)| fk).ok_or(StoreError::NotFound)
     }
 
+    fn name_rows(
+        &self,
+        _rows: &page_guard::Appended,
+        entries: &[([u8; 32], Fk)],
+    ) -> Result<(), StoreError> {
+        self.head.insert_many(entries)
+    }
+
     /// Append one chunk of fresh rows to the body, then name them in the head.
     fn append_chunk(&self, fresh: &[(Fk, HeaderRecord)]) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
@@ -579,8 +598,8 @@ impl HeaderTable {
             // Store creation does not sync table headers. A flag over an
             // unsynced header would keep open from replacing the store as an
             // incomplete creation, so the header is durable first.
-            self.body.sync_data_only()?;
-            page_guard::arm_store_flag(dir, page_guard::HEADER_BODY_MARK)?;
+            let header = self.body.sync_data_only()?;
+            page_guard::arm_store_flag(&header, dir, page_guard::HEADER_BODY_MARK)?;
         }
         // Rows, sync, then length, sync: the head insert below never names
         // a row whose bytes and length are not durable.
@@ -591,11 +610,10 @@ impl HeaderTable {
             new_logical: new_len,
             length_wave: 0,
             length_order: 0,
-        }]);
-        appended?;
+        }])?;
         self.count
             .store(base.saturating_add(fresh.len() as u64), Ordering::Release);
-        if let Err(e) = self.head.insert_many(&head_entries) {
+        if let Err(e) = self.name_rows(&appended, &head_entries) {
             self.body.poison();
             return Err(e);
         }
@@ -711,13 +729,13 @@ impl HeaderTable {
         self.count.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn flush(&self) -> Result<(), StoreError> {
+    pub fn flush(&self) -> Result<HeadersSynced, StoreError> {
         let _g = self.put_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.body.flush()?;
+        let rows = self.body.flush_synced()?.landed();
         self.head.flush()?;
         #[cfg(debug_assertions)]
         flush_hold::wait();
-        Ok(())
+        Ok(HeadersSynced::new(rows))
     }
 
     pub fn flush_async(&self) -> Result<(), StoreError> {

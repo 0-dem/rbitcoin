@@ -133,6 +133,9 @@ pub struct LiveTx {
 /// Structural ops (slot grow, compact) and [`Mempool::flush`] persist immediately.
 pub const PERSIST_INTERVAL_MS: u64 = 5_000;
 
+/// `tx.body` was synced. The length that names its new records takes this.
+struct BodySynced(());
+
 /// Durable mempool under `dir` (`{datadir}/mempool`) — InRam buffers + file IO.
 pub struct Mempool {
     pub dir: PathBuf,
@@ -1288,15 +1291,29 @@ impl Mempool {
             old,
             &self.body[old as usize..logical as usize],
         )?;
-        self.body_file
-            .durable_sync_data()
-            .map_err(|e| MempoolError::io(body_path, e))?;
-        pwrite_from(&mut self.body_file, body_path, old, 8, &self.body[8..16])?;
-        self.body_file
-            .durable_sync_data()
-            .map_err(|e| MempoolError::io(body_path, e))?;
+        let records = self.sync_body(body_path)?;
+        self.write_body_len(&records, body_path, old)?;
+        self.sync_body(body_path)?;
         self.body_synced_len = logical;
         Ok(logical)
+    }
+
+    fn sync_body(&self, body_path: &Path) -> Result<BodySynced, MempoolError> {
+        self.body_file
+            .durable_sync_data()
+            .map(BodySynced)
+            .map_err(|e| MempoolError::io(body_path, e))
+    }
+
+    /// Write the RAM image's length into page 0. `_records` are the bytes it
+    /// adds.
+    fn write_body_len(
+        &mut self,
+        _records: &BodySynced,
+        body_path: &Path,
+        old: u64,
+    ) -> Result<(), MempoolError> {
+        pwrite_from(&mut self.body_file, body_path, old, 8, &self.body[8..16])
     }
 
     fn collect_slot_images(

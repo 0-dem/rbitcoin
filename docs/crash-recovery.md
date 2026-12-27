@@ -138,6 +138,29 @@ journals whole sectors instead
 ([psow](https://sqlite.org/psow.html),
 [atomic commit](https://www.sqlite.org/atomiccommit.html)).
 
+**The order is a type.** A write that names bytes needs a sync before it, and
+the compiler checks that. A sync of a table file returns `Synced`
+(`crates/rbitcoin-store/src/file/synced.rs`). Only the sync functions can make
+one, and the write that names the bytes takes it: an append's length, the
+scripthash free-list header, an undo record, a `txstat` overflow slot, a
+shard's pack mark, and a spend delta commit. A step that syncs several files
+returns its own proof, and the next step takes that: Class A and headers
+before the Class C barrier, the barrier before `tip_seal`, a spend delta
+commit before `spend_durable`. Leaving out the sync, or moving it below the
+write, does not compile.
+
+The type proves that a sync came first, not that it came after the bytes. A
+proof does not expire when the file is written again, so a sync moved above
+its last write still compiles. A few step proofs (`HeadsSynced`,
+`ClassCSynced`) are made by the function that ran the syncs, so the compiler
+checks the order of the steps and not the syncs inside them. The tests and
+the write probe below still check both. `set_logical_len`, `write_at`,
+`write_at_pwrite` and `write_alloc_header_no_links` take no proof: what they
+write may land before the bytes, under a mark, `scripthash.dirty`, or the
+`class_a.synced` floor, or it names no new bytes. Two marks have no sync to show, because they name
+state read from disk: the `tip_seal` open writes after its tip walk, and the
+`.packed` marks open adds for shards an older build finished.
+
 **The device the rules need.** Both rules describe an SSD that does two
 things: it keeps every write a completed flush acknowledged, and it writes
 each logical block whole or not at all when power fails. NVMe states the

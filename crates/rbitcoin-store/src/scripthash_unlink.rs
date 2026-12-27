@@ -7,8 +7,9 @@
 
 use super::{
     sh_page_as_array, sh_page_chunk_ranges, sh_page_extent, sh_page_next,
-    sh_page_pack_extent_last_fks, sh_page_pack_fks, write_alloc_header, AllocState, LocatedHome,
-    ScriptHashTable, StagedSlabs, StoreError, TableFile, SH_PAGE_SIZE, SH_PAGE_SLAB_CLASS,
+    sh_page_pack_extent_last_fks, sh_page_pack_fks, write_alloc_header,
+    write_alloc_header_no_links, AllocState, HeadsSynced, LocatedHome, ScriptHashTable, SlabRoom,
+    StagedSlabs, StoreError, Synced, TableFile, SH_PAGE_SIZE, SH_PAGE_SLAB_CLASS,
 };
 use crate::scripthash_layout::ShHeadValue;
 use crate::scripthash_pages::{
@@ -87,7 +88,7 @@ pub(super) struct PendingEmpty {
     removed: u64,
     /// Empty head is durable. A retry must not write it again, and a second
     /// defer of this key must not replace the page list.
-    head_synced: bool,
+    head_synced: Option<HeadsSynced>,
     /// Pages still to free. `None` means they have not been read yet.
     pages_left: Option<Vec<(u8, u64)>>,
     /// `live_count` already dropped `removed`. A header retry must not do it again.
@@ -314,19 +315,19 @@ impl ScriptHashTable {
 
     fn land_unlink_rewrites(&self, batch: &UnlinkBatch) -> Result<(), StoreError> {
         let groups = self.rewrite_body_groups(batch);
-        self.write_rewrite_groups(batch, &groups)?;
-        self.stage_unlink_heads(batch)?;
+        let slabs = self.write_rewrite_groups(batch, &groups)?;
+        self.stage_unlink_heads(&slabs, batch)?;
         let ingest_synced = batch
             .rewrites
             .iter()
             .any(|job| matches!(job.home, LocatedHome::Main | LocatedHome::Ingest));
-        self.sync_batch_homes(batch)?;
+        let heads = self.sync_batch_homes(batch)?;
         if ingest_synced {
             if let Some(head) = self.ingest.lock().unwrap().as_ref() {
                 head.drop_ahead()?;
             }
         }
-        self.free_rewrite_groups(batch, &groups)
+        self.free_rewrite_groups(&heads, batch, &groups)
     }
 
     fn rewrite_body_groups(&self, batch: &UnlinkBatch) -> Vec<(usize, Vec<usize>)> {
@@ -347,7 +348,8 @@ impl ScriptHashTable {
         &self,
         batch: &UnlinkBatch,
         groups: &[(usize, Vec<usize>)],
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<Synced<'_>>, StoreError> {
+        let mut landed = Vec::with_capacity(groups.len());
         for (_, jobs) in groups {
             let first = &batch.rewrites[jobs[0]];
             let body = self.body_for(&first.scripthash, super::KeyHome::from(first.home));
@@ -356,32 +358,39 @@ impl ScriptHashTable {
                 let alloc_mu = self.alloc_for(&first.scripthash, super::KeyHome::from(first.home));
                 super::publish_bump(body, &alloc_mu.lock().unwrap())?;
             }
-            if popped {
+            let slabs = if popped {
                 let alloc_mu = self.alloc_for(&first.scripthash, super::KeyHome::from(first.home));
                 let alloc = alloc_mu.lock().unwrap();
-                write_alloc_header(body, &alloc)?;
+                write_alloc_header_no_links(body, &alloc)?;
                 drop(alloc);
-                body.sync_data_only()?;
+                let header = body.sync_data_only()?;
                 for &i in jobs {
-                    batch.rewrites[i].staged.write_to(body)?;
+                    batch.rewrites[i]
+                        .staged
+                        .write_to(SlabRoom::Popped(&header))?;
                 }
-                body.sync_data_only()?;
+                body.sync_data_only()?
             } else {
                 for &i in jobs {
-                    batch.rewrites[i].staged.write_to(body)?;
+                    batch.rewrites[i].staged.write_to(SlabRoom::Fresh(body))?;
                 }
-                body.sync_data_only()?;
+                let slabs = body.sync_data_only()?;
                 let alloc_mu = self.alloc_for(&first.scripthash, super::KeyHome::from(first.home));
                 let alloc = alloc_mu.lock().unwrap();
-                write_alloc_header(body, &alloc)?;
+                write_alloc_header(&slabs, &alloc)?;
                 drop(alloc);
-                body.sync_data_only()?;
-            }
+                body.sync_data_only()?
+            };
+            landed.push(slabs);
         }
-        Ok(())
+        Ok(landed)
     }
 
-    fn stage_unlink_heads(&self, batch: &UnlinkBatch) -> Result<(), StoreError> {
+    fn stage_unlink_heads(
+        &self,
+        _slabs: &[Synced<'_>],
+        batch: &UnlinkBatch,
+    ) -> Result<(), StoreError> {
         let mut ingest_rows = Vec::new();
         for job in &batch.rewrites {
             match job.home {
@@ -410,6 +419,7 @@ impl ScriptHashTable {
 
     fn free_rewrite_groups(
         &self,
+        _heads: &HeadsSynced,
         batch: &UnlinkBatch,
         groups: &[(usize, Vec<usize>)],
     ) -> Result<(), StoreError> {
@@ -425,20 +435,19 @@ impl ScriptHashTable {
                     self.free_slab(body, &mut alloc, class, off)?;
                 }
                 if let Err(e) = self.free_if_paged(body, &mut alloc, &job.old) {
-                    if body.sync_data_only().is_ok() {
-                        let _ = write_alloc_header(body, &alloc);
+                    if let Ok(links) = body.sync_data_only() {
+                        let _ = write_alloc_header(&links, &alloc);
                     }
                     return Err(e);
                 }
             }
-            body.sync_data_only()?;
-            write_alloc_header(body, &alloc)?;
+            write_alloc_header(&body.sync_data_only()?, &alloc)?;
         }
         Ok(())
     }
 
     #[doc(hidden)]
-    pub fn sync_batch_homes(&self, batch: &UnlinkBatch) -> Result<(), StoreError> {
+    pub fn sync_batch_homes(&self, batch: &UnlinkBatch) -> Result<HeadsSynced, StoreError> {
         for si in &batch.main_shards {
             if let Some(slot) = self.sorted_main.get(*si) {
                 if let Some(h) = slot.read().unwrap().as_ref() {
@@ -467,7 +476,7 @@ impl ScriptHashTable {
                 l1.head.flush()?;
             }
         }
-        Ok(())
+        Ok(HeadsSynced(()))
     }
 
     fn defer_full_unlink(
@@ -483,7 +492,7 @@ impl ScriptHashTable {
         // new pages are never freed.
         if let Some(job) = q
             .iter_mut()
-            .find(|job| &job.scripthash == scripthash && !job.head_synced)
+            .find(|job| &job.scripthash == scripthash && job.head_synced.is_none())
         {
             job.home = home;
             job.old = old;
@@ -496,7 +505,7 @@ impl ScriptHashTable {
             home,
             old,
             removed,
-            head_synced: false,
+            head_synced: None,
             pages_left: None,
             live_applied: false,
         });
@@ -606,18 +615,21 @@ impl ScriptHashTable {
 
     fn land_one_empty(&self, job: &mut PendingEmpty) -> Result<(), StoreError> {
         let body = self.body_for(&job.scripthash, super::KeyHome::from(job.home));
-        if !job.head_synced {
-            self.unlink_write_home(&job.scripthash, job.home, &ShHeadValue::Empty)?;
-            self.sync_home(job.home, &job.scripthash)?;
-            job.head_synced = true;
-        }
+        let heads = match job.head_synced {
+            Some(heads) => heads,
+            None => {
+                self.unlink_write_home(&job.scripthash, job.home, &ShHeadValue::Empty)?;
+                *job.head_synced
+                    .insert(self.sync_home(job.home, &job.scripthash)?)
+            }
+        };
         let mut pages = job.pages_left.take().unwrap_or_default();
         let alloc_mu = self.alloc_for(&job.scripthash, super::KeyHome::from(job.home));
         let mut alloc = alloc_mu.lock().unwrap();
         let mut next = 0;
         while next < pages.len() {
             let (class, off) = pages[next];
-            if let Err(e) = self.free_deferred_page(body, &mut alloc, class, off) {
+            if let Err(e) = self.free_deferred_page(&heads, body, &mut alloc, class, off) {
                 job.pages_left = Some(pages.split_off(next));
                 return Err(e);
             }
@@ -628,8 +640,7 @@ impl ScriptHashTable {
             alloc.live_count = alloc.live_count.saturating_sub(job.removed);
             job.live_applied = true;
         }
-        body.sync_data_only()?;
-        write_alloc_header(body, &alloc)
+        write_alloc_header(&body.sync_data_only()?, &alloc)
     }
 
     /// Page offsets, read before any freelist write. A later free error
@@ -653,6 +664,7 @@ impl ScriptHashTable {
 
     fn free_deferred_page(
         &self,
+        _heads: &HeadsSynced,
         body: &TableFile,
         alloc: &mut AllocState,
         class: u8,
@@ -718,11 +730,14 @@ impl ScriptHashTable {
                 if boundary != old_last {
                     self.retire_head_page(body, &mut alloc, scripthash, home, old_last, &pack)?;
                 }
-                if let Some((off, bytes)) = prepared.extra {
-                    body.write_at(off, &bytes)?;
-                    body.sync_data_only()?;
-                }
-                self.commit_tail_page(
+                let extra = match prepared.extra {
+                    Some((off, bytes)) => {
+                        body.write_at(off, &bytes)?;
+                        Some(body.sync_data_only()?)
+                    }
+                    None => None,
+                };
+                let heads = self.commit_tail_page(
                     body,
                     &mut alloc,
                     scripthash,
@@ -733,16 +748,16 @@ impl ScriptHashTable {
                         new_head,
                         head_page: old_last,
                         removed,
+                        _extra: extra.as_ref(),
                     },
                 )?;
                 for off in drop_pages {
-                    self.free_slab(body, &mut alloc, SH_PAGE_SLAB_CLASS, off)?;
+                    self.free_unnamed(&heads, body, &mut alloc, SH_PAGE_SLAB_CLASS, off)?;
                 }
                 for (class, off) in gaps {
                     self.free_slab(body, &mut alloc, class, off)?;
                 }
-                body.sync_data_only()?;
-                write_alloc_header(body, &alloc)?;
+                write_alloc_header(&body.sync_data_only()?, &alloc)?;
                 drop(alloc);
                 Ok(true)
             }
@@ -758,19 +773,46 @@ impl ScriptHashTable {
         scripthash: &[u8; 32],
         home: LocatedHome,
         write: TailWrite<'_>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<HeadsSynced, StoreError> {
         body.write_at(write.target, write.bytes)?;
-        body.sync_data_only()?;
+        let tail = body.sync_data_only()?;
         note_readable(body, write.head_page);
-        if let Some(val) = write.new_head {
-            self.unlink_write_home(scripthash, home, &val)?;
-            self.sync_home(home, scripthash)?;
-            if let ShHeadValue::Extent { last_page } = val {
-                note_readable(body, last_page);
+        let heads = match write.new_head {
+            Some(val) => {
+                let heads = self.name_tail(&tail, scripthash, home, &val)?;
+                if let ShHeadValue::Extent { last_page } = val {
+                    note_readable(body, last_page);
+                }
+                heads
             }
-        }
+            // The durable head already names what stays.
+            None => HeadsSynced(()),
+        };
         alloc.live_count = alloc.live_count.saturating_sub(write.removed);
-        Ok(())
+        Ok(heads)
+    }
+
+    fn name_tail(
+        &self,
+        _tail: &Synced<'_>,
+        scripthash: &[u8; 32],
+        home: LocatedHome,
+        val: &ShHeadValue,
+    ) -> Result<HeadsSynced, StoreError> {
+        self.unlink_write_home(scripthash, home, val)?;
+        self.sync_home(home, scripthash)
+    }
+
+    /// Free a page no durable head names any more.
+    fn free_unnamed(
+        &self,
+        _heads: &HeadsSynced,
+        body: &TableFile,
+        alloc: &mut AllocState,
+        class: u8,
+        off: u64,
+    ) -> Result<(), StoreError> {
+        self.free_slab(body, alloc, class, off)
     }
 
     /// Publish a shorter extent on the page the head already names.
@@ -802,8 +844,10 @@ impl ScriptHashTable {
                 new_head: None,
                 head_page,
                 removed: 0,
+                _extra: None,
             },
         )
+        .map(drop)
     }
 
     #[doc(hidden)]
@@ -813,11 +857,11 @@ impl ScriptHashTable {
         alloc: &mut AllocState,
         rec: &UndoRec,
     ) -> Result<(), StoreError> {
-        restore_page(body, rec)?;
+        let target = restore_page(body, rec)?;
         if let Some(word) = &rec.word {
             self.restore_head_word(word)?;
         }
-        clear_undo_keep_image(body, alloc)?;
+        clear_undo_keep_image(&target, alloc)?;
         self.free_slab(body, alloc, SH_PAGE_SLAB_CLASS, rec.image)?;
         Ok(())
     }
@@ -833,8 +877,7 @@ impl ScriptHashTable {
         };
         let mut alloc = alloc_mu.lock().unwrap();
         self.rollback_undo(body, &mut alloc, &rec)?;
-        body.sync_data_only()?;
-        write_alloc_header(body, &alloc)?;
+        write_alloc_header(&body.sync_data_only()?, &alloc)?;
         body.sync_data_only()?;
         Ok(())
     }
@@ -962,7 +1005,11 @@ impl ScriptHashTable {
     }
 
     #[doc(hidden)]
-    pub fn sync_home(&self, home: LocatedHome, scripthash: &[u8; 32]) -> Result<(), StoreError> {
+    pub fn sync_home(
+        &self,
+        home: LocatedHome,
+        scripthash: &[u8; 32],
+    ) -> Result<HeadsSynced, StoreError> {
         match home {
             LocatedHome::Main => {
                 let si = self.shard_index(scripthash);
@@ -974,14 +1021,15 @@ impl ScriptHashTable {
                 if let Some(h) = self.ingest.lock().unwrap().as_ref() {
                     h.flush()?;
                 }
-                Ok(())
+                Ok(HeadsSynced(()))
             }
             LocatedHome::Ingest => {
                 let g = self.ingest.lock().unwrap();
                 let Some(h) = g.as_ref() else {
                     return Err(StoreError::Corrupt("scripthash: ingest missing"));
                 };
-                h.flush()
+                h.flush()?;
+                Ok(HeadsSynced(()))
             }
             LocatedHome::SealedOvf => {
                 for h in self.sealed_ovf.lock().unwrap().iter() {
@@ -990,7 +1038,7 @@ impl ScriptHashTable {
                 if let Some(l1) = self.ovf_l1.lock().unwrap().as_ref() {
                     l1.head.flush()?;
                 }
-                Ok(())
+                Ok(HeadsSynced(()))
             }
         }
     }
@@ -1020,6 +1068,8 @@ pub struct TailWrite<'a> {
     /// Page the head names while `target` is written.
     pub head_page: u64,
     pub removed: u64,
+    /// The page `bytes` links to, when this write adds one.
+    pub _extra: Option<&'a Synced<'a>>,
 }
 
 #[doc(hidden)]
@@ -1288,27 +1338,27 @@ pub fn arm_undo(
     body.write_at(image, &old_page)?;
     // The image and the header are different blocks. Publish SHUN only after
     // the image is durable, or recovery copies an unwritten page onto the tail.
-    body.sync_data_only()?;
+    let image_synced = body.sync_data_only()?;
     let rec = UndoRec {
         target,
         image,
         word,
     };
-    persist_undo(body, alloc, Some(&rec))?;
+    persist_undo(body, alloc, Some((&rec, &image_synced)))?;
     body.sync_data_only()?;
     Ok(rec)
 }
 
 #[doc(hidden)]
-pub fn restore_page(body: &TableFile, rec: &UndoRec) -> Result<(), StoreError> {
+pub fn restore_page<'f>(body: &'f TableFile, rec: &UndoRec) -> Result<Synced<'f>, StoreError> {
     let image = read_page(body, rec.image)?;
     body.write_at(rec.target, &image)?;
-    body.sync_data_only()?;
-    Ok(())
+    body.sync_data_only()
 }
 
 #[doc(hidden)]
-pub fn clear_undo_keep_image(body: &TableFile, alloc: &AllocState) -> Result<(), StoreError> {
+pub fn clear_undo_keep_image(restored: &Synced<'_>, alloc: &AllocState) -> Result<(), StoreError> {
+    let body = restored.file();
     persist_undo(body, alloc, None)?;
     body.sync_data_only()?;
     Ok(())
@@ -1349,11 +1399,11 @@ pub fn note_readable(body: &TableFile, last_page: u64) {
 pub fn persist_undo(
     body: &TableFile,
     alloc: &AllocState,
-    undo: Option<&UndoRec>,
+    undo: Option<(&UndoRec, &Synced<'_>)>,
 ) -> Result<(), StoreError> {
     let mut buf = vec![0u8; UNDO_AT + UNDO_LEN];
     fill_alloc_prefix(&mut buf, alloc);
-    if let Some(rec) = undo {
+    if let Some((rec, _image)) = undo {
         encode_undo(&mut buf[UNDO_AT..], rec)?;
     }
     body.write_at(crate::file::FILE_HEADER_LEN as u64, &buf)

@@ -1,4 +1,6 @@
-use crate::chain::{flush_class_c_tables, ConfirmedTable, HeaderTxsTable, StrongTxTable};
+use crate::chain::{
+    flush_class_c_appended, flush_class_c_tables, ConfirmedTable, HeaderTxsTable, StrongTxTable,
+};
 use crate::error::StoreError;
 use crate::hashhead::{HeadOpenOpts, HeadScale};
 use crate::header_table::{HeaderRecord, HeaderTable};
@@ -7,6 +9,7 @@ use crate::point_table::{self, PointRecord};
 use crate::scripthash::ScriptHashTable;
 use crate::spender_table::SpenderTable;
 use crate::tx_table::{InputRecord, OutputRecord, TxRecord, TxTable};
+use crate::tx_table::{SpendCommitted, SpendRowsSynced};
 use crate::txid_body::{chunk_ranges, READ_FKS};
 use rbitcoin_primitives::{
     schema_file_openable, DisjointBits, Fk, Height, SCHEMA_VERSION, STORE_MAGIC,
@@ -1182,10 +1185,14 @@ impl Store {
     ///
     pub fn flush_header_archive(&self) -> Result<(), StoreError> {
         // A durable body association must name durable creates.
-        self.txs.sync_class_a_data()?;
-        self.headers.flush()?;
+        let creates = self.txs.sync_class_a_data()?;
+        let headers = self.headers.flush()?;
         let _write = self.header_txs.write_guard();
-        flush_class_c_tables(&[&self.header_txs.first, &self.header_txs.count])?;
+        flush_class_c_appended(
+            &creates,
+            &headers,
+            &[&self.header_txs.first, &self.header_txs.count],
+        )?;
         Ok(())
     }
 
@@ -2506,15 +2513,19 @@ impl Store {
         // Tip-as-commit: never flush confirmed here.
         // Class A first: no Class C row on disk names a create the device
         // does not hold, so open may truncate any Class A tail it finds.
-        self.txs.sync_class_a_data()?;
+        let creates = self.txs.sync_class_a_data()?;
         // Headers first so conf tip cannot reference a non-durable header_fk.
-        self.headers.flush()?;
+        let headers = self.headers.flush()?;
         let _write = self.header_txs.write_guard();
-        flush_class_c_tables(&[
-            &self.strong_tx.table,
-            &self.header_txs.first,
-            &self.header_txs.count,
-        ])?;
+        flush_class_c_appended(
+            &creates,
+            &headers,
+            &[
+                &self.strong_tx.table,
+                &self.header_txs.first,
+                &self.header_txs.count,
+            ],
+        )?;
         Ok(())
     }
 
@@ -2551,8 +2562,9 @@ impl Store {
             .load(std::sync::atomic::Ordering::Acquire);
         // The checkpoint syncs spenders and Class A after its freeze, before
         // the commit names a spender; the marker below names no later create.
-        self.publish_open_spend_pages(Some(tip), |meta| self.spend_slot_still_live(meta))?;
-        self.store_spend_marker(tip, tip, gen)?;
+        let spends =
+            self.publish_open_spend_pages(Some(tip), |meta| self.spend_slot_still_live(meta))?;
+        self.store_spend_marker(&spends, tip, gen)?;
         Ok(t.elapsed().as_nanos() as u64)
     }
 
@@ -2564,11 +2576,10 @@ impl Store {
     /// The marker write does not read the spend delta. The disconnect
     /// lowers the newest ring tip on its own, after it releases the utxo
     /// view.
-    #[doc(hidden)]
-    pub fn store_spend_marker(
+    fn store_spend_marker(
         &self,
-        annotated: u32,
-        durable: u32,
+        _spends: &SpendCommitted,
+        through: u32,
         gen: u64,
     ) -> Result<(), StoreError> {
         use std::sync::atomic::Ordering;
@@ -2577,8 +2588,8 @@ impl Store {
             return Ok(());
         }
         let tip = self.confirmed.tip_height().map(|h| h.0).unwrap_or(0);
-        crate::spend_durable::SpendDurable::new(annotated.min(tip), durable.min(tip))
-            .store(self.path())
+        let through = through.min(tip);
+        crate::spend_durable::SpendDurable::new(through, through).store(self.path())
     }
 
     /// Record the confirmed height whose annotations have been written.
@@ -2675,7 +2686,7 @@ impl Store {
         &self,
         seal_limit: Option<u32>,
         keep: impl FnMut(&[u8; 8]) -> Result<bool, StoreError>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<SpendCommitted, StoreError> {
         let publish = &self.utxo_publish;
         let view = &self.utxo_view;
         let confirmed = &self.confirmed;
@@ -2744,10 +2755,10 @@ impl Store {
                 // Every spender a frozen note names was appended before the
                 // freeze, so the flush's sampled end covers it. Its nodes and
                 // then that length are synced before the commit names them.
-                spenders.flush()?;
+                let nodes = spenders.flush()?;
                 let named = txs.settled_count();
-                txs.sync_class_a_named(named)?;
-                Ok(())
+                let creates = txs.sync_class_a_named(named)?;
+                Ok(SpendRowsSynced::new(&nodes, &creates))
             },
             durable,
         )
@@ -2875,7 +2886,8 @@ impl Store {
         use std::sync::atomic::Ordering;
         // The checkpoint syncs spenders and Class A after its freeze, before
         // the commit names a spender; the marker below names no later create.
-        self.publish_open_spend_pages(seal_limit, |meta| self.spend_slot_still_live(meta))?;
+        let spends =
+            self.publish_open_spend_pages(seal_limit, |meta| self.spend_slot_still_live(meta))?;
         during_sync(self);
         if self.spend_reorg_gen.load(Ordering::Acquire) != gen {
             return Ok(());
@@ -2893,7 +2905,7 @@ impl Store {
             },
             _ => height,
         };
-        self.store_spend_marker(height, height, gen)?;
+        self.store_spend_marker(&spends, height, gen)?;
         Ok(())
     }
 
@@ -2981,20 +2993,24 @@ impl Store {
     /// The tip this call sealed, `None` for an empty chain. After a failed
     /// Class A write or sync, the latch fails this call.
     pub fn flush_class_c_tip(&self) -> Result<Option<Height>, StoreError> {
-        self.txs.sync_class_a_data()?;
-        self.headers.flush()?;
+        let creates = self.txs.sync_class_a_data()?;
+        let headers = self.headers.flush()?;
         // One mark for the four Class C files, then tip_seal. Confirmed is
         // last in the persist order so a kill cannot advance tip first.
-        {
+        let barrier = {
             let _write = self.header_txs.write_guard();
-            flush_class_c_tables(&[
-                &self.strong_tx.table,
-                &self.header_txs.first,
-                &self.header_txs.count,
-                &self.confirmed.arr,
-            ])?;
-        }
-        self.publish_tip_seal()?;
+            flush_class_c_appended(
+                &creates,
+                &headers,
+                &[
+                    &self.strong_tx.table,
+                    &self.header_txs.first,
+                    &self.header_txs.count,
+                    &self.confirmed.arr,
+                ],
+            )?
+        };
+        self.publish_tip_seal(&barrier)?;
         Ok(self.confirmed.tip_height())
     }
 
@@ -3017,8 +3033,8 @@ impl Store {
     /// Used by **disconnect** after RAM truncate so tip shrink is durable **before**
     /// unstrong. Do not use for connect (would tip-first).
     pub fn flush_confirmed_only(&self) -> Result<(), StoreError> {
-        flush_class_c_tables(&[&self.confirmed.arr])?;
-        self.publish_tip_seal()?;
+        let shrunk = flush_class_c_tables(&[&self.confirmed.arr])?;
+        self.publish_tip_seal(&shrunk)?;
         Ok(())
     }
 
@@ -3079,7 +3095,7 @@ impl Store {
         step("scripthash", self.scripthash.flush_for_close());
         let headers = self.headers.flush();
         let headers_synced = headers.is_ok();
-        step("headers", headers);
+        step("headers", headers.map(drop));
         if seal_tip && headers_synced {
             step("tip seal", self.flush_class_c_tip().map(|_| ()));
         } else {

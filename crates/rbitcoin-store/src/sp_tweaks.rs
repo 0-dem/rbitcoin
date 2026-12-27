@@ -583,7 +583,7 @@ impl SpTweaksTable {
         let staged = self.stage_blocks(items)?;
         let result = {
             let writes = staged.appends();
-            page_guard::commit_appends(&writes)
+            page_guard::commit_appends(&writes).map(drop)
         };
         if result.is_ok() {
             staged.committed();

@@ -366,8 +366,7 @@ impl ScriptHashHead {
         tmp.ensure_capacity(need)?;
         tmp.write_uncommitted(footer_off, &footer)?;
         // Sync the footer before publishing the length that names it (`LEN_AFTER_SYNC`).
-        tmp.sync_data_only()?;
-        tmp.set_logical_len(need)?;
+        tmp.sync_data_only()?.publish_len_at(need)?;
         tmp.flush()?;
         drop(tmp);
 
@@ -876,7 +875,7 @@ impl ScriptHashHead {
     /// Sync rewritten slots without the header. A slot table never changes
     /// length, and the header page may sit outside a live mark's pages.
     pub fn sync_slots(&self) -> Result<(), StoreError> {
-        self.file.sync_data_only()
+        self.file.sync_data_only().map(drop)
     }
 
     pub fn flush_async(&self) -> Result<(), StoreError> {

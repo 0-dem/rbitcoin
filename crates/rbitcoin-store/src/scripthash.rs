@@ -5,7 +5,7 @@
 //! query.
 
 use crate::error::StoreError;
-use crate::file::{GrowPolicy, TableFile, FILE_HEADER_LEN};
+use crate::file::{GrowPolicy, Synced, TableFile, FILE_HEADER_LEN};
 use crate::fuse8_filter::SealedFuse8;
 use crate::hashhead::{sh_main_shard_count, HeadScale};
 use crate::io_backend::ReadIoBackend;
@@ -582,8 +582,11 @@ impl StagedSlabs {
         self.frees.push((class, off));
     }
 
-    #[doc(hidden)]
-    pub fn write_to(&self, body: &TableFile) -> Result<(), StoreError> {
+    fn write_to(&self, room: SlabRoom<'_>) -> Result<(), StoreError> {
+        let body = match room {
+            SlabRoom::Fresh(body) => body,
+            SlabRoom::Popped(header) => header.file(),
+        };
         let mut at = 0usize;
         for &(off, len) in &self.writes {
             body.write_at(off, &self.bytes[at..at + len])?;
@@ -591,6 +594,15 @@ impl StagedSlabs {
         }
         Ok(())
     }
+}
+
+/// Where a batch's slabs go.
+enum SlabRoom<'a> {
+    /// Past the durable bump. No durable free list names these offsets.
+    Fresh(&'a TableFile),
+    /// Offsets popped from the free list. The synced header no longer names
+    /// them, so a crash cannot follow a link that is now a payload.
+    Popped(&'a Synced<'a>),
 }
 
 /// One body's share of an ingest batch.
@@ -851,8 +863,7 @@ pub fn init_empty_body(body: &TableFile) -> Result<AllocState, StoreError> {
     // over a page with no SHAL; open reads a bare header as this empty body.
     body.write_uncommitted(FILE_HEADER_LEN as u64, &alloc_header_bytes(&state))?;
     body.ensure_capacity(payload0)?;
-    body.sync_data_only()?;
-    body.set_logical_len(payload0)?;
+    body.sync_data_only()?.publish_len_at(payload0)?;
     body.flush()?;
     Ok(state)
 }
@@ -949,8 +960,10 @@ pub fn shard_pack_mark_path(base: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-#[doc(hidden)]
-pub fn write_shard_pack_mark(base: &Path) -> Result<(), StoreError> {
+/// Open trusts the shard's chains from here on.
+/// [`ScriptHashTable::note_shard_packed`] asks for the body sync. The legacy
+/// migration has none to show: those shards were complete before this process.
+fn write_shard_pack_mark(base: &Path) -> Result<(), StoreError> {
     crate::file::write_synced_tmp_rename(&shard_pack_mark_path(base), &[1u8])
 }
 
@@ -1758,37 +1771,44 @@ impl ScriptHashTable {
     pub fn persist_all_allocs(&self) -> Result<(), StoreError> {
         for (i, body) in self.bodies.iter().enumerate() {
             let g = self.allocs[i].lock().unwrap();
-            write_alloc_header(body, &g)?;
+            write_alloc_header_no_links(body, &g)?;
         }
         if let (Some(ovf), Some(oa)) = (&self.ovf_body, &self.ovf_alloc) {
             let g = oa.lock().unwrap();
-            write_alloc_header(ovf, &g)?;
+            write_alloc_header_no_links(ovf, &g)?;
         }
         Ok(())
     }
 
-    fn sync_bodies_for(&self, keys: &[([u8; 32], ShHeadValue, KeyHome)]) -> Result<(), StoreError> {
+    fn sync_bodies_for(
+        &self,
+        keys: &[([u8; 32], ShHeadValue, KeyHome)],
+    ) -> Result<Vec<Synced<'_>>, StoreError> {
         let mut seen = BTreeSet::new();
+        let mut synced = Vec::new();
         for (key, _, kh) in keys {
             let body = self.body_for(key, *kh);
             if seen.insert(body.path().to_path_buf()) {
-                body.sync_data_only()?;
+                synced.push(body.sync_data_only()?);
             }
         }
-        Ok(())
+        Ok(synced)
     }
 
+    /// `synced` is [`Self::sync_bodies_for`] over the same `keys`.
     fn write_alloc_headers_for(
         &self,
+        synced: &[Synced<'_>],
         keys: &[([u8; 32], ShHeadValue, KeyHome)],
     ) -> Result<(), StoreError> {
         let mut seen = BTreeSet::new();
         for (key, _, kh) in keys {
             let body = self.body_for(key, *kh);
             if seen.insert(body.path().to_path_buf()) {
+                let synced = body_proof(synced, body)?;
                 let alloc_mu = self.alloc_for(key, *kh);
                 let alloc = alloc_mu.lock().unwrap();
-                write_alloc_header(body, &alloc)?;
+                write_alloc_header(synced, &alloc)?;
             }
         }
         Ok(())
@@ -2159,12 +2179,12 @@ impl ScriptHashTable {
         for (i, body) in self.bodies.iter().enumerate() {
             let mut alloc = self.allocs[i].lock().unwrap();
             alloc.live_count = 0;
-            write_alloc_header(body, &alloc)?;
+            write_alloc_header_no_links(body, &alloc)?;
         }
         if let (Some(ovf), Some(oa)) = (&self.ovf_body, &self.ovf_alloc) {
             let mut alloc = oa.lock().unwrap();
             alloc.live_count = 0;
-            write_alloc_header(ovf, &alloc)?;
+            write_alloc_header_no_links(ovf, &alloc)?;
         }
         Ok(())
     }
@@ -2649,18 +2669,24 @@ impl ScriptHashTable {
             publish_bump(stage.body, &stage.alloc.lock().unwrap())?;
         }
         for stage in batch.stages.values().filter(|s| !s.popped) {
-            stage.slabs.write_to(stage.body)?;
+            stage.slabs.write_to(SlabRoom::Fresh(stage.body))?;
         }
-        self.sync_bodies_for(&batch.head_final)?;
-        self.write_alloc_headers_for(&batch.head_final)?;
-        self.sync_bodies_for(&batch.head_final)?;
-        for stage in batch.stages.values().filter(|s| s.popped) {
-            stage.slabs.write_to(stage.body)?;
-            stage.body.sync_data_only()?;
-        }
-        self.apply_head_upserts(&batch.head_final, flush_each)?;
-        self.sync_upserted_heads(&batch.head_final)?;
-        self.free_replaced_slabs(&batch.stages)
+        let slabs = self.sync_bodies_for(&batch.head_final)?;
+        self.write_alloc_headers_for(&slabs, &batch.head_final)?;
+        let headers = self.sync_bodies_for(&batch.head_final)?;
+        let popped = batch
+            .stages
+            .values()
+            .filter(|s| s.popped)
+            .map(|stage| {
+                let header = body_proof(&headers, stage.body)?;
+                stage.slabs.write_to(SlabRoom::Popped(header))?;
+                stage.body.sync_data_only()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.apply_head_upserts(&headers, &popped, &batch.head_final, flush_each)?;
+        let heads = self.sync_upserted_heads(&batch.head_final)?;
+        self.free_replaced_slabs(&heads, &batch.stages)
     }
 
     /// Sync main and sealed heads this commit updated in place. Ingest heads
@@ -2673,7 +2699,7 @@ impl ScriptHashTable {
     fn sync_upserted_heads(
         &self,
         upserts: &[([u8; 32], ShHeadValue, KeyHome)],
-    ) -> Result<(), StoreError> {
+    ) -> Result<HeadsSynced, StoreError> {
         let mut shards = Vec::new();
         let mut sealed = false;
         for (key, _, home) in upserts {
@@ -2698,7 +2724,7 @@ impl ScriptHashTable {
         if sealed {
             self.sync_sealed_upserts(upserts)?;
         }
-        Ok(())
+        Ok(HeadsSynced(()))
     }
 
     /// Fsync the sealed files this commit wrote. The lock stays across the
@@ -2759,6 +2785,7 @@ impl ScriptHashTable {
     /// the previous header (the slab leaks) or the new one.
     fn free_replaced_slabs(
         &self,
+        _heads: &HeadsSynced,
         stages: &BTreeMap<usize, BodyStage<'_>>,
     ) -> Result<(), StoreError> {
         for stage in stages
@@ -2769,8 +2796,7 @@ impl ScriptHashTable {
             for &(class, off) in stage.slabs.frees.iter().chain(&stage.slabs.gaps) {
                 self.free_slab(stage.body, &mut alloc, class, off)?;
             }
-            stage.body.sync_data_only()?;
-            write_alloc_header(stage.body, &alloc)?;
+            write_alloc_header(&stage.body.sync_data_only()?, &alloc)?;
             stage.body.sync_data_only()?;
         }
         Ok(())
@@ -2785,9 +2811,10 @@ impl ScriptHashTable {
     /// - **Absent** + unsealed + main accepts → try main with new slots; remainder after full
     ///
     /// Overflow is mono segment stack: no_rehash only; NeedSlot → seal+roll.
-    #[doc(hidden)]
-    pub fn apply_head_upserts(
+    fn apply_head_upserts(
         &self,
+        _slabs: &[Synced<'_>],
+        _popped: &[Synced<'_>],
         upserts: &[([u8; 32], ShHeadValue, KeyHome)],
         _flush_each: bool,
     ) -> Result<(), StoreError> {
@@ -3841,7 +3868,7 @@ impl ScriptHashTable {
         let body = self.shard_body(shard);
         let mut g = self.shard_alloc(shard).lock().unwrap();
         g.live_count = n;
-        write_alloc_header(body, &g)
+        write_alloc_header_no_links(body, &g)
     }
 
     /// Seal the already-written shard body and install `scripthash.head/NN`.
@@ -3869,7 +3896,7 @@ impl ScriptHashTable {
         if bump > body.logical_len() {
             body.set_logical_len(bump)?;
         }
-        body.flush()?;
+        let body = body.flush_synced()?;
         {
             // An append sees the shard as it was, or served with no row left
             // to hide it.
@@ -3878,7 +3905,7 @@ impl ScriptHashTable {
             self.covered_drops.fetch_add(1, Ordering::AcqRel);
             served?;
         }
-        self.note_shard_packed(shard)?;
+        self.note_shard_packed(&body, shard)?;
         Ok(bump)
     }
 
@@ -3906,8 +3933,8 @@ impl ScriptHashTable {
     fn move_shard_alloc(&self, shard: usize, state: AllocState) -> Result<(), StoreError> {
         let body = self.shard_body(shard);
         let mut alloc = self.shard_alloc(shard).lock().unwrap();
-        if let Err(e) = write_alloc_header(body, &state).and_then(|()| body.flush()) {
-            let _ = write_alloc_header(body, &alloc);
+        if let Err(e) = write_alloc_header_no_links(body, &state).and_then(|()| body.flush()) {
+            let _ = write_alloc_header_no_links(body, &alloc);
             return Err(e);
         }
         *alloc = state;
@@ -3975,8 +4002,7 @@ impl ScriptHashTable {
         ingest.sync_and_drop_ahead()
     }
 
-    #[doc(hidden)]
-    pub fn note_shard_packed(&self, shard: usize) -> Result<(), StoreError> {
+    fn note_shard_packed(&self, _body: &Synced<'_>, shard: usize) -> Result<(), StoreError> {
         let path = sorted_main_shard_path(&self.store_dir, shard, self.n_shards);
         write_shard_pack_mark(&path)?;
         if let Some(b) = self.pack_marked.get(shard) {
@@ -4526,8 +4552,37 @@ impl<'a> ScriptHashBulkSession<'a> {
     }
 }
 
+/// The proof `synced` holds for `body`.
+fn body_proof<'a, 'f>(
+    synced: &'a [Synced<'f>],
+    body: &TableFile,
+) -> Result<&'a Synced<'f>, StoreError> {
+    synced
+        .iter()
+        .find(|s| std::ptr::eq(s.file(), body))
+        .ok_or(StoreError::Corrupt(
+            "invariant: scripthash body was not synced",
+        ))
+}
+
+/// Every head word a commit wrote is durable. A slab the old word named may
+/// go on the free list.
+#[derive(Clone, Copy, Debug)]
+pub struct HeadsSynced(());
+
+/// Write the allocator header. Its free list names slabs whose link words
+/// `links` made durable: a header that lands first sends the next open down
+/// a list the body does not hold.
 #[doc(hidden)]
-pub fn write_alloc_header(body: &TableFile, state: &AllocState) -> Result<(), StoreError> {
+pub fn write_alloc_header(links: &Synced<'_>, state: &AllocState) -> Result<(), StoreError> {
+    write_alloc_header_no_links(links.file(), state)
+}
+
+/// [`write_alloc_header`] when `state` links no slab since the last body
+/// sync: slabs left the free list, only counts moved, or the marked commit
+/// around this one syncs the header and the body together.
+#[doc(hidden)]
+pub fn write_alloc_header_no_links(body: &TableFile, state: &AllocState) -> Result<(), StoreError> {
     body.write_at(FILE_HEADER_LEN as u64, &alloc_header_bytes(state))
 }
 

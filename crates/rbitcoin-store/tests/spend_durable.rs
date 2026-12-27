@@ -256,8 +256,7 @@ fn empty_checkpoint_does_not_seal_a_pending_height() {
         .unwrap();
     s.note_spend_annotate_pending(6);
     s.checkpoint_spend_through(7).unwrap();
-    let gen = s.spend_reorg_generation();
-    s.store_spend_marker(7, 7, gen).unwrap();
+    SpendDurable::new(7, 7).store(s.path()).unwrap();
     assert_eq!(
         s.spend_replay_floor(7),
         5,
@@ -389,8 +388,7 @@ fn freeze_reads_a_pending_annotate_noted_as_it_starts() {
         .unwrap();
     rbitcoin_store::store::note_pending_at_next_spend_freeze(6);
     s.checkpoint_spend_through(7).unwrap();
-    let gen = s.spend_reorg_generation();
-    s.store_spend_marker(7, 7, gen).unwrap();
+    SpendDurable::new(7, 7).store(s.path()).unwrap();
     assert_eq!(
         s.spend_replay_floor(7),
         5,

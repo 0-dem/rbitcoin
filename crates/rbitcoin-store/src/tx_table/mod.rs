@@ -696,6 +696,50 @@ pub fn read_spend_peek_chunk(
     Ok(io)
 }
 
+/// Class A was synced. A mark that names creates takes this.
+#[derive(Debug)]
+pub struct ClassASynced {
+    through: u64,
+}
+
+impl ClassASynced {
+    fn new(_stems: &[crate::file::Synced<'_>], through: u64) -> Self {
+        Self { through }
+    }
+
+    /// Highest create the caller of [`TxTable::sync_class_a_named`] named.
+    pub fn through(&self) -> u64 {
+        self.through
+    }
+
+    /// Publish `class_a.synced`.
+    fn store(&self, dir: &Path) -> Result<(), StoreError> {
+        crate::file::write_synced_tmp_rename(
+            &dir.join(CLASS_A_SYNCED_NAME),
+            &self.through.to_le_bytes(),
+        )
+    }
+}
+
+/// The spender nodes and the creates a spend commit names are durable.
+pub(crate) struct SpendRowsSynced(());
+
+impl SpendRowsSynced {
+    pub(crate) fn new(_nodes: &crate::file::Synced<'_>, _creates: &ClassASynced) -> Self {
+        Self(())
+    }
+}
+
+/// A spend delta commit landed over [`SpendRowsSynced`] rows. The
+/// `spend_durable` marker takes this.
+pub(crate) struct SpendCommitted(());
+
+impl SpendCommitted {
+    fn new(_rows: SpendRowsSynced) -> Self {
+        Self(())
+    }
+}
+
 pub struct TxTable {
     /// `txout.body` — meta + outputs (hot).
     pub body: VarTable,
@@ -3120,13 +3164,22 @@ impl TxTable {
         &self,
         before_freeze: B,
         durable: Option<u32>,
-    ) -> Result<(), StoreError>
+    ) -> Result<SpendCommitted, StoreError>
     where
-        B: FnOnce(&crate::spend_delta::SpendPageLog) -> Result<(), StoreError>,
+        B: FnOnce(&crate::spend_delta::SpendPageLog) -> Result<SpendRowsSynced, StoreError>,
     {
-        self.spend_pages
-            .checkpoint(before_freeze, &mut SpentFold::of(self), durable)
-            .map(|_| ())
+        let mut rows = None;
+        self.spend_pages.checkpoint(
+            |log| {
+                rows = Some(before_freeze(log)?);
+                Ok(())
+            },
+            &mut SpentFold::of(self),
+            durable,
+        )?;
+        rows.map(SpendCommitted::new).ok_or(StoreError::Corrupt(
+            "invariant: spend checkpoint ran no freeze",
+        ))
     }
 
     /// Lifetime write counters and sizes of the spend delta.
@@ -4327,7 +4380,7 @@ impl TxTable {
     ///
     /// A failure latches: every later call refuses until restart. Calls run
     /// one at a time (the tip barrier and the spend checkpoint can overlap).
-    pub fn sync_class_a_data(&self) -> Result<(), StoreError> {
+    pub fn sync_class_a_data(&self) -> Result<ClassASynced, StoreError> {
         self.sync_class_a_quiescent(None)
     }
 
@@ -4343,7 +4396,7 @@ impl TxTable {
     ///
     /// `named` is at most [`Self::settled_count`]: every row of those
     /// creates was written, and a failed write latched before this sync.
-    pub fn sync_class_a_named(&self, named: u64) -> Result<(), StoreError> {
+    pub fn sync_class_a_named(&self, named: u64) -> Result<ClassASynced, StoreError> {
         self.sync_class_a_quiescent(Some(named))
     }
 
@@ -4353,7 +4406,7 @@ impl TxTable {
     /// other append and then seals. Waiting for its own count would never
     /// finish. Any other thread waits until the count is zero, so a failure
     /// an append latched is seen before the seal.
-    fn sync_class_a_quiescent(&self, named: Option<u64>) -> Result<(), StoreError> {
+    fn sync_class_a_quiescent(&self, named: Option<u64>) -> Result<ClassASynced, StoreError> {
         use std::sync::atomic::Ordering;
         loop {
             self.refuse_if_class_a_failed()?;
@@ -4362,12 +4415,11 @@ impl TxTable {
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 continue;
             }
-            let mut sealed = false;
-            self.class_a_latched(|| {
+            let sealed = self.class_a_latched(|| {
                 run_before_seal_hook(self);
                 let mine = class_a_writer_depth(self as *const Self as *const ());
                 if self.class_a_writes.load(Ordering::Acquire) != mine {
-                    return Ok(());
+                    return Ok(None);
                 }
                 // A failed append latches before it drops its count. It may
                 // have done both since the check at entry, so check again
@@ -4375,22 +4427,20 @@ impl TxTable {
                 self.refuse_if_class_a_failed()?;
                 // The sidecar only rises: a lower `named` leaves it.
                 let named = named.unwrap_or(0);
-                self.sync_class_a_stems(named)?;
-                sealed = true;
-                Ok(())
+                self.sync_class_a_stems(named).map(Some)
             })?;
-            if sealed {
-                return Ok(());
+            if let Some(synced) = sealed {
+                return Ok(synced);
             }
         }
     }
 
     /// Run `sync` on Class A fds under the latch: refuse once one failed,
     /// one at a time, and latch a failure.
-    fn class_a_latched(
+    fn class_a_latched<T>(
         &self,
-        sync: impl FnOnce() -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
+        sync: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         self.class_a_latched_if(sync, |_| true)
     }
 
@@ -4408,11 +4458,11 @@ impl TxTable {
         )
     }
 
-    fn class_a_latched_if(
+    fn class_a_latched_if<T>(
         &self,
-        sync: impl FnOnce() -> Result<(), StoreError>,
+        sync: impl FnOnce() -> Result<T, StoreError>,
         latches: impl FnOnce(&StoreError) -> bool,
-    ) -> Result<(), StoreError> {
+    ) -> Result<T, StoreError> {
         let _one = self.class_a_sync.lock().unwrap_or_else(|e| e.into_inner());
         self.refuse_if_class_a_failed()?;
         let synced = sync();
@@ -4517,22 +4567,20 @@ impl TxTable {
         Ok(())
     }
 
-    fn sync_class_a_stems(&self, named: u64) -> Result<(), StoreError> {
+    fn sync_class_a_stems(&self, named: u64) -> Result<ClassASynced, StoreError> {
         use std::sync::atomic::Ordering;
         // An append writes past the committed end, so the sectors it shares
         // with committed rows land unchanged. The sync is the whole barrier.
-        crate::file::TableFile::sync_data_all_with(&self.class_a_files(), &[])?;
+        let stems = crate::file::TableFile::sync_data_all_with(&self.class_a_files(), &[])?;
+        let synced = ClassASynced::new(&stems, named);
         // The sidecar moves even with an append in flight: a spend commit
         // or scripthash mark on this thread names `named`, and open keeps
         // those creates.
         if named > self.synced_named.load(Ordering::Acquire) {
-            crate::file::write_synced_tmp_rename(
-                &self.hot_dir.join(CLASS_A_SYNCED_NAME),
-                &named.to_le_bytes(),
-            )?;
+            synced.store(&self.hot_dir)?;
             self.synced_named.store(named, Ordering::Release);
         }
-        Ok(())
+        Ok(synced)
     }
 
     pub fn flush_async(&self) -> Result<(), StoreError> {

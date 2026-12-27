@@ -192,6 +192,15 @@ pub fn sh_main_shard_count(scale: HeadScale) -> usize {
     scale.sh_main_shards()
 }
 
+/// No `.mlt` row a head slot can name is still unsynced.
+struct ListRowsSynced(());
+
+impl ListRowsSynced {
+    fn new(_rows: page_guard::Appended) -> Self {
+        Self(())
+    }
+}
+
 /// Append-only multi-fk list for a single 16-byte head key (prefix / BIP30).
 #[doc(hidden)]
 pub struct MultiList {
@@ -304,17 +313,17 @@ impl MultiList {
     /// them durable before the length that names them, with no mark, so the
     /// head mark armed after this never images `.mlt`. A failed commit
     /// poisons `.mlt`: later inserts are refused until reopen.
-    fn commit_pending(&self) -> Result<(), StoreError> {
+    fn commit_pending(&self) -> Result<ListRowsSynced, StoreError> {
         let mut pending = self.pending.lock().unwrap();
         let Some((first, _)) = pending.first() else {
-            return Ok(());
+            return Ok(ListRowsSynced(()));
         };
         let at = Self::offset(*first);
         let bytes: Vec<u8> = pending
             .iter()
             .flat_map(|(_, buf)| buf.iter().copied())
             .collect();
-        page_guard::commit_appends(&[page_guard::Append {
+        let rows = page_guard::commit_appends(&[page_guard::Append {
             file: &self.file,
             at,
             bytes: &bytes,
@@ -323,7 +332,7 @@ impl MultiList {
             length_order: 0,
         }])?;
         pending.clear();
-        Ok(())
+        Ok(ListRowsSynced::new(rows))
     }
 
     #[doc(hidden)]
@@ -817,9 +826,9 @@ impl HashHead {
             overlay_bytes(&mut image, page, offset, bytes);
             images.push((page, image));
         }
-        self.multi.commit_pending()?;
+        let rows = self.multi.commit_pending()?;
         let _hold = page_guard::hold_marks();
-        self.arm_head_pages(&images)?;
+        self.arm_head_pages(&rows, &images)?;
         for &page in &pages {
             let (at, part) = span(page);
             if !part.is_empty() {
@@ -921,7 +930,11 @@ impl HashHead {
         Self::open(&path)
     }
 
-    fn arm_head_pages(&self, head: &[(u64, [u8; PAGE as usize])]) -> Result<(), StoreError> {
+    fn arm_head_pages(
+        &self,
+        _rows: &ListRowsSynced,
+        head: &[(u64, [u8; PAGE as usize])],
+    ) -> Result<(), StoreError> {
         if head.is_empty() {
             return Ok(());
         }
@@ -1109,11 +1122,11 @@ impl<'a> SlotPageCache<'a> {
                 block += PAGE;
             }
         }
-        self.head.multi.commit_pending()?;
+        let rows = self.head.multi.commit_pending()?;
         let head_pages: Vec<(u64, [u8; PAGE as usize])> = blocks.into_iter().collect();
         if !head_pages.is_empty() {
             let _hold = page_guard::hold_marks();
-            self.head.arm_head_pages(&head_pages)?;
+            self.head.arm_head_pages(&rows, &head_pages)?;
             #[cfg(all(debug_assertions, feature = "testutil"))]
             if take_fail_ahead(self.head.file.path()) {
                 return Err(StoreError::io(

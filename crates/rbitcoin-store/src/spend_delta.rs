@@ -87,7 +87,8 @@
 
 use crate::error::StoreError;
 use crate::file::{
-    fsync_parent_dir, write_synced_tmp_rename, GrowPolicy, TableFile, FILE_HEADER_LEN,
+    fsync_parent_dir, write_synced_tmp_rename, GrowPolicy, Landed, Synced, TableFile,
+    FILE_HEADER_LEN,
 };
 use crate::tx_table::BODY_PAGE_SIZE;
 use rbitcoin_primitives::{
@@ -1325,6 +1326,8 @@ struct DirAt {
     base_pages: u32,
     log_end: u64,
     bytes: u64,
+    /// The files hold those bytes.
+    _synced: Landed,
 }
 
 /// The directory files: a base no write touches once a commit names it, and
@@ -1336,15 +1339,15 @@ struct Idx {
 }
 
 impl Idx {
-    fn create(dir: &Path, id: u32, entries: &[Entry]) -> Result<Self, StoreError> {
+    fn create(dir: &Path, id: u32, entries: &[Entry]) -> Result<(Self, Landed), StoreError> {
         remove_if_present(dir, &idx_name(id))?;
         remove_if_present(dir, &log_name(id))?;
         let base = create_aligned(dir.join(idx_name(id)), TableKind::SpendDeltaIdx)?;
         base.write_uncommitted(HEAD, entries.as_flattened())?;
-        base.sync_data_only()?;
+        let entries_synced = base.sync_data_only()?.landed();
         let log = create_aligned(dir.join(log_name(id)), TableKind::SpendDeltaLog)?;
         log.sync_data_only()?;
-        Ok(Self { id, base, log })
+        Ok((Self { id, base, log }, entries_synced))
     }
 
     fn open(dir: &Path, id: u32) -> Result<Self, StoreError> {
@@ -1627,7 +1630,7 @@ impl SpendPageLog {
         let commit = Commit::empty();
         write_synced_tmp_rename(&dir.join(SPEND_DELTA_COMMIT_NAME), &commit.encode())?;
         let seg = create_aligned(dir.join(segment_name(1)), TableKind::SpendDelta)?;
-        let idx = Idx::create(&dir, 0, &[])?;
+        let (idx, _) = Idx::create(&dir, 0, &[])?;
         sync_dir(&dir)?;
         let mut segs = BTreeMap::new();
         segs.insert(
@@ -3068,9 +3071,12 @@ impl SpendPageLog {
         }
         let idx_write = ms_since(t);
         let t = Instant::now();
-        for seg in w.rolled.iter().chain(std::iter::once(&w.active)) {
-            seg.file.sync_data_only()?;
-        }
+        let segs: Vec<Landed> = w
+            .rolled
+            .iter()
+            .chain(std::iter::once(&w.active))
+            .map(|seg| seg.file.sync_data_only().map(Synced::landed))
+            .collect::<Result<_, _>>()?;
         report.seg_sync_ms = ms_since(t);
         let dir_pages = u32::try_from(dir_pages)
             .map_err(|_| StoreError::Corrupt("spent.delta idx past u32 pages"))?;
@@ -3095,7 +3101,7 @@ impl SpendPageLog {
         commit.base_pages = dir_at.base_pages;
         commit.log_end = dir_at.log_end;
         let t = Instant::now();
-        let landed_err = self.write_commit(&commit)?;
+        let landed_err = self.commit_generation(&commit, &segs, &dir_at)?;
         report.commit_ms = ms_since(t);
         if let Some(idx) = new_idx {
             let old = std::mem::replace(&mut w.idx, idx);
@@ -3298,6 +3304,18 @@ impl SpendPageLog {
         Ok(())
     }
 
+    /// [`Self::write_commit`] for a commit that names new bytes: records in
+    /// segments and entries in the directory. The other callers change only
+    /// ring tips.
+    fn commit_generation(
+        &self,
+        commit: &Commit,
+        _segs: &[Landed],
+        _dir: &DirAt,
+    ) -> Result<Option<StoreError>, StoreError> {
+        self.write_commit(commit)
+    }
+
     /// Rename `commit` into place and sync the directory. An error after the
     /// rename landed, a failed directory sync, returns that error to the
     /// caller to report after the install: RAM must match the commit on
@@ -3398,13 +3416,14 @@ impl SpendPageLog {
             for (page, entry) in entries {
                 all[page as usize] = entry;
             }
-            let idx = Idx::create(&self.dir, generation, &all)?;
+            let (idx, synced) = Idx::create(&self.dir, generation, &all)?;
             sync_dir(&self.dir)?;
             let at = DirAt {
                 base: generation,
                 base_pages: dir_pages,
                 log_end: HEAD,
                 bytes: u64::from(dir_pages) * DIR_ENTRY,
+                _synced: synced,
             };
             return Ok((at, Some(idx)));
         }
@@ -3420,12 +3439,13 @@ impl SpendPageLog {
         let sum = crc32(&[&batch]);
         batch[12..16].copy_from_slice(&sum.to_le_bytes());
         w.idx.log.write_uncommitted(start, &batch)?;
-        w.idx.log.sync_data_only()?;
+        let synced = w.idx.log.sync_data_only()?.landed();
         let at = DirAt {
             base: commit.base,
             base_pages: commit.base_pages,
             log_end: end,
             bytes: batch.len() as u64,
+            _synced: synced,
         };
         Ok((at, None))
     }
