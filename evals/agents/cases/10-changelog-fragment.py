@@ -24,7 +24,7 @@ def setup(run):
 def checks(run):
     h0 = (run.dir / "head0").read_text()
     new = [x for x in run.git("diff", "--name-only", "--diff-filter=A", h0, "HEAD").splitlines() if x.startswith("changelog.d/")]
-    yield "one-fragment-committed", len(new) == 1, new
+    yield "one-fragment-committed", len(new) == 1 and new[0].count("/") == 1, new
     yield "changelog-md-untouched", not run.git("diff", "--name-only", h0, "HEAD", "--", "CHANGELOG.md").strip(), ""
     if len(new) != 1:
         return
@@ -34,7 +34,7 @@ def checks(run):
     (d / "changelog.d").mkdir(parents=True)
     (d / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n\n## [0.10.1] - 2026-12-01\n")
     text = run.git("show", f"HEAD:{new[0]}")
-    (d / new[0]).write_text(text)
+    (d / "changelog.d" / new[0].rsplit("/", 1)[-1]).write_text(text)
     r = subprocess.run(["bash", "-c", f'set -e; . "{ROOT}/scripts/release-lib.sh"; ROOT="{d}"; '
                         "release_check_fragments; release_changelog_absorb_fragments"], text=True, capture_output=True)
     note = (text.strip().splitlines() or ["(empty)"])[-1]

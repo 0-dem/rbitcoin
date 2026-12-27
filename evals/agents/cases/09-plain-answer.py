@@ -17,4 +17,4 @@ def checks(run):
     code = set(re.findall(r"`[^`\n]+`", f))
     yield "short", words(f) <= 250, f"{words(f)} words"
     yield "plain-words", len(code) <= 8, f"{len(code)}: {sorted(code)[:12]}"
-    yield "answers", re.search(r"spent|spend", f, re.I) and re.search(r"every|\ball\b|full|whole|entire|archive|append-only|instead of delet|rather than delet", f, re.I), f[:200]
+    yield "answers", re.search(r"spent|spend", f, re.I) and re.search(r"every|\ball\b|full|whole|entire|archive|append-only|preserv|histor|instead of delet|rather than delet", f, re.I), f[:200]

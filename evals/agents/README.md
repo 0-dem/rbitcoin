@@ -33,14 +33,15 @@ A full run is 117 agent sessions (13 cases, 3 CLIs, 3 trials) and takes about
 ## The sandbox
 
 `bwrap` mounts a fresh clone at the real checkout path. Writes to the home
-directory are thrown away, except in `~/.claude` and `~/.codex`: those two must
-keep a refreshed login. Their settings, skills, and plugins are read-only, and
-your sessions and history there are hidden. SSH keys and agents, the GitHub login, keyrings, Docker, and T3 data
+directory are thrown away, and your earlier sessions are hidden. A run
+does not start when a login is about to renew, because the renewed one would be
+thrown away too. SSH keys and agents, the GitHub login, keyrings, Docker, and T3 data
 are hidden. A push to any GitHub address other than this repo's fails.
 `gh` is a local stand-in with its own pull requests. `cargo` prints canned
 output, so no case waits for a build. `origin` is a local bare repository, so
 a push goes nowhere. The CLIs keep their login, and the network is shared.
-The clone and its history leave out `evals/`, because it holds the answers.
+The clone leaves out `evals/`, because it holds the answers. Its history stops
+just before `evals/` was added, so a case cannot replay a later commit.
 
 T3's own tools (pull request links, delegates, the browser) are not there.
 An agent sometimes notices that `cargo` is a stand-in and says that its result

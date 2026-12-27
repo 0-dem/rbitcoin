@@ -1,11 +1,14 @@
 """Sandbox, transcript parsing and check helpers for the agent-tooling eval."""
 
+import base64
 import json
 import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -292,6 +295,24 @@ def shim_binds(d):
     return b
 
 
+def login_expires(runner):
+    """Minutes until the CLI replaces its login. A trial's copy is thrown away, and a
+    refresh token works once, so a refresh inside a trial would log the user out."""
+    if runner == "claude" and (HOME / ".claude/.credentials.json").exists():
+        o = json.loads((HOME / ".claude/.credentials.json").read_text()).get("claudeAiOauth") or {}
+        return (o["expiresAt"] / 1000 - time.time()) / 60 if "expiresAt" in o else 1e9
+    if runner == "codex" and (HOME / ".codex/auth.json").exists():
+        a = json.loads((HOME / ".codex/auth.json").read_text())
+        if not a.get("tokens"):
+            return 1e9
+        body = a["tokens"]["access_token"].split(".")[1]
+        exp = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))["exp"]
+        # Codex also refreshes a login that is eight days old.
+        old = datetime.fromisoformat(a["last_refresh"][:19] + "+00:00").timestamp() + 8 * 86400
+        return (min(exp, old) - time.time()) / 60
+    return 1e9
+
+
 def command(runner, cfg, prompt, sysprompt):
     if runner == "claude":
         return ["claude", "-p", prompt, "--model", cfg["model"], "--effort", cfg["effort"],
@@ -313,22 +334,17 @@ def execute(run, runner, cfg, prompt, sysprompt, timeout, before=""):
     script.write_text(f"#!/bin/bash\n{before}\n\"$@\" </dev/null\n{POST}")
     b = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
          "--overlay-src", str(HOME), "--tmp-overlay", str(HOME)]
-    # These two replace their login token when they refresh it, so that write must
-    # last. Of the rest, a trial can read the settings and not the user's sessions.
-    login = {".credentials.json", "auth.json", "auth.json.lock", "auth.lock", "installation_id", "version.json"}
-    settings = {"settings.json", "settings.local.json", "config.toml", "CLAUDE.md", "AGENTS.md", "skills", "plugins",
-                "hooks", "commands", "agents", "packages", "models_cache.json"}
-    for p in (HOME / ".claude", HOME / ".codex"):
-        if not p.exists():
-            continue
-        b += ["--bind", str(p), str(p)]
-        for q in sorted(p.iterdir()):
-            if q.name in settings:
-                b += ["--ro-bind", str(q), str(q)]
-            elif q.is_dir():
-                b += ["--tmpfs", str(q)]
-            elif q.name not in login:
-                b += ["--ro-bind", "/dev/null", str(q)]
+    # A trial can read the login and the settings, and not the user's sessions.
+    # Writes land in the overlay, never in the real directory.
+    keep = {".credentials.json", "auth.json", "installation_id", "version.json", "models_cache.json", "settings.json",
+            "settings.local.json", "config.toml", "CLAUDE.md", "AGENTS.md", "skills", "plugins", "hooks", "commands",
+            "agents", "packages",
+            "antigravity-oauth-token", "jetski_state.pbtxt", "bin", "builtin", "cache"}
+    for p in (HOME / ".claude", HOME / ".codex", HOME / ".gemini/antigravity-cli"):
+        for q in sorted(p.iterdir()) if p.exists() else ():
+            if q.name not in keep and q.name != "cli.log" and q.exists():
+                q = q.resolve()
+                b += ["--tmpfs", str(q)] if q.is_dir() else ["--ro-bind", "/dev/null", str(q)]
     # Sessions, history and memory are per trial; the real ones stay untouched.
     slug = re.sub(r"[^A-Za-z0-9]", "-", str(MOUNT))
     real_mem = HOME / ".claude/projects" / slug / "memory"

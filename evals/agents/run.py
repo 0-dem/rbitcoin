@@ -127,6 +127,12 @@ def main():
         print(table(results))
         return
 
+    for rn in o.runner.split(","):
+        left = lib.login_expires(rn)
+        if left < 40:
+            sys.exit(f"the {rn} login renews in {left:.0f} minutes, and a trial must not renew it. "
+                     f"Use {rn} once after that, then start again.")
+
     out = lib.CACHE / "runs" / f"{o.tag}-{time.strftime('%m%d-%H%M%S')}"
     out.mkdir(parents=True)
     base, sha = lib.base_repo(cfg["base_ref"])
