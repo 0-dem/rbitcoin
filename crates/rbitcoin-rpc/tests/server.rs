@@ -2906,7 +2906,7 @@ fn rest_budget_state(ctx: Arc<rbitcoin_rpc::methods::RpcContext>, budget: usize)
 }
 
 /// Unwritten REST replies hold the byte budget until collected/dropped (503
-/// while full), oversized replies wait behind unwritten ones before building,
+/// once the wait ends), oversized replies wait behind unwritten ones before building,
 /// and a queued last frame retains its budget after the `Body` is dropped.
 #[tokio::test]
 async fn rest_reply_byte_budget_backpressure_and_last_frame_hold() {
@@ -2924,7 +2924,8 @@ async fn rest_reply_byte_budget_backpressure_and_last_frame_hold() {
     // 1. Over-budget reply takes all budget, next gets 503, drop restores budget.
     {
         const BUDGET: usize = 16;
-        let state = rest_budget_state(Arc::clone(&ctx), BUDGET);
+        let mut state = rest_budget_state(Arc::clone(&ctx), BUDGET);
+        state.rest_reply_bytes = ReplyBytes::with_wait(BUDGET, Duration::from_millis(100));
         let rb = state.rest_reply_bytes.clone();
         let held = get(state.clone()).await;
         assert_eq!(held.status(), StatusCode::OK);
@@ -2948,7 +2949,8 @@ async fn rest_reply_byte_budget_backpressure_and_last_frame_hold() {
         assert_eq!(rb.available(), BUDGET);
     }
 
-    // 2. Oversized reply waits for unwritten replies; concurrent request gets 503.
+    // 2. Oversized reply waits for unwritten replies, and a concurrent request
+    // waits for that one.
     {
         const BUDGET: usize = 16;
         let state = rest_budget_state(Arc::clone(&ctx), BUDGET);
@@ -2961,11 +2963,15 @@ async fn rest_reply_byte_budget_backpressure_and_last_frame_hold() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(!large.is_finished());
-        assert_eq!(get(state).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let next = tokio::spawn(get(state));
         drop(unwritten);
         let large = large.await.unwrap();
         assert_eq!(large.status(), StatusCode::OK);
+        assert_eq!(rb.available(), 0);
         drop(large);
+        let next = next.await.unwrap();
+        assert_eq!(next.status(), StatusCode::OK);
+        drop(next);
         assert_eq!(rb.available(), BUDGET);
     }
 
