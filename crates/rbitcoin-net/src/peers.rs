@@ -1202,13 +1202,6 @@ impl LivePeer {
             .take()
     }
 
-    pub(crate) fn clone_tcp_shutdown(&self) -> Option<std::net::TcpStream> {
-        let g = self.tcp_shutdown.lock().unwrap_or_else(|e| e.into_inner());
-        let cloned = g.as_ref()?.try_clone().ok()?;
-        cloned.set_nonblocking(true).ok()?;
-        Some(cloned)
-    }
-
     #[doc(hidden)]
     pub fn clear_out_tx(&self) {
         *self.out_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -4991,8 +4984,7 @@ impl PeerHub {
                 if p.stop.load(Ordering::SeqCst) {
                     return false;
                 }
-                // Connecting rows stay visible during BIP324 (EARLY_KEY_RESPONSE
-                // may FIN the clone while the row is still the getpeerinfo target).
+                // A connecting row stays until its handshake task removes it.
                 // Completed sessions hide on TCP FIN (`mempool_reorg` disconnect_nodes).
                 !p.handshake_complete() || !p.tcp_fin()
             })

@@ -24,7 +24,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 
@@ -649,7 +649,26 @@ pub async fn wait_v1_prefix_mismatch<R: AsyncRead + Unpin>(
 }
 
 /// BIP324 garbage cap (Core `MAX_GARBAGE_LEN`).
-pub(crate) const MAX_GARBAGE_LEN: usize = 4095;
+const MAX_GARBAGE_LEN: usize = 4095;
+
+/// Most bytes a peer may send before its garbage terminator is missing: key,
+/// garbage and terminator.
+pub(crate) const MAX_KEY_PHASE_LEN: usize = 64 + MAX_GARBAGE_LEN + 16;
+
+/// Answer a key that starts with the network magic. `bip324` takes such a key
+/// for a v1 peer, so this handshake cannot finish. The peer still gets what
+/// Core sends at this point, a key and garbage. Any 64 bytes are a valid
+/// ElligatorSwift key.
+pub(crate) async fn answer_magic_prefixed_key<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+) -> Result<(), NetError> {
+    let mut hello = vec![0u8; 64];
+    getrandom::fill(&mut hello).expect("CSPRNG for BIP324 key");
+    hello.extend(handshake_garbage());
+    writer.write_all(&hello).await?;
+    writer.flush().await?;
+    Ok(())
+}
 
 /// Core `GenerateRandomGarbage`. A u16 modulo 4096 has no bias.
 fn handshake_garbage() -> Vec<u8> {
@@ -728,19 +747,9 @@ pub(crate) async fn bip324_halves(
         inner: reader,
     };
     let garbage = Some(handshake_garbage());
-    let protocol = match Protocol::new(magic_bytes, role, garbage, None, reader, writer).await {
-        Ok(p) => p,
-        Err(e) => {
-            let mapped = map_protocol_error(e);
-            // After EARLY_KEY_RESPONSE mismatch, a 64-byte key that starts with
-            // network magic is still v2 ellswift (p2p_v2_misbehaving.py). bip324
-            // reports V1Protocol; park until peertimeout instead of dropping.
-            if inbound && matches!(mapped, NetError::V1Peer) {
-                return Err(NetError::Protocol("magic-prefixed ellswift"));
-            }
-            return Err(mapped);
-        }
-    };
+    let protocol = Protocol::new(magic_bytes, role, garbage, None, reader, writer)
+        .await
+        .map_err(map_protocol_error)?;
     let (r, w) = protocol.into_split();
     Ok((V2SessionReader::from_protocol_reader(r), w))
 }

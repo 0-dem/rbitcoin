@@ -1442,6 +1442,16 @@ async fn marked_onion_handshake_uses_and_releases_a_shared_inbound_slot() {
         !peers.snapshot().is_empty(),
         "silent magic-prefixed: row visible"
     );
+    // A peer that reads EOF hangs up, and its row goes with it.
+    let open = timeout(
+        Duration::from_millis(300),
+        silent.read_to_end(&mut Vec::new()),
+    )
+    .await;
+    assert!(
+        open.is_err(),
+        "silent magic-prefixed: we closed our side: {open:?}"
+    );
     silent.write_all(&[0x33u8; 200]).await.unwrap();
     let recv_deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
