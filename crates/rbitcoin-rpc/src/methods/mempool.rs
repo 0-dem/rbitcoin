@@ -21,8 +21,9 @@ pub fn relay_fee_json() -> Value {
     sat_btc_json(rbitcoin_consensus::policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB as i64)
 }
 
+/// Answers during catch-up too: LND reads `mempoolminfee` as it starts and
+/// stops on an error. The counts then include any tx that is already mined.
 pub fn getmempoolinfo(ctx: &RpcContext) -> Result<Value, Value> {
-    refuse_catch_up_pool(ctx)?;
     let (limit_count, limit_vsize) = mempool_info_limits(ctx);
     let mp = &ctx.mempool;
     let (size, bytes, total_fee) = mp.live_adjusted_totals();

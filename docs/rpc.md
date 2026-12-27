@@ -316,7 +316,9 @@ Under `--prune-seqsigwit` the call is how a height is pinned (`listseqsigwitpins
 
 MempoolHub. `getrawmempool` lists a maintained pool, including while peer relay is off, and lists under `-blocksonly`. An empty pool is listed before maintenance.
 
-A nonempty pool before maintenance makes all three return `-10`, because confirmed transactions may still be in it. So do `getmempoolancestors`, `getmempooldescendants`, `getmempoolcluster`, `getmempoolfeeratediagram` and `gettxspendingprevout`. `getrawtransaction` and REST `/tx` then ask the chain before the pool.
+`getmempoolinfo` always answers. Before maintenance its counts can include transactions that are already mined.
+
+A nonempty pool before maintenance makes `getrawmempool` and `getmempoolentry` return `-10`, because confirmed transactions may still be in it. So do `getmempoolancestors`, `getmempooldescendants`, `getmempoolcluster`, `getmempoolfeeratediagram` and `gettxspendingprevout`. `getrawtransaction` and REST `/tx` then ask the chain before the pool.
 
 `getrawmempool false true` returns Core's `mempool_sequence`: the number the pool gives its next change. It starts at 1 when the node starts and advances on every add and every removal, a mined block included.
 

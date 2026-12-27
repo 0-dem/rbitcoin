@@ -1315,13 +1315,13 @@ fn a_catch_up_pool_does_not_report_a_mined_tx_as_pooled() {
             ERR_CLIENT_IN_INITIAL_DOWNLOAD,
         );
     }
-    for method in [
-        "getmempoolinfo",
-        "getmempoolfeeratediagram",
-        "getrawmempool",
-    ] {
+    for method in ["getmempoolfeeratediagram", "getrawmempool"] {
         assert_err_code(&ctx, method, vec![], ERR_CLIENT_IN_INITIAL_DOWNLOAD);
     }
+    // LND reads `mempoolminfee` as it starts and stops on an error.
+    let info = rpc_ok0(&ctx, "getmempoolinfo");
+    assert_eq!(info["size"], json!(2), "{info}");
+    assert!(info["mempoolminfee"].as_f64().is_some_and(|fee| fee > 0.0));
     let spent = json!([{ "txid": id, "vout": 0 }]);
     assert_err_code(
         &ctx,
