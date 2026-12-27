@@ -3493,6 +3493,10 @@ impl TxTable {
     /// Body IO is libc `pread` (not the TLS uring ring). Collect is nCPU workers
     /// each doing one large sequential span — not a completion machine. The ring
     /// 5 s wait is a lost-CQE fence for 4 KiB lookup/g-page waves.
+    ///
+    /// A create in the span without a `create.loc` row is `Corrupt`: the
+    /// callers record the whole span as indexed, and a skipped create would
+    /// stay out of the scripthash index.
     pub fn for_each_script_hashes_in_fk_span(
         &self,
         first: u64,
@@ -3503,17 +3507,13 @@ impl TxTable {
             return Ok(());
         }
         let fks: Vec<Fk> = (first..=last).map(Fk).collect();
-        let loc = match self.create_loc.range_batch(&fks) {
-            Ok(r) => r,
-            Err(StoreError::NotFound) | Err(StoreError::InvalidFk) => return Ok(()),
-            Err(e) => return Err(e),
-        };
+        let loc = self.create_loc.range_batch(&fks)?;
         let mut ranges = Vec::with_capacity(loc.len());
         let mut n_outs = Vec::with_capacity(loc.len());
         for p in loc {
-            let Some(p) = p else {
-                return Ok(());
-            };
+            let p = p.ok_or(StoreError::Corrupt(
+                "invariant: create.loc missing in script-hash span",
+            ))?;
             ranges.push(p.txout);
             n_outs.push(p.n_out);
         }

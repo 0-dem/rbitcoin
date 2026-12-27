@@ -4267,6 +4267,30 @@ fn output_value_sums_missing_location_is_an_error() {
     }
 }
 
+/// The scripthash index records a scanned span as covered, so a create in it
+/// without a location is an error, not an early end.
+#[test]
+fn script_hash_span_missing_location_is_an_error() {
+    let (_dir, t) = tx_tiny("script-hash-span-missing");
+    let a = put_values(&t, 1, &[5, 6]);
+    let b = put_values(&t, 2, &[7]);
+    let creates = |lo, hi| {
+        let mut seen = Vec::new();
+        t.for_each_script_hashes_in_fk_span(lo, hi, |fk, _| {
+            seen.push(fk);
+            Ok(())
+        })
+        .map(|()| seen)
+    };
+    assert_eq!(creates(a.0, b.0).unwrap(), vec![a, a, b]);
+    for (lo, hi) in [(a.0, b.0 + 1), (b.0 + 1, b.0 + 2)] {
+        match creates(lo, hi) {
+            Err(StoreError::Corrupt(m)) => assert!(m.contains("create.loc"), "{m}"),
+            other => panic!("expected Corrupt for {lo}..={hi}, got {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn input_sequence_and_create_fk_keep_values_and_reject_short() {
     let flags =
