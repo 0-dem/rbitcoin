@@ -4955,6 +4955,45 @@ fn predecessor_falls_back_to_base_when_extent_n_is_inflated() {
     assert_eq!(predecessor(&body, base, 2, page * 11).unwrap(), None);
 }
 
+/// Two suffix unlinks on an inflated extent. The first frees the glued page
+/// that `extent_n` names and keeps `extent_n`. The freed page's bytes then
+/// read as a bogus `next`; here a link back to itself, the loop a freelist
+/// link can decode to. The second unlink must still find its predecessor by
+/// walking from `base`, not fail on the freed page.
+#[test]
+fn extent_inflated_consecutive_tail_unlinks_fall_back_to_base() {
+    use rbitcoin_store::scripthash::unlink::{page_fks, read_page};
+    let (_dir, t) = sh_tiny();
+    let mut sh = [0u8; 32];
+    sh[0] = 0x21;
+    sh[1] = 0xe0;
+    let (base, glue, _) = write_inflated_after_tail(&t, sh, true);
+    let all = t.create_fks(&sh).unwrap();
+    let body = t.body_for(&sh, t.key_home(&sh).unwrap());
+    let fks_on = |off: u64| page_fks(&read_page(body, off).unwrap()).unwrap();
+
+    let glue_fks = fks_on(glue);
+    t.unlink_creates_batch(&[(sh, glue_fks.clone())]).unwrap();
+    let (base1, tail, n1) = extent_meta(&t, &sh);
+    assert_eq!((base1, n1), (base, 3), "extent_n outlives the freed page");
+    assert_ne!(tail, glue);
+
+    let mut freed = read_page(body, glue).unwrap();
+    sh_page_set_next(&mut freed, glue).unwrap();
+    body.write_at(glue, &freed).unwrap();
+
+    let tail_fks = fks_on(tail);
+    t.unlink_creates_batch(&[(sh, tail_fks.clone())]).unwrap();
+    let want: Vec<Fk> = all
+        .iter()
+        .copied()
+        .filter(|fk| !glue_fks.contains(fk) && !tail_fks.contains(fk))
+        .collect();
+    assert_eq!(t.create_fks(&sh).unwrap(), want);
+    let (_, last, _) = extent_meta(&t, &sh);
+    assert_eq!(last, base + SH_PAGE_SIZE as u64);
+}
+
 #[test]
 fn predecessor_tail_cycle_is_corrupt() {
     let page = SH_PAGE_SIZE as u64;

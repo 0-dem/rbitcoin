@@ -1230,6 +1230,12 @@ pub fn finish_dropped_page(
 /// costs the tail's length instead of the whole extent. When `extent_n` is
 /// inflated (a page glued after a linked tail) the tail is not reachable
 /// from that page, and the walk falls back to `base`.
+///
+/// The walk from the extent's last page is only a shortcut. An inflated
+/// `extent_n` can outlive the page it names: a suffix unlink frees that page
+/// and keeps `extent_n`, and the freed page's freelist link then reads as a
+/// bogus `next`. So an error or a miss from that walk is not final; the walk
+/// from `base` decides, and its errors are returned.
 #[doc(hidden)]
 pub fn predecessor(
     body: &TableFile,
@@ -1253,7 +1259,7 @@ pub fn predecessor(
     if old_n > 1 {
         let extent_last = base.saturating_add(u64::from(old_n - 1).saturating_mul(step));
         if extent_last != page && extent_last.saturating_add(step) <= body.logical_len() {
-            if let Some(pred) = walk_to(body, extent_last, page)? {
+            if let Ok(Some(pred)) = walk_to(body, extent_last, page) {
                 return Ok(pred);
             }
         }
