@@ -913,15 +913,14 @@ fn class_c_flush_syncs_the_final_length_under_one_barrier() {
         "no length write after `set_logical_len`: {writes:?}"
     );
 
+    // Every data sync of the file is traced: the overlapped barrier, `flush`,
+    // and the per-file `sync_file_data` a mark clear would run. The dirty
+    // flush syncs the table exactly once.
     let on_file: Vec<_> = barriers
         .iter()
         .filter(|b| b.synced.contains(&path))
         .collect();
-    assert_eq!(
-        on_file.len(),
-        1,
-        "one barrier syncs the table: {barriers:?}"
-    );
+    assert_eq!(on_file.len(), 1, "the table is synced once: {barriers:?}");
     let logical = t.arr.file.logical_len();
     assert_eq!(
         on_file[0].headers,

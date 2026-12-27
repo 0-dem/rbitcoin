@@ -65,17 +65,23 @@ const PREALLOC_TRIM_BLOCK: u64 = 4096;
 
 /// Sync `file`'s data with debug `fail_sync` injection keyed on its handle.
 /// `path` is resolved lazily so release happy paths avoid allocating error paths.
+/// A debug build records the sync in the [`arm_sync_barrier_trace`] trace.
 pub(crate) fn sync_file_data<P: AsRef<Path>>(
     file: &File,
     path: impl FnOnce() -> P,
 ) -> Result<Landed, StoreError> {
     #[cfg(debug_assertions)]
-    if crate::io_handle::take_fail_sync(IoHandle::from_file(file)) {
-        return Err(StoreError::io(
-            path().as_ref(),
-            std::io::Error::from_raw_os_error(5),
-        ));
-    }
+    let path = {
+        let p = path();
+        if crate::io_handle::take_fail_sync(IoHandle::from_file(file)) {
+            return Err(StoreError::io(
+                p.as_ref(),
+                std::io::Error::from_raw_os_error(5),
+            ));
+        }
+        note_sync_barrier(&[p.as_ref()]);
+        move || p
+    };
     file.durable_sync_data()
         .map(|()| Landed::new())
         .map_err(|e| StoreError::io(path().as_ref(), e))
