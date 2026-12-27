@@ -731,7 +731,7 @@ fn plan_hashed_header_batch(
         return (mark, plan);
     }
     note_announcement(st, peer, hashed.hashes.iter().copied());
-    note_peer_headers(st, hub, peer, &headers);
+    note_peer_headers(st, hub, peer, &headers, hashed);
     let clock_refused = st.header_walk.clock_refused;
     // Failed proof disconnects in `plan_header_reply`. This mark is the
     // low-work miss, so a proof failure must not take it. Non-contiguous
@@ -843,7 +843,7 @@ pub fn plan_header_reply(
         super::header_walk::take_lane_ask(st, peer)
     };
     let inflight = super::header_walk::InFlight::capture(st);
-    if super::header_walk::short_below_floor(st, hub, &headers) {
+    if super::header_walk::short_hashed_below_floor(st, hub, &headers, hashed) {
         return HeaderPlan::Done;
     }
     if !headers.is_empty() && !hashed.linked {
@@ -1168,6 +1168,7 @@ fn note_peer_headers(
     hub: &ChainHub,
     peer: usize,
     headers: &[bitcoin::block::Header],
+    hashed: &super::header_walk::BatchHashes,
 ) {
     let Some(height) = headers
         .first()
@@ -1178,12 +1179,13 @@ fn note_peer_headers(
     let tip = hub.tip_height().unwrap_or(0);
     let path = &st.height_to_hash;
     if let Some(s) = st.slots.iter_mut().find(|s| s.id == peer) {
-        s.chain.note_headers(
+        s.chain.note_hashed_headers(
             path,
             |ht| super::peer_chain::confirmed_at(hub, ht),
             tip,
             height,
             headers,
+            &hashed.hashes,
         );
     }
 }
@@ -1243,7 +1245,7 @@ fn answer_probe(
     });
     if !headers.is_empty() {
         note_announcement(st, peer, hashed.hashes.iter().copied());
-        note_peer_headers(st, hub, peer, headers);
+        note_peer_headers(st, hub, peer, headers, hashed);
         if !st.header_walk.proven {
             super::header_walk::note_header_witness(
                 st,

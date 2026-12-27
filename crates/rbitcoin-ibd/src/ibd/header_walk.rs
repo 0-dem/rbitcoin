@@ -1657,14 +1657,24 @@ fn mark_unproved_if_below_floor(st: &mut IbdWorkState, hub: &ChainHub) {
 }
 
 fn chain_work_after(parent: Work, headers: &[Header]) -> Work {
+    chain_work_along(parent, headers, headers.iter().map(Header::block_hash))
+}
+
+/// [`chain_work_after`] with `hashes[i]` the hash of `headers[i]`. A lazy
+/// iterator is hashed only up to the first header that does not link.
+fn chain_work_along(
+    parent: Work,
+    headers: &[Header],
+    hashes: impl IntoIterator<Item = BlockHash>,
+) -> Work {
     let mut work = parent;
     let mut link = headers[0].prev_blockhash;
-    for hdr in headers {
+    for (hdr, hash) in headers.iter().zip(hashes) {
         if hdr.prev_blockhash != link {
             break;
         }
         work = saturating_add_work(work, hdr.work());
-        link = hdr.block_hash();
+        link = hash;
     }
     work
 }
@@ -2943,11 +2953,41 @@ pub fn note_stored_candidate(
 /// work overflows, and it is not a reason to retire the peer.
 #[doc(hidden)]
 pub fn short_below_floor(st: &IbdWorkState, hub: &ChainHub, headers: &[Header]) -> bool {
+    short_below_floor_with(st, hub, headers, None)
+}
+
+/// [`short_below_floor`] for a batch whose hashes are `hashed`.
+pub(crate) fn short_hashed_below_floor(
+    st: &IbdWorkState,
+    hub: &ChainHub,
+    headers: &[Header],
+    hashed: &BatchHashes,
+) -> bool {
+    short_below_floor_with(st, hub, headers, Some(hashed))
+}
+
+/// `None` hashes the batch only once the cheap checks pass.
+fn short_below_floor_with(
+    st: &IbdWorkState,
+    hub: &ChainHub,
+    headers: &[Header],
+    hashed: Option<&BatchHashes>,
+) -> bool {
     if !st.header_walk.origin
         || headers.is_empty()
         || headers.len() >= rbitcoin_net::codec::MAX_HEADERS_RESULTS
-        || !pow_linked(headers)
     {
+        return false;
+    }
+    let owned;
+    let hashed = match hashed {
+        Some(hashed) => hashed,
+        None => {
+            owned = BatchHashes::of(headers);
+            &owned
+        }
+    };
+    if !hashed.linked {
         return false;
     }
     let prev = headers[0].prev_blockhash;
@@ -2955,7 +2995,7 @@ pub fn short_below_floor(st: &IbdWorkState, hub: &ChainHub, headers: &[Header]) 
     // walk tip stands in only for a parent this node has never stored.
     let after = work_at(st, hub, prev)
         .or_else(|| hub.exact_stored_header_work(&prev))
-        .map(|parent| chain_work_after(parent, headers))
+        .map(|parent| chain_work_along(parent, headers, hashed.hashes.iter().copied()))
         .unwrap_or_else(|| Work::from_be_bytes(st.header_walk.tip_work()));
     below_floor(hub, &after.to_be_bytes())
 }
@@ -3003,7 +3043,7 @@ fn extend_hashed_tip(
     if headers.is_empty() || !hashed.linked {
         return false;
     }
-    if short_below_floor(st, hub, headers) {
+    if short_hashed_below_floor(st, hub, headers, hashed) {
         return false;
     }
     extend_connected(st, hub, headers, &hashed.hashes, peer)
@@ -5124,8 +5164,7 @@ pub fn answer_witness_ask(
         .first()
         .is_some_and(|hdr| hdr.prev_blockhash == locator);
     if starts_at_locator {
-        let linked = pow_linked(headers);
-        note_header_witness(st, hub, peer, HeaderAsk::InWindow, headers, linked);
+        note_header_witness(st, hub, peer, HeaderAsk::InWindow, headers, hashed.linked);
     }
     let reached = st
         .header_walk
