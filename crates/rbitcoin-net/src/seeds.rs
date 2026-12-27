@@ -973,9 +973,7 @@ impl AddrMan {
             return;
         }
         self.add_with_flags_addr(addr, flags);
-        if self.by_addr.contains_key(&addr) {
-            self.merge_seen_from(other, addr);
-        }
+        self.merge_seen_from(other, addr);
         if held || !self.by_addr.contains_key(&addr) {
             return;
         }
@@ -988,6 +986,9 @@ impl AddrMan {
     /// the normalized value for a time this book replaced (a future time
     /// reset to the backdate is lower, not newer).
     pub fn merge_seen_from(&mut self, other: &AddrMan, addr: NetAddr) {
+        if !self.by_addr.contains_key(&addr) {
+            return;
+        }
         let other_seen = other.last_seen_of(&addr);
         if other_seen == 0 {
             return;
@@ -1167,6 +1168,9 @@ impl AddrMan {
     /// minutes old.
     pub fn note_disconnected_addr(&mut self, addr: NetAddr, now: u32) {
         const REFRESH_SECS: u32 = 20 * 60;
+        if !self.by_addr.contains_key(&addr) {
+            return;
+        }
         let stored = self.seen.get(&addr).copied().unwrap_or(0);
         if now.saturating_sub(stored) > REFRESH_SECS {
             self.seen.insert(addr, now);
