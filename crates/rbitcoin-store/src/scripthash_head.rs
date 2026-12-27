@@ -367,16 +367,13 @@ impl ScriptHashHead {
         batch.append(footer_off, &footer)?;
         // Sync the footer before publishing the length that names it (`LEN_AFTER_SYNC`).
         batch.sync()?.publish_len()?;
-        tmp.flush()?;
-        drop(tmp);
+        let staged = tmp.into_staged()?;
 
-        std::fs::rename(&staging, &path).map_err(|e| StoreError::io(&path, e))?;
+        let renamed = staged.rename(&path).map_err(|e| StoreError::io(&path, e))?;
         cleanup.1 = false;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                file::fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
-            }
-        }
+        renamed
+            .sync_dir()
+            .map_err(|e| StoreError::io(crate::replace::dir_of(&path), e))?;
         let file = TableFile::open(&path, TableKind::HashHead)?;
         let _ = store_occ_sidecar(file.path(), 0);
         Ok(Self {

@@ -10,6 +10,7 @@
 //! connection arrives through the local proxy and is seen as loopback, so
 //! no overlay entry can match it at accept.
 
+use rbitcoin_store::replace::Staged;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
@@ -590,32 +591,18 @@ fn write_ban_file(path: &std::path::Path, entries: &[BanEntry], now: u64) -> Res
         .collect();
     let body = serde_json::json!({ "banned_nets": rows }).to_string();
     let tmp = path.with_extension("json.new");
-    {
-        use rbitcoin_store::durability::Durable as _;
-        use std::io::Write as _;
-        let mut f = std::fs::File::create(&tmp).map_err(WriteFail::Io)?;
-        f.write_all(body.as_bytes()).map_err(WriteFail::Io)?;
-        // A crash after the rename must not leave an empty banlist.json:
-        // the temp file's bytes are on disk before it becomes the file.
-        f.durable_sync_all().map_err(WriteFail::Io)?;
-    }
-    std::fs::rename(&tmp, path).map_err(WriteFail::Io)?;
+    // A crash after the rename must not leave an empty banlist.json: the temp
+    // file's bytes are on disk before it becomes the file.
+    let renamed = Staged::write(&tmp, body.as_bytes())
+        .and_then(Staged::sync)
+        .and_then(|staged| staged.rename(path))
+        .map_err(WriteFail::Io)?;
     // The rename is a directory change: sync the parent directory so a
     // power loss cannot drop it and resurrect the previous list (or no
     // list). The rename has already landed, so a failure here cannot
     // roll anything back: it is reported as `Unsynced`, distinct from
     // a write that never reached the file.
-    if let Some(parent) = path.parent() {
-        // A bare filename has an empty parent: its directory is the
-        // working directory, which needs the sync just the same.
-        let dir = if parent.as_os_str().is_empty() {
-            std::path::Path::new(".")
-        } else {
-            parent
-        };
-        rbitcoin_store::file::fsync_parent_dir(dir).map_err(WriteFail::Unsynced)?;
-    }
-    Ok(())
+    renamed.sync_dir().map_err(WriteFail::Unsynced)
 }
 
 enum BanFileLoad {

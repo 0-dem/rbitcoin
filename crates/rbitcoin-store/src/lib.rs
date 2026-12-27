@@ -77,6 +77,8 @@ pub mod page_guard;
 pub mod point_table;
 #[doc(hidden)]
 pub mod readonly_map;
+
+pub mod replace;
 #[doc(hidden)]
 pub mod scripthash;
 mod scripthash_dirty;

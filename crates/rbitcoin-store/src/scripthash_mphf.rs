@@ -12,6 +12,7 @@ use rbitcoin_primitives::{le_u32, le_u64};
 use crate::bdz::BdzMphf;
 use crate::durability::Durable as _;
 use crate::error::StoreError;
+use crate::replace::Staged;
 use crate::scripthash_layout::{pack8, unpack8, ShHeadKey, ShHeadValue, SH_HEAD_KEY_LEN};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -184,17 +185,20 @@ impl MphfHead {
         let mp = mphf_path(base);
         let staging = crate::file::tmp_sidecar_path(&mp);
         mphf.write_compact_to(&staging)?;
-        {
-            let mut f = OpenOptions::new()
-                .append(true)
-                .open(&staging)
-                .map_err(|e| StoreError::io(&staging, e))?;
-            f.write_all(&tags)
-                .map_err(|e| StoreError::io(&staging, e))?;
-            f.durable_sync_all()
-                .map_err(|e| StoreError::io(&staging, e))?;
-        }
-        std::fs::rename(&staging, &mp).map_err(|e| StoreError::io(&mp, e))?;
+        let staged = OpenOptions::new()
+            .append(true)
+            .open(&staging)
+            .and_then(|f| {
+                let mut staged = Staged::from_file(f, &staging);
+                staged.write_all(&tags)?;
+                staged.sync()
+            })
+            .map_err(|e| StoreError::io(&staging, e))?;
+        // Replacing the values below syncs this directory too.
+        staged
+            .rename(&mp)
+            .map_err(|e| StoreError::io(&mp, e))?
+            .dir_unsynced();
         let vp = val_path(base);
         crate::file::write_synced_tmp_rename(&vp, &val)?;
         Self::open(base)

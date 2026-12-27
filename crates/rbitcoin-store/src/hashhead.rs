@@ -369,17 +369,6 @@ pub fn discard_grow_part(head_path: &Path) {
     let _ = std::fs::remove_file(mlt_path(&grow));
 }
 
-#[doc(hidden)]
-pub fn install_grown_oa(from: &Path, to: &Path) -> Result<(), StoreError> {
-    match std::fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            std::fs::remove_file(to).map_err(|e| StoreError::io(to, e))?;
-            std::fs::rename(from, to).map_err(|e| StoreError::io(to, e))
-        }
-    }
-}
-
 #[cfg(all(debug_assertions, feature = "testutil"))]
 static FAIL_AHEAD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 #[cfg(all(debug_assertions, feature = "testutil"))]
@@ -905,13 +894,17 @@ impl HashHead {
         cache.flush()?;
         drop(cache);
         fresh.state.lock().unwrap().occupied = n_entries;
-        fresh.flush()?;
-        drop(fresh);
+        let HashHead { file, multi, .. } = fresh;
+        multi.flush()?;
+        drop(multi);
+        let staged = file.into_staged()?;
 
-        install_grown_oa(&grow, &path)?;
+        let renamed = staged
+            .rename_or_remove_first(&path)
+            .map_err(|e| StoreError::io(&path, e))?;
         // A page mark armed on the new geometry must not outlive the rename.
         let dir = head_dir(&path)?;
-        crate::file::fsync_parent_dir(dir).map_err(|e| StoreError::io(dir, e))?;
+        renamed.sync_dir().map_err(|e| StoreError::io(dir, e))?;
         let _ = std::fs::remove_file(mlt_path(&grow));
 
         rbitcoin_log::warn!(

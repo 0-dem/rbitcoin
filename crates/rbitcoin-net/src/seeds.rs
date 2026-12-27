@@ -9,7 +9,7 @@
 
 use bitcoin::p2p::ServiceFlags;
 use rbitcoin_primitives::Network;
-use rbitcoin_store::durability::Durable as _;
+use rbitcoin_store::replace::Staged;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -1514,19 +1514,17 @@ impl AddrMan {
             std::fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            writeln!(f, "{}", Self::PEERS_FILE_MAGIC_V3)?;
-            writeln!(
-                f,
-                "# addr flags seen  (flags: bit0=connected bit1=fast bit2=slow bit3=incompat bit4=fail)"
-            )?;
-            for e in self.entries() {
-                writeln!(f, "{} 0x{:02x} {}", e.addr, e.flags.0, e.last_seen)?;
-            }
-            f.durable_sync_all()?;
+        let mut f = Staged::create(&tmp)?;
+        writeln!(f, "{}", Self::PEERS_FILE_MAGIC_V3)?;
+        writeln!(
+            f,
+            "# addr flags seen  (flags: bit0=connected bit1=fast bit2=slow bit3=incompat bit4=fail)"
+        )?;
+        for e in self.entries() {
+            writeln!(f, "{} 0x{:02x} {}", e.addr, e.flags.0, e.last_seen)?;
         }
-        std::fs::rename(&tmp, path)?;
+        // A power cut may bring the previous peer list back.
+        f.sync()?.rename(path)?.dir_unsynced();
         Ok(())
     }
 }

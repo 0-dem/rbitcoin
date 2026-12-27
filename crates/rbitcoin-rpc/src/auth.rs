@@ -1,6 +1,6 @@
 //! RPC authentication: Bearer token plus optional Core cookie credentials.
 
-use rbitcoin_store::durability::Durable as _;
+use rbitcoin_store::replace::Staged;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -242,27 +242,28 @@ pub fn write_token_file(path: &Path) -> Result<RpcAuth, String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts
+    let f = opts
         .open(&staged)
         .map_err(|e| format!("token create: {e}"))?;
+    let mut f = Staged::from_file(f, &staged);
     let written = f
         .write_all(auth.token.as_bytes())
         .map_err(|e| format!("token write: {e}"))
-        .and_then(|()| f.durable_sync_all().map_err(|e| format!("token sync: {e}")));
-    drop(f);
+        .and_then(|()| f.sync().map_err(|e| format!("token sync: {e}")));
     // A rename replaces an existing name, so refuse one first. The datadir
     // lock keeps a second node out of the gap before the rename.
     let published = written
-        .and_then(|()| match fs::symlink_metadata(path) {
+        .and_then(|token| match fs::symlink_metadata(path) {
             Ok(_) => Err(format!("token create: {} exists", path.display())),
-            Err(_) => Ok(()),
+            Err(_) => Ok(token),
         })
-        .and_then(|()| fs::rename(&staged, path).map_err(|e| format!("token create: {e}")));
-    if let Err(e) = published {
-        let _ = fs::remove_file(&staged);
-        return Err(e);
-    }
-    rbitcoin_store::file::fsync_parent_dir(parent).map_err(|e| format!("token dir sync: {e}"))?;
+        .and_then(|token| token.rename(path).map_err(|e| format!("token create: {e}")))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&staged);
+        })?;
+    published
+        .sync_dir()
+        .map_err(|e| format!("token dir sync: {e}"))?;
     Ok(auth)
 }
 

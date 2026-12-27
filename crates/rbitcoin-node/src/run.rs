@@ -23,7 +23,7 @@ use rbitcoin_primitives::Network;
 use rbitcoin_query::connect::ShWritebehind;
 use rbitcoin_query::{spawn_sh_writebehind, Query, SpendSync};
 use rbitcoin_rpc::{gbt_template_from_hub, run_rpc, HubRegtest, RpcConfig, RpcHandle, RpcRegtest};
-use rbitcoin_store::durability::Durable as _;
+use rbitcoin_store::replace::Staged;
 use rbitcoin_store::StoreError;
 use rbitcoin_sv2::{run_sv2_tp, Sv2TpConfig, Sv2TpHandle};
 use std::collections::HashMap;
@@ -526,13 +526,11 @@ impl DatadirNetwork {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let mut file =
-            crate::lock::no_follow(std::fs::OpenOptions::new().write(true).create_new(true))
-                .open(&tmp)?;
-        std::io::Write::write_all(&mut file, format!("{}\n", self.started).as_bytes())?;
-        file.durable_sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        rbitcoin_store::file::fsync_parent_dir(&self.datadir)
+        let file = crate::lock::no_follow(std::fs::OpenOptions::new().write(true).create_new(true))
+            .open(&tmp)?;
+        let mut staged = Staged::from_file(file, &tmp);
+        std::io::Write::write_all(&mut staged, format!("{}\n", self.started).as_bytes())?;
+        staged.sync()?.rename(path)?.sync_dir()
     }
 }
 
@@ -3138,11 +3136,14 @@ pub fn publish_listener_addr(datadir: &Path, name: &str, addr: SocketAddr) {
     }
     let path = listener_addr_path(datadir, name);
     let tmp = dir.join(format!("{name}.addr.tmp"));
-    if let Err(e) = std::fs::write(&tmp, format!("{addr}\n")) {
-        warn!("listener address {}: {e}", tmp.display());
-        return;
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
+    let staged = match Staged::write(&tmp, format!("{addr}\n").as_bytes()) {
+        Ok(staged) => staged,
+        Err(e) => {
+            warn!("listener address {}: {e}", tmp.display());
+            return;
+        }
+    };
+    if let Err(e) = staged.rename_unsynced(&path) {
         warn!("listener address {}: {e}", path.display());
         return;
     }

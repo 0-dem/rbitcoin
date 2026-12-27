@@ -6,6 +6,7 @@ use crate::hashhead::{HeadOpenOpts, HeadScale};
 use crate::header_table::{HeaderRecord, HeaderTable};
 use crate::height_fence::{FenceRun, HeightFence, MtpRing};
 use crate::point_table::{self, PointRecord};
+use crate::replace::move_file;
 use crate::scripthash::ScriptHashTable;
 use crate::spender_table::SpenderTable;
 use crate::tx_table::{InputRecord, OutputRecord, TxRecord, TxTable};
@@ -276,7 +277,10 @@ pub fn rename_legacy_pairs(dir: &Path, pairs: &[(&str, &str)]) -> Result<(), Sto
                 new
             )));
         }
-        std::fs::rename(&from, &to).map_err(|e| StoreError::io(&from, e))?;
+        // If a power cut brings the old name back, the next open renames again.
+        move_file(&from, &to)
+            .map_err(|e| StoreError::io(&from, e))?
+            .dir_unsynced();
     }
     Ok(())
 }

@@ -13,6 +13,7 @@
 
 use crate::error::StoreError;
 use crate::file::{Synced, TableFile, FILE_HEADER_LEN};
+use crate::replace::move_file;
 use crate::tx_table::{pack_spent_field, unpack_spent_field};
 use rbitcoin_primitives::{le_u64, Fk, TableKind};
 use std::path::Path;
@@ -52,7 +53,10 @@ pub fn spent_ovf_path(dir: &Path) -> Result<std::path::PathBuf, StoreError> {
         }
         (false, true) => {
             eprintln!("store: renaming {LEGACY_SPENDERS_BODY} → {SPENT_OVF_NAME}");
-            std::fs::rename(&legacy, &ovf).map_err(|e| StoreError::io(&legacy, e))?;
+            // If a power cut brings the old name back, the next open renames again.
+            move_file(&legacy, &ovf)
+                .map_err(|e| StoreError::io(&legacy, e))?
+                .dir_unsynced();
         }
         _ => {}
     }
