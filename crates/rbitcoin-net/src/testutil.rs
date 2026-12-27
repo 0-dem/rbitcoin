@@ -39,3 +39,43 @@ pub fn bind_std_loopback() -> (std::net::TcpListener, SocketAddr) {
     let addr = listener.local_addr().expect("std loopback local_addr");
     (listener, addr)
 }
+
+/// The settle generation a [`crate::JoinedRead`] would check now.
+pub fn settle_gen(hub: &crate::MempoolHub) -> u64 {
+    hub.pool_settle_gen()
+}
+
+/// The settle generation a [`crate::JoinedRead`] would sample, after its wait.
+pub fn settle_sample(hub: &crate::MempoolHub) -> u64 {
+    crate::tx_relay::pool_settle(Some(hub))
+}
+
+/// [`crate::JoinedRead::pool_script_txs`], also while the pool is held.
+pub fn script_txs(
+    hub: &crate::MempoolHub,
+    scripthash: &[u8; 32],
+) -> Vec<crate::ElectrumMempoolItem> {
+    hub.scripthash_mempool(scripthash)
+}
+
+/// [`crate::JoinedRead::pool_script_fees`], also while the pool is held.
+pub fn script_fees(hub: &crate::MempoolHub, scripthash: &[u8; 32]) -> Vec<([u8; 32], i64)> {
+    hub.scripthash_mempool_fees(scripthash)
+}
+
+/// [`crate::JoinedRead::pool_indexes`], also while the pool is held.
+pub fn script_indexes(
+    hub: &crate::MempoolHub,
+    scripthash: &[u8; 32],
+    txid: &bitcoin::Txid,
+) -> bool {
+    hub.scripthash_indexes_tx(scripthash, txid)
+}
+
+/// [`crate::JoinedRead::pool_script_delta`], also while the pool is held.
+pub fn script_delta(
+    hub: &crate::MempoolHub,
+    scripthash: &[u8; 32],
+) -> Result<i64, rbitcoin_query::QueryError> {
+    hub.scripthash_unconfirmed_delta(scripthash)
+}

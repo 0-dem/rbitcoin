@@ -5,8 +5,6 @@ fn pin_empty_store_has_no_view(q: &Query) {
         .pin_view(ChainViewKind::ScriptHash, None)
         .unwrap()
         .is_none());
-    let err = q.run_at_chain_view(|_v| Ok(())).unwrap_err();
-    assert!(matches!(err, StoreError::NotFound));
     assert_eq!(q.sample_utxo_view().unwrap(), UtxoViewSample::Empty);
 }
 
@@ -168,44 +166,9 @@ fn pin_stale_sh_job_after_replace(q: &Query, h1b: &HeaderRecord) {
     assert_eq!(q.sh_indexed_through_height(), Some(2));
 }
 
-/// `run_at_chain_view` retries once its pin dies under it, and gives up
-/// with a named error when every attempt sees the tip move.
-fn pin_run_at_chain_view_retries(q: &Query, h1b: &HeaderRecord) {
-    let prev1 = q.header_at_height(Height(1)).unwrap().unwrap().0;
-    let mut calls = 0u32;
-    let (view, n) = q
-        .run_at_chain_view(|view| {
-            calls += 1;
-            if calls == 1 {
-                replace_tip_same_height(q, 2, prev1, h1b.hash, 7);
-                assert!(!view.still_live(q).unwrap());
-            }
-            Ok(calls)
-        })
-        .unwrap();
-    assert!(calls >= 2, "must retry after the pin died, calls={calls}");
-    assert_eq!(n, calls);
-    assert!(view.still_live(q).unwrap());
-    assert_eq!(view.hash, q.pin_chain_view().unwrap().unwrap().hash);
-
-    let mut delta = 7u32;
-    let err = q
-        .run_at_chain_view(|_view| {
-            delta += 1;
-            replace_tip_same_height(q, 2, prev1, h1b.hash, delta);
-            Ok(())
-        })
-        .unwrap_err();
-    assert!(err.to_string().contains("chain view moved"), "{err}");
-    assert!(
-        !err.to_string().contains("corrupt"),
-        "a moved view is not corruption: {err}"
-    );
-}
-
 /// One pad of pins over a spend, two same-height replaces, and a disconnect
 /// to empty: tip and buried pins, as-of scripthash answers, the join slot,
-/// a stale write-behind job, and the pinned-run retry.
+/// and a stale write-behind job.
 #[test]
 fn chain_view_pin_asof_reorg() {
     let (dir, q) = temp_query("chain-view-journey");
@@ -237,7 +200,6 @@ fn chain_view_pin_asof_reorg() {
         view0.still_live(&q).unwrap(),
         "a buried pin survives extension and a higher replace"
     );
-    pin_run_at_chain_view_retries(&q, &h1b);
 
     q.disconnect_tip().unwrap();
     q.disconnect_tip().unwrap();

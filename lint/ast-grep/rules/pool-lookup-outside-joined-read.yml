@@ -1,0 +1,20 @@
+id: pool-lookup-outside-joined-read
+language: rust
+severity: error
+message: A pool miss here can be a tx of a block that is connecting. Use JoinedRead::pool_tx / pool_holds.
+note: The other pool lookups are private to rbitcoin-net. These two stay public for RPC and the tests.
+rule:
+  any:
+    - pattern: $M.get_tx($$$A)
+    - pattern: $M.contains($$$A)
+    - pattern: MempoolHub::get_tx($$$A)
+    - pattern: MempoolHub::contains($$$A)
+    - pattern: rbitcoin_net::MempoolHub::get_tx($$$A)
+    - pattern: rbitcoin_net::MempoolHub::contains($$$A)
+constraints:
+  M:
+    regex: '(^|\W)(m|mp|hub|pool|mempool)(\W*\w*\(\))*$'
+files:
+  - "crates/rbitcoin-esplora/src/**"
+  - "crates/rbitcoin-electrum/src/**"
+  - "lint/ast-grep/fixtures/**"

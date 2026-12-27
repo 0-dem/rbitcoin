@@ -8,7 +8,8 @@ use bitcoin::hashes::Hash;
 use rbitcoin_consensus::ChainParams;
 use rbitcoin_net::RequestMeter;
 use rbitcoin_net::{
-    BlockingRegion, MempoolAnnounce, MempoolHub, PoolOutpoint, TestAcceptRow, TestAcceptVerdict,
+    joined_read, joined_read_at, joined_read_once, BlockingRegion, HoldWait, JoinedRead,
+    MempoolAnnounce, MempoolHub, PoolOutpoint, ReadRefused, TestAcceptRow, TestAcceptVerdict,
 };
 use rbitcoin_primitives::{Fk, Height};
 
@@ -1528,39 +1529,7 @@ fn dispatch_off_worker(
     params: &Value,
     mut work: ElectrumConn,
 ) -> (Result<Value, String>, ElectrumConn, Option<ChainView>) {
-    // Each read samples before it pins, so one that waits out a connect pins
-    // the tip that connect left. A settle refusal ends the pin's retries: a
-    // re-pin on that sample is refused again. A read at a named block never
-    // meets the pool.
-    let at_block = matches!(take_trailing_asof(method, params), Ok((_, Some(_))));
-    let reads_settled = !at_block && method_reads_settled(method, params);
-    let read = |work: &mut ElectrumConn| {
-        let refused = std::cell::Cell::new(false);
-        let settle = reads_settled.then(|| ReadSettle::sample(mp, Some(&refused)));
-        let mut run = |params: &Value, view: Option<&ChainView>, is_asof| {
-            dispatch_pinned(method, params, q, cfg, p, mp, work, view, is_asof, settle)
-        };
-        let (r, view) = if method_stamps_chain_tip(method) {
-            electrum_at_chain_view(q, method, params, |_, params, view, is_asof| {
-                let r = run(params, view, is_asof);
-                if refused.get() {
-                    return Err(StoreError::Stale("chain view moved"));
-                }
-                Ok(r)
-            })
-        } else {
-            (run(params, None, false), None)
-        };
-        (
-            r,
-            view,
-            refused.get() && settle.is_some_and(|s| s.moved(mp)),
-        )
-    };
-    let (mut r, mut view, retry) = read(&mut work);
-    if retry {
-        (r, view, _) = read(&mut work);
-    }
+    let (r, view) = dispatch_stamped(method, params, q, cfg, p, mp, &mut work);
     (r, work, view)
 }
 
@@ -2376,19 +2345,17 @@ async fn pool_status_changed(
     if sent.is_empty() {
         return Some(Vec::new());
     }
+    let q = Arc::clone(query);
     budgeted_blocking(query, move || {
-        let gen = mp.pool_settle_gen();
-        if gen % 2 == 1 {
-            return None;
-        }
-        let changed = sent
-            .iter()
-            .filter(|((txid, vout), was)| {
-                mp.outpoint_pool_status(&chain_outpoint(*txid, *vout)) != *was
-            })
-            .map(|(op, _)| *op)
-            .collect();
-        (mp.pool_settle_gen() == gen).then_some(changed)
+        joined_read_once(&q, Some(&mp), HoldWait::Never, |read| {
+            sent.iter()
+                .filter(|((txid, vout), was)| {
+                    read.pool_outpoint(&chain_outpoint(*txid, *vout)) != *was
+                })
+                .map(|(op, _)| *op)
+                .collect()
+        })
+        .ok()
     })
     .await
     .ok()
@@ -3236,17 +3203,15 @@ pub struct ShNote {
 
 /// The status of a script's pool rows alone, `""` when it has none.
 #[doc(hidden)]
-pub fn pool_side(mempool: Option<&MempoolHub>, sh: &[u8; 32]) -> String {
-    scripthash_status(&pool_rows(mempool, sh))
+pub fn pool_side(read: &JoinedRead<'_>, sh: &[u8; 32]) -> String {
+    scripthash_status(&pool_rows(read, sh))
 }
 
 /// The statuses of `subs`, each given with the [`pool_side`] it last read.
 /// With `heights`, only of those a block at one of them touches or whose pool
 /// side moved.
-#[doc(hidden)]
-pub fn restatus_notes(
-    query: &Query,
-    mempool: Option<&MempoolHub>,
+fn restatus_notes(
+    read: &JoinedRead<'_>,
     subs: &[([u8; 32], String)],
     heights: Option<&[u32]>,
 ) -> Vec<ShNote> {
@@ -3258,12 +3223,12 @@ pub fn restatus_notes(
     let mut touches: Option<Option<Vec<Arc<rbitcoin_query::BlockTouch>>>> = None;
     for (sh, last_pool) in subs {
         let hit = match heights {
-            _ if pool_side(mempool, sh) != *last_pool => true,
+            _ if pool_side(read, sh) != *last_pool => true,
             None => true,
             Some(hs) => touches
                 .get_or_insert_with(|| {
                     hs.iter()
-                        .map(|h| query.block_touch(Height(*h)))
+                        .map(|h| read.query().block_touch(Height(*h)))
                         .collect::<Result<Vec<_>, _>>()
                         .ok()
                 })
@@ -3273,7 +3238,7 @@ pub fn restatus_notes(
         if !hit {
             continue;
         }
-        if let Ok((status, pool)) = scripthash_status_full(query, mempool, sh, &mut None) {
+        if let Ok((status, pool)) = scripthash_status_full(read, sh, &mut None) {
             out.push(ShNote {
                 sh: *sh,
                 status,
@@ -3298,12 +3263,11 @@ pub fn settled_restatus_notes(
     // reads every sub again once the index serves.
     // A read that a fault or an unlink batch overlapped is held the same way.
     let sh_guard = query.sh_read_enter()?;
-    let gen = mempool.map(MempoolHub::pool_settle_gen);
-    if gen.is_some_and(|g| g % 2 == 1) {
-        return None;
-    }
-    let notes = restatus_notes(query, mempool, subs, heights);
-    (mempool.map(MempoolHub::pool_settle_gen) == gen && sh_guard.still_valid()).then_some(notes)
+    let notes = joined_read_once(query, mempool, HoldWait::Never, |read| {
+        restatus_notes(read, subs, heights)
+    })
+    .ok()?;
+    sh_guard.still_valid().then_some(notes)
 }
 
 #[doc(hidden)]
@@ -3525,25 +3489,39 @@ fn method_is_sh_state_only(method: &str) -> bool {
     method == "blockchain.scripthash.unsubscribe"
 }
 
-/// Close one SH dispatch. A guard gone stale means a fault, a rebuild step or
+/// One attempt at an SH read. The guard is held for the whole attempt, so the
+/// rebuild's wipe waits for it, and each attempt of a [`joined_read`] takes a
+/// new one: an unlink batch that a reorg ran under the first is no reason to
+/// refuse the second.
+fn sh_attempt<T>(
+    query: &Query,
+    sh_join: &mut Option<Arc<ShJoinSlot>>,
+    f: impl FnOnce(&mut Option<Arc<ShJoinSlot>>) -> Result<T, String>,
+) -> Result<T, String> {
+    let guard = query
+        .sh_read_enter()
+        .ok_or_else(|| query.sh_unavailable_message().to_string())?;
+    let out = f(sh_join);
+    settle_sh_attempt(guard, query, sh_join, out)
+}
+
+/// Close one SH read. A guard gone stale means a fault, a rebuild step or
 /// an unlink batch overlapped the read: the reply is the 503, and the join the
 /// read filled goes too. It can be short (creates still queued when a fault
 /// cleared them), and a cache hit checks only the tip, so after a rebuild at
 /// the same tip it would be served as whole.
 #[doc(hidden)]
-pub fn settle_sh_dispatch(
-    guard: Option<rbitcoin_query::ShReadGuard>,
+pub fn settle_sh_attempt<T>(
+    guard: rbitcoin_query::ShReadGuard,
     query: &Query,
-    conn: &mut ElectrumConn,
-    out: Result<Value, String>,
-) -> Result<Value, String> {
-    match guard {
-        Some(g) if !g.still_valid() => {
-            conn.sh_join = None;
-            Err(query.sh_unavailable_message().to_string())
-        }
-        _ => out,
+    sh_join: &mut Option<Arc<ShJoinSlot>>,
+    out: Result<T, String>,
+) -> Result<T, String> {
+    if guard.still_valid() {
+        return out;
     }
+    *sh_join = None;
+    Err(query.sh_unavailable_message().to_string())
 }
 
 /// A subscriber tick while the index cannot serve is skipped. `rescan` is set
@@ -3595,110 +3573,94 @@ pub fn electrum_pin_kind(method: &str) -> ChainViewKind {
     }
 }
 
-/// Run `f` at the request's view: the `asof` block, or a pin of the live tip
-/// that [`Query::run_at_view`] retries while it dies mid-read. `f`'s `Err`
-/// ends those retries, and the read answers it.
+/// Run `f` at the request's view: the `asof` block, or a pin of the live tip.
+/// [`joined_read`] runs it again, on a new pin, while the tip moves under it.
 #[doc(hidden)]
-pub fn electrum_at_chain_view<F>(
+pub fn electrum_at_chain_view(
     query: &Query,
+    mempool: Option<&MempoolHub>,
     method: &str,
     params: &Value,
-    mut f: F,
-) -> (Result<Value, String>, Option<ChainView>)
-where
-    F: FnMut(
-        &Query,
-        &Value,
-        Option<&ChainView>,
-        bool,
-    ) -> Result<Result<Value, String>, rbitcoin_query::QueryError>,
-{
-    let reply = |out: Result<Result<Value, String>, rbitcoin_query::QueryError>| {
-        out.unwrap_or_else(|e| Err(e.to_string()))
-    };
-    // A leftover watermark must not choose the error. `asof:` ahead of that
-    // mark is `asof not on chain`; at or behind it the pin succeeds and the
-    // later gate says the index is off. Refuse before any pin.
-    if method_needs_sh_index(method) && !query.sh_history_available() {
-        return (Err(query.sh_unavailable_message().to_string()), None);
-    }
+    mut f: impl FnMut(&JoinedRead<'_>, &Value) -> Result<Value, String>,
+) -> (Result<Value, String>, Option<ChainView>) {
     let kind = electrum_pin_kind(method);
     match take_trailing_asof(method, params) {
         Ok((stripped, Some(hash))) => match query.pin_view(kind, Some(&hash)) {
-            Ok(Some(view)) => {
-                let out = reply(f(query, &stripped, Some(&view), true));
-                match view.still_live(query) {
-                    Ok(true) => (out, Some(view)),
-                    Ok(false) => (Err("asof not on chain".into()), None),
-                    Err(e) => (Err(e.to_string()), None),
-                }
-            }
+            Ok(Some(view)) => match joined_read_at(query, view, |read| f(read, &stripped)) {
+                Ok(out) => (out, Some(view)),
+                Err(ReadRefused::Store(e)) => (Err(e.to_string()), None),
+                Err(_) => (Err("asof not on chain".into()), None),
+            },
             Ok(None) => (Err("asof not on chain".into()), None),
             Err(e) => (Err(e.to_string()), None),
         },
         Ok((stripped, None)) => {
-            match query.run_at_view(kind, |view| f(query, &stripped, Some(view), false)) {
-                Ok((view, inner)) => (inner, Some(view)),
-                Err(StoreError::NotFound) => (reply(f(query, &stripped, None, false)), None),
-                Err(StoreError::Stale(_)) => (Err("chain view moved".into()), None),
+            let pool = mempool.filter(|_| meets_pool(method, &stripped));
+            joined_read(query, pool, |read| match read.pin(kind) {
+                Ok(view) => (f(read, &stripped), view),
                 Err(e) => (Err(e.to_string()), None),
-            }
+            })
+            .unwrap_or_else(|e| match e {
+                StoreError::Stale(moved) => (Err(moved.into()), None),
+                e => (Err(e.to_string()), None),
+            })
         }
         Err(e) => (Err(e), None),
     }
 }
 
-/// Methods whose answer [`rbitcoin_net::require_settled`] guards. They
-/// sample the settle generation before the request's view is pinned. A
-/// history window that ends at a height never meets the pool.
-fn method_reads_settled(method: &str, params: &Value) -> bool {
+/// Whether a stamped method's read asks the pool. A merkle proof and a history
+/// window that ends at a height do not, so they do not wait out a hold.
+fn meets_pool(method: &str, params: &Value) -> bool {
     match method {
-        "blockchain.scripthash.get_balance"
-        | "blockchain.scripthash.listunspent"
-        | "blockchain.scripthash.subscribe"
-        | "blockchain.transaction.get" => true,
+        "blockchain.transaction.get_merkle" => false,
         "blockchain.scripthash.get_history" => {
             parse_get_history_window(params).is_ok_and(|(_, include_mempool)| include_mempool)
         }
-        _ => false,
+        _ => true,
     }
 }
 
-/// A coin read's settle generation ([`rbitcoin_net::pool_settle`]), sampled
-/// before its view is pinned. [`Self::require`] is the read's
-/// [`rbitcoin_net::require_settled`], and a refusal sets `refused`, so the
-/// caller can pin again on a new sample.
+/// One request that runs on the calling thread, and the tip it was answered
+/// at when its method stamps one ([`method_stamps_chain_tip`]).
 #[doc(hidden)]
-#[derive(Clone, Copy)]
-pub struct ReadSettle<'a> {
-    gen: u64,
-    refused: Option<&'a std::cell::Cell<bool>>,
+pub fn dispatch_stamped(
+    method: &str,
+    params: &Value,
+    query: &Query,
+    config: &ElectrumConfig,
+    chain: &ChainParams,
+    mempool: Option<&MempoolHub>,
+    conn: &mut ElectrumConn,
+) -> (Result<Value, String>, Option<ChainView>) {
+    // Refused before any pin, so a leftover watermark does not choose the
+    // error. `unsubscribe` edits the connection's own set: a rebuild is no
+    // reason to refuse it, `--sh-index` off still is.
+    let serves = !method_needs_sh_index(method)
+        || if method_is_sh_state_only(method) {
+            query.sh_index_enabled()
+        } else {
+            query.sh_history_available()
+        };
+    if !serves {
+        return (Err(query.sh_unavailable_message().to_string()), None);
+    }
+    if !method_stamps_chain_tip(method) {
+        let out = dispatch_method(method, params, query, config, chain, mempool, conn);
+        return (out, None);
+    }
+    electrum_at_chain_view(query, mempool, method, params, |read, params| {
+        if method_needs_sh_index(method) {
+            sh_attempt(query, &mut conn.sh_join, |slot| {
+                read_at_view(read, method, params, chain, slot)
+            })
+        } else {
+            read_at_view(read, method, params, chain, &mut conn.sh_join)
+        }
+    })
 }
 
-impl<'a> ReadSettle<'a> {
-    /// Waits out a hold, so it runs off the reactor and before the pin.
-    fn sample(mempool: Option<&MempoolHub>, refused: Option<&'a std::cell::Cell<bool>>) -> Self {
-        Self {
-            gen: rbitcoin_net::pool_settle(mempool),
-            refused,
-        }
-    }
-
-    fn require(self, mempool: Option<&MempoolHub>) -> Result<(), StoreError> {
-        let settled = rbitcoin_net::require_settled(mempool, self.gen);
-        if let (Err(_), Some(refused)) = (&settled, self.refused) {
-            refused.set(true);
-        }
-        settled
-    }
-
-    /// A connect, disconnect or reorg began or ended since the sample. While
-    /// the hold that refused a read is still on, a new sample is refused too.
-    fn moved(self, mempool: Option<&MempoolHub>) -> bool {
-        mempool.is_some_and(|m| m.pool_settle_gen() != self.gen)
-    }
-}
-
+/// [`dispatch_stamped`] without the tip.
 #[doc(hidden)]
 pub fn dispatch_with_join(
     method: &str,
@@ -3709,43 +3671,7 @@ pub fn dispatch_with_join(
     mempool: Option<&MempoolHub>,
     conn: &mut ElectrumConn,
 ) -> Result<Value, String> {
-    if method == "server.version" {
-        if conn.protocol.is_empty() {
-            conn.protocol = negotiate_protocol(params)?;
-        }
-        return Ok(json!([SERVER_VERSION, conn.protocol.as_str()]));
-    }
-    dispatch_pinned(
-        method, params, query, config, chain, mempool, conn, None, false, None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
-#[doc(hidden)]
-pub fn sh_at_view<T>(
-    query: &Query,
-    pinned: Option<&ChainView>,
-    is_asof: bool,
-    asof: Option<[u8; 32]>,
-    sh_join: &mut Option<Arc<ShJoinSlot>>,
-    asof_fn: impl FnOnce(&Query, &ChainView) -> Result<T, String>,
-    slot_fn: impl FnOnce(&Query, &mut Option<Arc<ShJoinSlot>>, &ChainView) -> Result<T, String>,
-    live_fn: impl FnOnce(&Query, &mut Option<Arc<ShJoinSlot>>) -> Result<T, String>,
-) -> Result<T, String> {
-    if let Some(view) = pinned {
-        if is_asof {
-            return asof_fn(query, view);
-        }
-        return slot_fn(query, sh_join, view);
-    }
-    if let Some(hash) = asof {
-        let view = query
-            .pin_sh_chain_view_at(&hash)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "asof not on chain".to_string())?;
-        return asof_fn(query, &view);
-    }
-    live_fn(query, sh_join)
+    dispatch_stamped(method, params, query, config, chain, mempool, conn).0
 }
 
 #[doc(hidden)]
@@ -4019,64 +3945,148 @@ async fn testmempoolaccept_async(
         .collect::<Vec<_>>()))
 }
 
-#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
-#[doc(hidden)]
-pub fn dispatch_pinned(
+/// The arms of [`method_stamps_chain_tip`]. Each answers from `read` alone:
+/// its view, and its look at the pool.
+fn read_at_view(
+    read: &JoinedRead<'_>,
     method: &str,
     params: &Value,
-    query: &Query,
-    config: &ElectrumConfig,
     chain: &ChainParams,
-    mempool: Option<&MempoolHub>,
-    conn: &mut ElectrumConn,
-    pinned: Option<&ChainView>,
-    is_asof: bool,
-    settle: Option<ReadSettle<'_>>,
+    sh_join: &mut Option<Arc<ShJoinSlot>>,
 ) -> Result<Value, String> {
-    // Held for the whole dispatch: the rebuild's wipe waits for it. A read a
-    // fault, a rebuild step or an unlink batch overlapped is not an answer.
-    let sh_guard = if !method_needs_sh_index(method) {
-        None
-    } else if method_is_sh_state_only(method) {
-        // Edits the connection's own set: a rebuild is no reason to refuse it,
-        // `--sh-index` off still is.
-        if !query.sh_index_enabled() {
-            return Err(query.sh_unavailable_message().to_string());
+    let query = read.query();
+    let store_err = |e: StoreError| e.to_string();
+    match method {
+        "blockchain.scripthash.get_history" => history_at_view(read, params, sh_join),
+        "blockchain.scripthash.get_balance" => {
+            let sh = param_scripthash(params, 0)?;
+            let mut b = match read.view() {
+                Some(view) if read.is_at_block() => query.scripthash_balance_in(&sh, &view),
+                Some(view) => query.scripthash_balance_slot_in(&sh, sh_join, &view),
+                None => query.scripthash_balance_slot(&sh, sh_join),
+            }
+            .map_err(store_err)?;
+            outpoint_read_step(query, OutpointReadStep::SettledRead)?;
+            if !read.is_at_block() {
+                b.unconfirmed = read.pool_script_delta(&sh).map_err(store_err)?;
+            }
+            Ok(json!({"confirmed": b.confirmed, "unconfirmed": b.unconfirmed}))
         }
-        None
-    } else {
-        match query.sh_read_enter() {
-            Some(g) => Some(g),
-            None => return Err(query.sh_unavailable_message().to_string()),
+        "blockchain.scripthash.listunspent" => {
+            let sh = param_scripthash(params, 0)?;
+            let u = crate::unspent::scripthash_utxos(read, &sh, sh_join).map_err(store_err)?;
+            Ok(u.iter()
+                .map(|x| {
+                    json!({
+                        "tx_hash": txid_hex(&x.tx_hash),
+                        "tx_pos": x.tx_pos,
+                        "height": x.height,
+                        "value": x.value,
+                    })
+                })
+                .collect())
         }
-    };
-    let out = dispatch_method(
-        method, params, query, config, chain, mempool, conn, pinned, is_asof, settle,
-    );
-    settle_sh_dispatch(sh_guard, query, conn, out)
-}
-
-/// The settle sample a coin read checks. A caller that pinned a view
-/// sampled it first ([`method_reads_settled`]); without a pin it is sampled
-/// here, before the read pins. A read at a named block (`is_asof` pinned, or
-/// a trailing `asof`) never meets the pool, so it does not wait out a hold
-/// and its `0` is never checked.
-fn read_settle<'a>(
-    settle: Option<ReadSettle<'a>>,
-    mempool: Option<&MempoolHub>,
-    is_asof: bool,
-    asof: bool,
-) -> ReadSettle<'a> {
-    if is_asof || asof {
-        return ReadSettle {
-            gen: 0,
-            refused: None,
-        };
+        "blockchain.transaction.get" => transaction_at_view(read, params, chain),
+        "blockchain.transaction.get_merkle" => {
+            let txid = param_txid(params, 0)?;
+            let height = param_u32(params, 1)?;
+            if read.view().is_some_and(|view| height > view.height.0) {
+                return Err("asof not on chain".into());
+            }
+            let proof = query
+                .merkle_proof(Height(height), &txid)
+                .map_err(store_err)?;
+            let merkle: Vec<String> = proof.merkle.iter().map(hash_hex_rev).collect();
+            Ok(json!({
+                "block_height": proof.block_height,
+                "merkle": merkle,
+                "pos": proof.pos,
+            }))
+        }
+        _ => Err(format!("method not found: {method}")),
     }
-    settle.unwrap_or_else(|| ReadSettle::sample(mempool, None))
 }
 
-#[allow(clippy::too_many_arguments)] // call-site args stay unbundled
+fn history_at_view(
+    read: &JoinedRead<'_>,
+    params: &Value,
+    sh_join: &mut Option<Arc<ShJoinSlot>>,
+) -> Result<Value, String> {
+    let query = read.query();
+    let store_err = |e: StoreError| e.to_string();
+    let sh = param_scripthash(params, 0)?;
+    let (filter, include_mempool) = parse_get_history_window(params)?;
+    let mut hist = match read.view() {
+        Some(view) if read.is_at_block() => {
+            query.scripthash_history_filtered_in(&sh, &filter, &view)
+        }
+        Some(view) => query.scripthash_history_filtered_slot_in(&sh, &filter, sh_join, &view),
+        None => query.scripthash_history_filtered_slot(&sh, &filter, sh_join),
+    }
+    .map_err(store_err)?
+    .rows;
+    // Confirmed rows are height-asc from the filter. Mempool (if any) is
+    // appended as a tail — Electrum Cash: only when to_height is -1/omitted.
+    if include_mempool {
+        append_pool_rows(&mut hist, pool_rows(read, &sh));
+    }
+    Ok(hist.iter().map(history_row_json).collect())
+}
+
+fn transaction_at_view(
+    read: &JoinedRead<'_>,
+    params: &Value,
+    chain: &ChainParams,
+) -> Result<Value, String> {
+    let query = read.query();
+    let store_err = |e: StoreError| e.to_string();
+    let txid = param_txid(params, 0)?;
+    let verbose = params
+        .as_array()
+        .and_then(|a| a.get(1))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    outpoint_read_step(query, OutpointReadStep::SettledRead)?;
+    // The row that is confirmed at the pin, so a reorg of its block
+    // also ends the pin. A stored row of a disconnected block is not
+    // an answer, and the mempool's copy can have another witness.
+    if let Some(tip) = read.view().map(|v| v.height) {
+        if let Some((fk, _)) = query
+            .tx_fk_height_by_txid_at(&txid, tip.0)
+            .map_err(store_err)?
+        {
+            let map_missing = |e: StoreError| {
+                if matches!(e, StoreError::Pruned { .. }) {
+                    "pruned".to_string()
+                } else {
+                    e.to_string()
+                }
+            };
+            if verbose {
+                let tx = query.reconstruct_tx(fk).map_err(map_missing)?;
+                return Ok(verbose_tx_from_tx(
+                    query,
+                    &tx,
+                    &txid,
+                    Some((fk, tip)),
+                    chain.network,
+                ));
+            }
+            let raw = query.tx_wire_bytes(fk).map_err(map_missing)?;
+            return Ok(json!(rbitcoin_primitives::hex_encode(&raw)));
+        }
+    }
+    use bitcoin::hashes::Hash;
+    match read.pool_tx(&bitcoin::Txid::from_byte_array(txid)) {
+        Some(tx) if verbose => Ok(verbose_tx_from_tx(query, &tx, &txid, None, chain.network)),
+        Some(tx) => {
+            let raw = bitcoin::consensus::serialize(&tx);
+            Ok(json!(rbitcoin_primitives::hex_encode(&raw)))
+        }
+        None => Err(RAW_TX_NOT_FOUND.into()),
+    }
+}
+
 fn dispatch_method(
     method: &str,
     params: &Value,
@@ -4085,17 +4095,18 @@ fn dispatch_method(
     chain: &ChainParams,
     mempool: Option<&MempoolHub>,
     conn: &mut ElectrumConn,
-    pinned: Option<&ChainView>,
-    is_asof: bool,
-    settle: Option<ReadSettle<'_>>,
 ) -> Result<Value, String> {
-    let settle = |asof: bool| read_settle(settle, mempool, is_asof, asof);
     let protocol = conn.protocol.clone();
     let header_sub = &mut conn.header_sub;
     let sh_subs = &mut conn.sh_subs;
     let sh_join = &mut conn.sh_join;
     match method {
-        "server.version" => Ok(json!([SERVER_VERSION, protocol])),
+        "server.version" => {
+            if conn.protocol.is_empty() {
+                conn.protocol = negotiate_protocol(params)?;
+            }
+            Ok(json!([SERVER_VERSION, conn.protocol.as_str()]))
+        }
         "server.ping" => Ok(Value::Null),
         "server.banner" => Ok(json!(config.banner)),
         "server.donation_address" => Ok(json!(config.donation_address)),
@@ -4147,147 +4158,6 @@ fn dispatch_method(
                 Ok(json!({"count": n, "hex": hexes.concat(), "max": 2016}))
             }
         }
-        "blockchain.scripthash.get_history" => {
-            let (params, asof) = if pinned.is_some() {
-                (params.clone(), None)
-            } else {
-                take_trailing_asof(method, params)?
-            };
-            let sh = param_scripthash(&params, 0)?;
-            let (filter, mut include_mempool) = parse_get_history_window(&params)?;
-            if is_asof || asof.is_some() {
-                include_mempool = false;
-            }
-            let settle = include_mempool.then(|| settle(false));
-            let mut hist = sh_at_view(
-                query,
-                pinned,
-                is_asof,
-                asof,
-                sh_join,
-                |q, view| {
-                    q.scripthash_history_filtered_in(&sh, &filter, view)
-                        .map(|page| page.rows)
-                        .map_err(|e| e.to_string())
-                },
-                |q, slot, view| {
-                    q.scripthash_history_filtered_slot_in(&sh, &filter, slot, view)
-                        .map(|page| page.rows)
-                        .map_err(|e| e.to_string())
-                },
-                |q, slot| {
-                    q.scripthash_history_filtered_slot(&sh, &filter, slot)
-                        .map(|page| page.rows)
-                        .map_err(|e| e.to_string())
-                },
-            )?;
-            // Confirmed rows are height-asc from the filter. Mempool (if any) is
-            // appended as a tail — Electrum Cash: only when to_height is -1/omitted.
-            if let Some(settle) = settle {
-                if let Some(mp) = mempool {
-                    append_mempool_history(&mut hist, mp, &sh);
-                }
-                // A block that confirmed a payment since the pin took it out
-                // of the pool: it is in neither part.
-                settle.require(mempool).map_err(|e| e.to_string())?;
-            }
-            let arr: Vec<Value> = hist.iter().map(history_row_json).collect();
-            Ok(Value::Array(arr))
-        }
-        "blockchain.scripthash.get_balance" => {
-            let (params, asof) = if pinned.is_some() {
-                (params.clone(), None)
-            } else {
-                take_trailing_asof(method, params)?
-            };
-            let sh = param_scripthash(&params, 0)?;
-            let settle = settle(asof.is_some());
-            let mut b = sh_at_view(
-                query,
-                pinned,
-                is_asof,
-                asof,
-                sh_join,
-                |q, view| {
-                    q.scripthash_balance_in(&sh, view)
-                        .map_err(|e| e.to_string())
-                },
-                |q, slot, view| {
-                    q.scripthash_balance_slot_in(&sh, slot, view)
-                        .map_err(|e| e.to_string())
-                },
-                |q, slot| {
-                    q.scripthash_balance_slot(&sh, slot)
-                        .map_err(|e| e.to_string())
-                },
-            )?;
-            outpoint_read_step(query, OutpointReadStep::SettledRead)?;
-            if !is_asof && asof.is_none() {
-                if let Some(mp) = mempool {
-                    b.unconfirmed = mp
-                        .scripthash_unconfirmed_delta(&sh)
-                        .map_err(|e| e.to_string())?;
-                }
-                // A coin whose spend is re-entering the pool counts as
-                // confirmed and no delta takes it off. A first payment that a
-                // block is confirming can be in neither part.
-                settle.require(mempool).map_err(|e| e.to_string())?;
-            }
-            Ok(json!({"confirmed": b.confirmed, "unconfirmed": b.unconfirmed}))
-        }
-        "blockchain.scripthash.listunspent" => {
-            let (params, asof) = if pinned.is_some() {
-                (params.clone(), None)
-            } else {
-                take_trailing_asof(method, params)?
-            };
-            let sh = param_scripthash(&params, 0)?;
-            let settle = settle(asof.is_some());
-            let u = sh_at_view(
-                query,
-                pinned,
-                is_asof,
-                asof,
-                sh_join,
-                |q, view| {
-                    q.scripthash_listunspent_in(&sh, view)
-                        .map_err(|e| e.to_string())
-                },
-                |q, slot, view| {
-                    crate::unspent::scripthash_utxos_with_mempool_slot_in(
-                        q,
-                        mempool,
-                        &sh,
-                        slot,
-                        view,
-                        || settle.require(mempool),
-                    )
-                    .map_err(|e| e.to_string())
-                },
-                |q, slot| {
-                    crate::unspent::scripthash_utxos_with_mempool_slot(
-                        q,
-                        mempool,
-                        &sh,
-                        slot,
-                        || settle.require(mempool),
-                    )
-                    .map_err(|e| e.to_string())
-                },
-            )?;
-            let arr: Vec<Value> = u
-                .iter()
-                .map(|x| {
-                    json!({
-                        "tx_hash": txid_hex(&x.tx_hash),
-                        "tx_pos": x.tx_pos,
-                        "height": x.height,
-                        "value": x.value,
-                    })
-                })
-                .collect();
-            Ok(Value::Array(arr))
-        }
         "blockchain.scripthash.subscribe" => {
             let sh = param_scripthash(params, 0)?;
             if !sh_subs.contains_key(&sh) && sh_subs.len() >= config.max_scripthash_subs {
@@ -4296,10 +4166,15 @@ fn dispatch_method(
                     config.max_scripthash_subs
                 ));
             }
-            let settle = settle(false);
-            let (status, pool) = scripthash_status_full(query, mempool, &sh, sh_join)?;
-            outpoint_read_step(query, OutpointReadStep::SettledRead)?;
-            settle.require(mempool).map_err(|e| e.to_string())?;
+            // Subscribed only once the read is an answer.
+            let (status, pool) = joined_read(query, mempool, |read| {
+                sh_attempt(query, sh_join, |slot| {
+                    let status = scripthash_status_full(read, &sh, slot)?;
+                    outpoint_read_step(query, OutpointReadStep::SettledRead)?;
+                    Ok(status)
+                })
+            })
+            .map_err(|e| e.to_string())??;
             sh_subs.insert(sh, pool);
             Ok(status_json(status))
         }
@@ -4309,103 +4184,32 @@ fn dispatch_method(
         }
         "blockchain.scripthash.get_mempool" => {
             let sh = param_scripthash(params, 0)?;
-            let items = mempool
-                .map(|m| m.scripthash_mempool(&sh))
-                .unwrap_or_default();
-            let visible = if items.is_empty() {
-                None
-            } else {
-                query.sh_visible_through_height()
-            };
-            let mut arr = Vec::with_capacity(items.len());
-            for i in items {
-                if query
-                    .sh_visible_confirm(&i.txid, visible)
-                    .map_err(|e| e.to_string())?
-                    == rbitcoin_query::ShVisibleConfirm::Covered
-                {
-                    continue;
-                }
-                arr.push(json!({
-                    "height": i.height,
-                    "tx_hash": txid_hex(&i.txid),
-                    "fee": i.fee,
-                }));
-            }
-            Ok(Value::Array(arr))
-        }
-        "blockchain.transaction.get" => {
-            let txid = param_txid(params, 0)?;
-            let verbose = params
-                .as_array()
-                .and_then(|a| a.get(1))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let settle = settle(false);
-            outpoint_read_step(query, OutpointReadStep::SettledRead)?;
-            // The row that is confirmed at the pin, so a reorg of its block
-            // also ends the pin. A stored row of a disconnected block is not
-            // an answer, and the mempool's copy can have another witness.
-            if let Some(tip) = pinned.map(|v| v.height).or_else(|| query.tip_height()) {
-                if let Some((fk, _)) = query
-                    .tx_fk_height_by_txid_at(&txid, tip.0)
-                    .map_err(|e| e.to_string())?
-                {
-                    let map_missing = |e: StoreError| {
-                        if matches!(e, StoreError::Pruned { .. }) {
-                            "pruned".to_string()
-                        } else {
-                            e.to_string()
-                        }
+            joined_read(query, mempool, |read| {
+                sh_attempt(query, sh_join, |_| {
+                    let items = read.pool_script_txs(&sh);
+                    let visible = if items.is_empty() {
+                        None
+                    } else {
+                        query.sh_visible_through_height()
                     };
-                    if verbose {
-                        let tx = query.reconstruct_tx(fk).map_err(map_missing)?;
-                        return Ok(verbose_tx_from_tx(
-                            query,
-                            &tx,
-                            &txid,
-                            Some((fk, tip)),
-                            chain.network,
-                        ));
-                    }
-                    let raw = query.tx_wire_bytes(fk).map_err(map_missing)?;
-                    return Ok(json!(rbitcoin_primitives::hex_encode(&raw)));
-                }
-            }
-            if !is_asof {
-                if let Some(mp) = mempool {
-                    use bitcoin::hashes::Hash;
-                    let tid = bitcoin::Txid::from_byte_array(txid);
-                    if let Some(tx) = mp.get_tx(&tid) {
-                        if verbose {
-                            return Ok(verbose_tx_from_tx(query, &tx, &txid, None, chain.network));
+                    let mut arr = Vec::with_capacity(items.len());
+                    for i in items {
+                        let confirm = query
+                            .sh_visible_confirm(&i.txid, visible)
+                            .map_err(|e| e.to_string())?;
+                        if confirm == rbitcoin_query::ShVisibleConfirm::Covered {
+                            continue;
                         }
-                        let raw = bitcoin::consensus::serialize(&tx);
-                        return Ok(json!(rbitcoin_primitives::hex_encode(&raw)));
+                        arr.push(json!({
+                            "height": i.height,
+                            "tx_hash": txid_hex(&i.txid),
+                            "fee": i.fee,
+                        }));
                     }
-                }
-                // In a connect or reorg it can be in neither place.
-                settle.require(mempool).map_err(|e| e.to_string())?;
-            }
-            Err(RAW_TX_NOT_FOUND.into())
-        }
-        "blockchain.transaction.get_merkle" => {
-            let txid = param_txid(params, 0)?;
-            let height = param_u32(params, 1)?;
-            if let Some(view) = pinned {
-                if height > view.height.0 {
-                    return Err("asof not on chain".into());
-                }
-            }
-            let proof = query
-                .merkle_proof(Height(height), &txid)
-                .map_err(|e| e.to_string())?;
-            let merkle: Vec<String> = proof.merkle.iter().map(hash_hex_rev).collect();
-            Ok(json!({
-                "block_height": proof.block_height,
-                "merkle": merkle,
-                "pos": proof.pos,
-            }))
+                    Ok(Value::Array(arr))
+                })
+            })
+            .map_err(|e| e.to_string())?
         }
         "mempool.get_info" => {
             let inc = MempoolHub::relay_fee_btc_per_kb();
@@ -4614,30 +4418,33 @@ pub fn outpoint_status(
     params: &Value,
 ) -> Result<OutpointStatus, String> {
     let (txid, vout) = param_outpoint(params)?;
-    let settle0 = rbitcoin_net::pool_settle(mempool);
+    joined_read(query, mempool, |read| read_outpoint(read, &txid, vout))
+        .map_err(|e| e.to_string())?
+}
+
+fn read_outpoint(
+    read: &JoinedRead<'_>,
+    txid: &[u8; 32],
+    vout: u32,
+) -> Result<OutpointStatus, String> {
+    let query = read.query();
     outpoint_read_step(query, OutpointReadStep::StatusStart)?;
     // A confirmed spend reports the spending block's height, not the tip's:
     // the status then holds until a block touches the outpoint, which is
     // when a tip pushes it.
     let tip = query.tip_height().map(|h| h.0);
-    let funder = confirmed_funder(query, &txid, vout, tip)?;
+    let funder = confirmed_funder(query, txid, vout, tip)?;
     let spender = match funder {
-        Some((create_fk, _)) => confirmed_spender(query, &txid, create_fk, vout, tip)?,
+        Some((create_fk, _)) => confirmed_spender(query, txid, create_fk, vout, tip)?,
         None => None,
     };
-    let pool = mempool
-        .map(|mp| mp.outpoint_pool_status(&chain_outpoint(txid, vout)))
-        .unwrap_or_default();
+    let pool = read.pool_outpoint(&chain_outpoint(*txid, vout));
     let funder_height = funder.map(|(_, h)| i64::from(h)).or(pool.funder_height);
-    let status = OutpointStatus {
+    Ok(OutpointStatus {
         funder_height,
         spender: funder_height.and(spender.or(pool.spender.map(|(t, h)| (t.to_byte_array(), h)))),
         pool,
-    };
-    // A disconnect between the chain reads and the pool read can leave a
-    // funder or spend in neither, or a chain height the tip no longer has.
-    rbitcoin_net::require_settled(mempool, settle0).map_err(|e| e.to_string())?;
-    Ok(status)
+    })
 }
 
 /// The connected tx that creates `txid:vout`, and its height. `None` when
@@ -4987,15 +4794,6 @@ pub fn history_has_txid(hist: &[rbitcoin_query::ScriptHashHistoryItem], txid: &[
     hist.iter().any(|h| h.txid == *txid)
 }
 
-#[doc(hidden)]
-pub fn append_mempool_history(
-    hist: &mut Vec<rbitcoin_query::ScriptHashHistoryItem>,
-    mp: &MempoolHub,
-    sh: &[u8; 32],
-) {
-    append_pool_rows(hist, pool_rows(Some(mp), sh));
-}
-
 fn append_pool_rows(
     hist: &mut Vec<rbitcoin_query::ScriptHashHistoryItem>,
     rows: Vec<rbitcoin_query::ScriptHashHistoryItem>,
@@ -5008,13 +4806,9 @@ fn append_pool_rows(
 }
 
 /// The script's pool txs as history rows, in `get_mempool` order.
-fn pool_rows(
-    mempool: Option<&MempoolHub>,
-    sh: &[u8; 32],
-) -> Vec<rbitcoin_query::ScriptHashHistoryItem> {
-    let items = mempool.map(|mp| mp.scripthash_mempool(sh));
-    let items = items.into_iter().flatten();
-    items
+fn pool_rows(read: &JoinedRead<'_>, sh: &[u8; 32]) -> Vec<rbitcoin_query::ScriptHashHistoryItem> {
+    read.pool_script_txs(sh)
+        .into_iter()
         .map(|item| rbitcoin_query::ScriptHashHistoryItem {
             height: item.height,
             txid: item.txid,
@@ -5046,15 +4840,15 @@ pub fn scripthash_status(hist: &[rbitcoin_query::ScriptHashHistoryItem]) -> Stri
 /// good.
 #[doc(hidden)]
 pub fn scripthash_status_full(
-    query: &Query,
-    mempool: Option<&MempoolHub>,
+    read: &JoinedRead<'_>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
 ) -> Result<(String, String), String> {
-    let mut hist = query
+    let mut hist = read
+        .query()
         .scripthash_history_slot(sh, slot)
         .map_err(|e| e.to_string())?;
-    let rows = pool_rows(mempool, sh);
+    let rows = pool_rows(read, sh);
     let pool = scripthash_status(&rows);
     append_pool_rows(&mut hist, rows);
     Ok((scripthash_status(&hist), pool))

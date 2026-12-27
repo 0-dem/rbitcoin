@@ -3,20 +3,7 @@
 use crate::script_fields::esplora_script_fields;
 use bitcoin::hashes::Hash;
 use bitcoin::{Network, Transaction, Txid};
-use rbitcoin_net::MempoolHub;
-pub use rbitcoin_net::{pool_settle, require_settled};
-
-/// [`pool_settle`] for a read that may name a block. A read at `asof` never
-/// meets the pool, so it does not wait out a connect hold; its `0` is never
-/// checked, since such a read hands the overlay no mempool.
-pub fn settle_unless_asof(mempool: Option<&MempoolHub>, asof: Option<[u8; 32]>) -> u64 {
-    if asof.is_some() {
-        0
-    } else {
-        pool_settle(mempool)
-    }
-}
-
+use rbitcoin_net::{JoinedRead, MempoolHub};
 use rbitcoin_primitives::{Fk, Height};
 
 use rbitcoin_query::{ChainView, Query, QueryError, ScriptHashHistoryItem, ScriptHashUtxo};
@@ -50,26 +37,20 @@ pub enum Listing {
 ///
 /// The routes that return the transaction answer 404 for [`Listing::Gone`],
 /// and there `confirmed: false` means "in the mempool" (`/status` does not
-/// use this). Gone is only answered once the pool has settled since
-/// `settle0` ([`require_settled`]). A pinned `?asof=` view has no mempool and
-/// does not use this.
+/// use this). A read at a named block does not use this.
 pub fn tx_listing(
-    query: &Query,
-    mempool: Option<&MempoolHub>,
+    read: &JoinedRead<'_>,
     tx_fk: Fk,
     txid: &[u8; 32],
-    settle0: u64,
 ) -> Result<Listing, QueryError> {
-    if query.store().is_confirmed_strong(tx_fk)? {
+    if read.query().store().is_confirmed_strong(tx_fk)? {
         return Ok(Listing::Confirmed);
     }
-    if mempool.is_some_and(|m| m.contains(&Txid::from_byte_array(*txid))) {
-        return Ok(Listing::Mempool);
-    }
-    // Confirmed since the first read leaves the mempool and moves the
-    // generation, so it lands here as a refusal and not as Gone.
-    require_settled(mempool, settle0)?;
-    Ok(Listing::Gone)
+    Ok(if read.pool_holds(&Txid::from_byte_array(*txid)) {
+        Listing::Mempool
+    } else {
+        Listing::Gone
+    })
 }
 
 /// Header at `height` on `view`'s chain.
@@ -578,14 +559,12 @@ pub fn prevout_json(
             return Ok(Some(prevout_value(out.script, out.value, network)));
         }
     }
-    if let Some(prev) = mempool.and_then(|m| m.get_tx(&tin.previous_output.txid)) {
-        if let Some(o) = prev.output.get(tin.previous_output.vout as usize) {
-            return Ok(Some(prevout_value(
-                o.script_pubkey.as_bytes().to_vec(),
-                o.value.to_sat(),
-                network,
-            )));
-        }
+    if let Some(o) = mempool.and_then(|m| m.pooled_output(&tin.previous_output)) {
+        return Ok(Some(prevout_value(
+            o.script_pubkey.into_bytes(),
+            o.value.to_sat(),
+            network,
+        )));
     }
     Ok(None)
 }
@@ -658,14 +637,12 @@ fn prevouts_json(
         let prev = wire.input[i].previous_output;
         if let Some(rec) = pfk.and_then(|pfk| outs.get(pfk, prev.vout)) {
             out[i] = Some(prevout_value(rec.script.clone(), rec.value, network));
-        } else if let Some(tx) = mempool.and_then(|m| m.get_tx(&prev.txid)) {
-            if let Some(o) = tx.output.get(prev.vout as usize) {
-                out[i] = Some(prevout_value(
-                    o.script_pubkey.as_bytes().to_vec(),
-                    o.value.to_sat(),
-                    network,
-                ));
-            }
+        } else if let Some(o) = mempool.and_then(|m| m.pooled_output(&prev)) {
+            out[i] = Some(prevout_value(
+                o.script_pubkey.into_bytes(),
+                o.value.to_sat(),
+                network,
+            ));
         }
     }
     Ok(out)

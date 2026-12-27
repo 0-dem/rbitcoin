@@ -140,7 +140,7 @@ fn open_fails_on_a_store_read_error_in_the_scripthash_rebuild() {
 
     let hub = MempoolHub::open(&mp, Arc::clone(&q)).expect("open reads the prevouts");
     let rows = |hub: &MempoolHub, s: &ScriptBuf| -> Vec<[u8; 32]> {
-        hub.scripthash_mempool(&script_hash(s.as_bytes()))
+        rbitcoin_net::testutil::script_txs(hub, &script_hash(s.as_bytes()))
             .iter()
             .map(|r| r.txid)
             .collect()

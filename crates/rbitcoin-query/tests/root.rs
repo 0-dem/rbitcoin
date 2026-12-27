@@ -412,22 +412,6 @@ fn rehash_header(h: &mut HeaderRecord, parent_hash: &[u8; 32]) {
     );
 }
 
-fn replace_tip_same_height(
-    q: &Query,
-    height: u32,
-    prev_fk: Fk,
-    parent_hash: [u8; 32],
-    nonce_delta: u32,
-) -> (HeaderRecord, TxApply) {
-    q.disconnect_tip().unwrap();
-    let (mut h, t) = coinbase_block(height, prev_fk, Some(parent_hash));
-    h.nonce = h.nonce.wrapping_add(nonce_delta);
-    rehash_header(&mut h, &parent_hash);
-    q.connect_block(Height(height), &h, std::slice::from_ref(&t))
-        .unwrap();
-    (h, t)
-}
-
 fn funded_op_true_coinbase(
     h: u32,
     prev: Fk,

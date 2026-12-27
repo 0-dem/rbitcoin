@@ -15,7 +15,7 @@ use rbitcoin_net::fee_history_file;
 use rbitcoin_net::send_queue::peer_out_channel;
 use rbitcoin_net::tx_relay::parent_req::{InvSource, ParentNote};
 use rbitcoin_net::tx_relay::*;
-use rbitcoin_net::BroadcastReject;
+use rbitcoin_net::{joined_read_once, BroadcastReject, HoldWait, ReadRefused};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::Query;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -684,15 +684,15 @@ fn reorg_reaccept_unindexes_the_tx_it_replaces() {
     hub.admit(&old).unwrap();
     hub.note_unbroadcast(old_id);
     let sh = rbitcoin_store::script_hash(old_spk.as_bytes());
-    assert!(hub.scripthash_indexes_tx(&sh, &old_id));
+    assert!(rbitcoin_net::testutil::script_indexes(&hub, &sh, &old_id));
     assert_eq!(hub.unbroadcast_count(), 1);
 
     let back = spend_true(cbs[0], 100_000, op_true_script());
     assert_eq!(hub.reorg_reaccept(std::slice::from_ref(&back)), 1);
     assert!(hub.contains(&back.compute_txid()));
     assert!(!hub.contains(&old_id));
-    assert!(!hub.scripthash_indexes_tx(&sh, &old_id));
-    assert!(hub.scripthash_mempool(&sh).is_empty());
+    assert!(!rbitcoin_net::testutil::script_indexes(&hub, &sh, &old_id));
+    assert!(rbitcoin_net::testutil::script_txs(&hub, &sh).is_empty());
     assert_eq!(hub.unbroadcast_count(), 0);
 }
 
@@ -1399,7 +1399,7 @@ fn unbroadcast_survives_reopen_and_logs_confirm_before_broadcast() {
         "SH reindex must use stored vin aux, not get_txout"
     );
     assert!(
-        !hub2.scripthash_mempool(&sh).is_empty(),
+        !rbitcoin_net::testutil::script_txs(&hub2, &sh).is_empty(),
         "reopen SH index from stored hashes"
     );
     hub2.set_relay_enabled(true);
@@ -1602,16 +1602,16 @@ fn scripthash_reopen_drops_parent_then_child() {
         vec![op_true_out(49_9998_0000)],
     );
     hub.admit(&child).expect("child");
-    assert!(hub.scripthash_mempool(&sh).len() >= 2);
+    assert!(rbitcoin_net::testutil::script_txs(&hub, &sh).len() >= 2);
     hub.flush().unwrap();
     drop(hub);
     let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
     hub.set_relay_enabled(true);
-    assert!(hub.scripthash_mempool(&sh).len() >= 2);
+    assert!(rbitcoin_net::testutil::script_txs(&hub, &sh).len() >= 2);
     assert!(hub.remove_for_block(&[parent.compute_txid()]) >= 1);
-    assert!(!hub.scripthash_mempool(&sh).is_empty());
+    assert!(!rbitcoin_net::testutil::script_txs(&hub, &sh).is_empty());
     assert!(hub.remove_for_block(&[child.compute_txid()]) >= 1);
-    assert!(hub.scripthash_mempool(&sh).is_empty());
+    assert!(rbitcoin_net::testutil::script_txs(&hub, &sh).is_empty());
 }
 
 #[allow(clippy::cognitive_complexity)] // one mempool session: later beats see earlier accepts
@@ -1696,10 +1696,10 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     );
     let spent = hub.spent_outpoints();
     assert!(spent.contains(&op0));
-    let rows = hub.scripthash_mempool(&sh);
+    let rows = rbitcoin_net::testutil::script_txs(&hub, &sh);
     assert!(rows.len() >= 2);
     assert!(rows.iter().any(|r| r.height == -1));
-    let delta = hub.scripthash_unconfirmed_delta(&sh).unwrap();
+    let delta = rbitcoin_net::testutil::script_delta(&hub, &sh).unwrap();
     assert_eq!(delta, 50_0000_0000 - 2_000 - 50_0000_0000 - 50_0000_0000);
     assert!(hub.is_relay_servable(&wtxid, hub.next_relay_seq.load(Ordering::Relaxed)));
     assert!(hub.remove_for_block(&[parent.compute_txid()]) >= 1);
@@ -1827,10 +1827,16 @@ fn accept_stage_meters_then_expiry_drops_stale_child() {
     let z = hub.sample_reset_perf();
     assert_eq!(z.accepts, 0);
     let unused = script_hash(&[0x00]);
-    assert_eq!(hub.scripthash_unconfirmed_delta(&unused).unwrap(), 0);
+    assert_eq!(
+        rbitcoin_net::testutil::script_delta(&hub, &unused).unwrap(),
+        0
+    );
     let s = hub.sample_reset_perf();
     assert_eq!(s.delta_prevouts, 0);
-    assert_eq!(hub.scripthash_unconfirmed_delta(&sh).unwrap(), -fee_sum);
+    assert_eq!(
+        rbitcoin_net::testutil::script_delta(&hub, &sh).unwrap(),
+        -fee_sum
+    );
 
     // `mempool_expiry.py`: a new tx past -mempoolexpiry drops every
     // older tx with its child, and keeps prioritisetransaction.
@@ -1871,7 +1877,7 @@ fn missing_vin_aux_batches_class_a_on_open() {
         "missing-aux fill must batch Class A, not get_txout"
     );
     assert!(
-        !hub.scripthash_mempool(&sh).is_empty(),
+        !rbitcoin_net::testutil::script_txs(&hub, &sh).is_empty(),
         "batch-fill the vin that lacked aux"
     );
 }
@@ -1963,11 +1969,11 @@ fn open_reads_each_confirmed_parent_once_for_its_spent_outputs() {
     for (tx, spent) in &spends {
         assert!(hub.try_contains(&tx.compute_txid()));
         let Some(spent) = spent else { continue };
-        let rows: Vec<[u8; 32]> = hub
-            .scripthash_mempool(&script_hash(spent.as_bytes()))
-            .iter()
-            .map(|r| r.txid)
-            .collect();
+        let rows: Vec<[u8; 32]> =
+            rbitcoin_net::testutil::script_txs(&hub, &script_hash(spent.as_bytes()))
+                .iter()
+                .map(|r| r.txid)
+                .collect();
         assert_eq!(
             rows,
             vec![tx.compute_txid().to_byte_array()],
@@ -2441,8 +2447,7 @@ fn get_coin_decodes_once_and_skips_mtp_without_time_lock() {
         "the tip coinbase is inside the maturity window, got {err}"
     );
     assert!(
-        !hub.scripthash_mempool(&script_hash(spk.as_bytes()))
-            .is_empty(),
+        !rbitcoin_net::testutil::script_txs(&hub, &script_hash(spk.as_bytes())).is_empty(),
         "output script must still hit SH overlay"
     );
     let err = hub.admit(&confirmed).unwrap_err();
@@ -2688,7 +2693,9 @@ fn child_failure_restores_the_replaced_conflict() {
     hub.admit_from(&victim, TxOrigin::Local).expect("victim");
     hub.note_unbroadcast(victim_id);
     assert_eq!(ann_rx.try_recv().expect("victim announce").txid, victim_id);
-    assert!(hub.scripthash_indexes_tx(&sh, &victim_id));
+    assert!(rbitcoin_net::testutil::script_indexes(
+        &hub, &sh, &victim_id
+    ));
     assert!(hub.relay_indexed(&victim_id));
     assert!(hub.is_local_origin(&victim_id));
     assert!(hub.is_unbroadcast(&victim_id));
@@ -2725,13 +2732,17 @@ fn child_failure_restores_the_replaced_conflict() {
     ));
     assert!(peer_tx(&hub, &parent, 7).is_err());
     assert!(!hub.contains(&parent_id), "the failed parent rolls back");
-    assert!(!hub.scripthash_indexes_tx(&sh, &parent_id));
+    assert!(!rbitcoin_net::testutil::script_indexes(
+        &hub, &sh, &parent_id
+    ));
     assert!(!hub.relay_indexed(&parent_id));
     assert!(
         hub.contains(&victim_id),
         "the conflict the parent replaced is restored"
     );
-    assert!(hub.scripthash_indexes_tx(&sh, &victim_id));
+    assert!(rbitcoin_net::testutil::script_indexes(
+        &hub, &sh, &victim_id
+    ));
     assert!(hub.relay_indexed(&victim_id));
     assert!(
         hub.is_local_origin(&victim_id),
@@ -3235,7 +3246,7 @@ fn purge_confirmed_drops_relay_maps() {
     let child_id = child.compute_txid();
     let w = parent.compute_wtxid();
     assert!(hub.relay_seq_of(&w).is_some());
-    let mempool_delta = hub.scripthash_unconfirmed_delta(&sh).unwrap();
+    let mempool_delta = rbitcoin_net::testutil::script_delta(&hub, &sh).unwrap();
     let tip_h = q.tip_height().unwrap().0;
     let fk = q.tip_header_fk().unwrap().unwrap();
     let rec = q.get_header(fk).unwrap();
@@ -3268,7 +3279,7 @@ fn purge_confirmed_drops_relay_maps() {
         fee_hub.fee_dirty.load(std::sync::atomic::Ordering::Acquire),
         "dropping a confirmed leftover dirties fees"
     );
-    let leftover_delta = hub.scripthash_unconfirmed_delta(&sh).unwrap();
+    let leftover_delta = rbitcoin_net::testutil::script_delta(&hub, &sh).unwrap();
     assert_ne!(
         leftover_delta, mempool_delta,
         "covered parent output leaves unconfirmed"
@@ -3696,6 +3707,13 @@ fn maintenance_drops_reloaded_txs_whose_parent_is_gone() {
     drop(reopened);
 }
 
+/// A read whose answer is a miss, so it stands only on a settled pool.
+fn settled_read(mp: &MempoolHub) -> Result<(), ReadRefused> {
+    joined_read_once(&mp.query, Some(mp), HoldWait::Bounded, |read| {
+        assert!(!read.pool_holds(&Txid::all_zeros()));
+    })
+}
+
 /// Template hold semantics: nested holds defer publication until outer drop,
 /// API reads wait out a connect hold (counting wait metrics), give up once per
 /// hold when the bound expires (refusing & counting), and a fresh hold waits again.
@@ -3733,8 +3751,8 @@ fn template_hold_drop_and_api_settle_wait_bounds() {
     let hold = mp.template_hold();
     let bg = Arc::clone(&mp);
     let read = std::thread::spawn(move || {
-        let settle0 = pool_settle(Some(&bg));
-        (settle0, require_settled(Some(&bg), settle0).is_ok())
+        let settle0 = rbitcoin_net::testutil::settle_sample(&bg);
+        (settle0, settled_read(&bg).is_ok())
     });
     let parked = Instant::now();
     while mp.settle_waiters() == 0 {
@@ -3757,21 +3775,21 @@ fn template_hold_drop_and_api_settle_wait_bounds() {
     let refused = SETTLE_WAITS.refused.total();
     let hold = mp.template_hold();
     let t0 = Instant::now();
-    let settle0 = pool_settle(Some(&mp));
+    let settle0 = rbitcoin_net::testutil::settle_sample(&mp);
     assert!(t0.elapsed() >= Duration::from_millis(100));
     assert_eq!(settle0 % 2, 1);
-    assert!(require_settled(Some(&mp), settle0).is_err());
+    assert!(matches!(settled_read(&mp), Err(ReadRefused::Held)));
     assert!(SETTLE_WAITS.gave_up.total() > gave_up);
     assert!(SETTLE_WAITS.refused.total() > refused);
     let t1 = Instant::now();
     for _ in 0..5 {
-        assert_eq!(pool_settle(Some(&mp)) % 2, 1);
+        assert_eq!(rbitcoin_net::testutil::settle_sample(&mp) % 2, 1);
     }
     assert!(t1.elapsed() < Duration::from_millis(100));
     drop(hold);
     let again = mp.template_hold();
     let t2 = Instant::now();
-    assert_eq!(pool_settle(Some(&mp)) % 2, 1);
+    assert_eq!(rbitcoin_net::testutil::settle_sample(&mp) % 2, 1);
     assert!(t2.elapsed() >= Duration::from_millis(100));
     // Holds nest per thread, so this one ends before the next hub's holds.
     drop(again);
@@ -3787,9 +3805,9 @@ fn template_hold_drop_and_api_settle_wait_bounds() {
         // for the read already waiting.
         mp.set_settle_wait_max(Duration::from_secs(30));
         let hold = mp.template_hold();
-        let first = mp.pool_settle_gen();
+        let first = rbitcoin_net::testutil::settle_gen(&mp);
         let bg = Arc::clone(&mp);
-        let read = std::thread::spawn(move || pool_settle(Some(&bg)));
+        let read = std::thread::spawn(move || rbitcoin_net::testutil::settle_sample(&bg));
         let parked = Instant::now();
         while mp.settle_waiters() == 0 {
             assert!(parked.elapsed() < Duration::from_secs(10), "never waited");
@@ -3810,7 +3828,7 @@ fn template_hold_drop_and_api_settle_wait_bounds() {
             "the waiting read kept its old bound"
         );
         let t0 = Instant::now();
-        assert_eq!(pool_settle(Some(&mp)), first + 2);
+        assert_eq!(rbitcoin_net::testutil::settle_sample(&mp), first + 2);
         assert!(
             t0.elapsed() >= bound,
             "a read in the next hold did not wait"
@@ -3824,34 +3842,50 @@ fn template_hold_drop_and_api_settle_wait_bounds() {
     // a read that sampled during a reorg is still refused when a connect
     // inside that reorg ends its window.
     let (_dir4, mp) = tiny_hub();
-    let even = mp.pool_settle_gen();
+    let even = rbitcoin_net::testutil::settle_gen(&mp);
     assert_eq!(even % 2, 0);
     {
         let _hold = mp.connect_hold();
         assert_eq!(mp.template_mark_gen() % 2, 1, "templates wait");
-        assert_eq!(mp.pool_settle_gen(), even, "reads go on");
+        assert_eq!(rbitcoin_net::testutil::settle_gen(&mp), even, "reads go on");
         let window = mp.settle_window();
-        assert_eq!(mp.pool_settle_gen(), even, "not open until the tip moves");
+        assert_eq!(
+            rbitcoin_net::testutil::settle_gen(&mp),
+            even,
+            "not open until the tip moves"
+        );
         window.open();
         window.open();
-        assert_eq!(mp.pool_settle_gen(), even + 1, "open once");
+        assert_eq!(
+            rbitcoin_net::testutil::settle_gen(&mp),
+            even + 1,
+            "open once"
+        );
         drop(window);
-        assert_eq!(mp.pool_settle_gen(), even + 2, "closed after the strip");
+        assert_eq!(
+            rbitcoin_net::testutil::settle_gen(&mp),
+            even + 2,
+            "closed after the strip"
+        );
         assert_eq!(mp.template_mark_gen() % 2, 1, "templates still wait");
     }
     assert_eq!(mp.template_mark_gen() % 2, 0);
-    let even = mp.pool_settle_gen();
+    let even = rbitcoin_net::testutil::settle_gen(&mp);
     {
         let _reorg = mp.template_hold();
-        let held = mp.pool_settle_gen();
+        let held = rbitcoin_net::testutil::settle_gen(&mp);
         assert_eq!(held, even + 1, "a reorg holds reads");
         let _nested = mp.connect_hold();
         let window = mp.settle_window();
         window.open();
         drop(window);
-        assert_eq!(mp.pool_settle_gen(), held, "a nested window moves nothing");
+        assert_eq!(
+            rbitcoin_net::testutil::settle_gen(&mp),
+            held,
+            "a nested window moves nothing"
+        );
     }
-    assert_eq!(mp.pool_settle_gen(), even + 2);
+    assert_eq!(rbitcoin_net::testutil::settle_gen(&mp), even + 2);
 
     // 6. A window reports how long it held reads when it closes, and a window
     // that never opened reports nothing.
@@ -3882,7 +3916,7 @@ fn a_give_up_wakes_reads_already_parked_on_the_hold() {
     let hold = mp.template_hold();
     let first = {
         let mp = Arc::clone(&mp);
-        std::thread::spawn(move || pool_settle(Some(&mp)))
+        std::thread::spawn(move || rbitcoin_net::testutil::settle_sample(&mp))
     };
     let start = Instant::now();
     while mp.settle_waiters() == 0 {
@@ -3891,7 +3925,7 @@ fn a_give_up_wakes_reads_already_parked_on_the_hold() {
     }
     std::thread::sleep(Duration::from_millis(500));
     let t0 = Instant::now();
-    assert_eq!(pool_settle(Some(&mp)) % 2, 1);
+    assert_eq!(rbitcoin_net::testutil::settle_sample(&mp) % 2, 1);
     assert!(
         t0.elapsed() < Duration::from_millis(1000),
         "a parked read waited out its own bound after another read gave up: {:?}",
@@ -4167,8 +4201,11 @@ fn hub_accept_remove_with_map_utxo_path() {
     assert!(hub.fee_histogram().is_empty());
     assert!(hub.estimate_fee_btc_per_kb(2) < 0.0 || hub.estimate_fee_btc_per_kb(2) >= 0.0);
     assert!(MempoolHub::relay_fee_btc_per_kb() > 0.0);
-    assert!(hub.scripthash_mempool(&[0u8; 32]).is_empty());
-    assert_eq!(hub.scripthash_unconfirmed_delta(&[0u8; 32]).unwrap(), 0);
+    assert!(rbitcoin_net::testutil::script_txs(&hub, &[0u8; 32]).is_empty());
+    assert_eq!(
+        rbitcoin_net::testutil::script_delta(&hub, &[0u8; 32]).unwrap(),
+        0
+    );
     assert!(hub.list_live().is_empty());
     assert!(!hub.contains_wtxid(&Wtxid::from_byte_array([0u8; 32])));
     assert!(hub
@@ -8546,7 +8583,7 @@ fn reorg_before_commit_rechecks_finality_maturity_and_bip68() {
     };
     let in_sh_mempool = |script: &ScriptBuf, txid: &Txid| {
         let want = txid.to_byte_array();
-        hub.scripthash_mempool(&script_hash(script.as_bytes()))
+        rbitcoin_net::testutil::script_txs(&hub, &script_hash(script.as_bytes()))
             .iter()
             .any(|item| item.txid == want)
     };
@@ -8831,7 +8868,7 @@ fn named_tokio_rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// `pool_settle` returns immediately on a Tokio reactor worker, and waits out
+/// A settle sample returns immediately on a Tokio reactor worker, and waits out
 /// an active hold inside a `BlockingRegion`.
 #[test]
 fn pool_settle_reactor_fast_return_and_blocking_region_wait() {
@@ -8844,7 +8881,7 @@ fn pool_settle_reactor_fast_return_and_blocking_region_wait() {
     let bg = Arc::clone(&mp);
     let t0 = Instant::now();
     let gen = rt.block_on(async move {
-        tokio::spawn(async move { pool_settle(Some(&bg)) })
+        tokio::spawn(async move { rbitcoin_net::testutil::settle_sample(&bg) })
             .await
             .unwrap()
     });
@@ -8857,7 +8894,7 @@ fn pool_settle_reactor_fast_return_and_blocking_region_wait() {
     let join = rt.spawn_blocking(move || {
         let _region = rbitcoin_net::reactor::BlockingRegion::enter();
         started_tx.send(()).unwrap();
-        pool_settle(Some(&bg))
+        rbitcoin_net::testutil::settle_sample(&bg)
     });
     started_rx.recv().unwrap();
     std::thread::sleep(Duration::from_millis(80));
@@ -9782,11 +9819,11 @@ fn scripthash_mempool_rows_follow_the_electrum_order() {
         want.push((-1, child.compute_txid().to_string()));
     }
     want.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let got: Vec<(i64, String)> = hub
-        .scripthash_mempool(&script_hash(spk.as_bytes()))
-        .iter()
-        .map(|r| (r.height, Txid::from_byte_array(r.txid).to_string()))
-        .collect();
+    let got: Vec<(i64, String)> =
+        rbitcoin_net::testutil::script_txs(&hub, &script_hash(spk.as_bytes()))
+            .iter()
+            .map(|r| (r.height, Txid::from_byte_array(r.txid).to_string()))
+            .collect();
     assert_eq!(got, want);
 }
 
@@ -9810,23 +9847,23 @@ fn mempool_scripthash_views_skip_outputs_electrs_does_not_index() {
     hub.admit(&tx).expect("accept");
     let txid = tx.compute_txid().to_byte_array();
     let rows = |s: &ScriptBuf| -> Vec<[u8; 32]> {
-        hub.scripthash_mempool(&script_hash(s.as_bytes()))
+        rbitcoin_net::testutil::script_txs(&hub, &script_hash(s.as_bytes()))
             .iter()
             .map(|r| r.txid)
             .collect()
     };
     assert_eq!(rows(&spk), vec![txid]);
     assert!(rows(&op_return).is_empty(), "electrs indexes no row for it");
-    assert!(hub
-        .scripthash_mempool_fees(&script_hash(op_return.as_bytes()))
-        .is_empty());
+    assert!(
+        rbitcoin_net::testutil::script_fees(&hub, &script_hash(op_return.as_bytes())).is_empty()
+    );
     // A hub opened over the saved pool builds the index again from every
     // live transaction.
     hub.flush().expect("shutdown flush");
     drop(hub);
     let hub = MempoolHub::open(&mp, Arc::clone(&q)).unwrap();
     let rows = |s: &ScriptBuf| -> Vec<[u8; 32]> {
-        hub.scripthash_mempool(&script_hash(s.as_bytes()))
+        rbitcoin_net::testutil::script_txs(&hub, &script_hash(s.as_bytes()))
             .iter()
             .map(|r| r.txid)
             .collect()
@@ -9919,11 +9956,11 @@ fn trusted_spend_of_a_skipped_script_stays_out_of_its_scripthash_view() {
     both.sort_unstable();
     let check = |hub: &MempoolHub, beat: &str| {
         let rows = |s: &ScriptBuf| -> Vec<[u8; 32]> {
-            let mut v: Vec<[u8; 32]> = hub
-                .scripthash_mempool(&script_hash(s.as_bytes()))
-                .iter()
-                .map(|r| r.txid)
-                .collect();
+            let mut v: Vec<[u8; 32]> =
+                rbitcoin_net::testutil::script_txs(hub, &script_hash(s.as_bytes()))
+                    .iter()
+                    .map(|r| r.txid)
+                    .collect();
             v.sort_unstable();
             v
         };
@@ -10052,7 +10089,7 @@ fn open_indexes_a_marked_spend_whose_confirmed_parent_the_head_lost() {
         "the mark is saved"
     );
     let rows = |s: &ScriptBuf| -> Vec<[u8; 32]> {
-        hub.scripthash_mempool(&script_hash(s.as_bytes()))
+        rbitcoin_net::testutil::script_txs(&hub, &script_hash(s.as_bytes()))
             .iter()
             .map(|r| r.txid)
             .collect()
@@ -12308,7 +12345,9 @@ fn pair_publish_keeps_make_room_victim_re_admitted_before_publish() {
     hub.prioritise_tx(victim_id, 50_000);
     hub.admit(&victim).expect("re-admit victim");
     assert!(hub.relay_seq_of(&victim_w).is_some());
-    assert!(hub.scripthash_indexes_tx(&sh, &victim_id));
+    assert!(rbitcoin_net::testutil::script_indexes(
+        &hub, &sh, &victim_id
+    ));
 }
 
 #[test]
@@ -12324,7 +12363,7 @@ fn submitpackage_trimmed_pass1_replacement_unindexes_all_side_tables() {
     hub.admit_from(&old, TxOrigin::Local).expect("old");
     hub.note_unbroadcast(old_id);
     hub.admit(&high).expect("high");
-    assert!(hub.scripthash_indexes_tx(&sh, &old_id));
+    assert!(rbitcoin_net::testutil::script_indexes(&hub, &sh, &old_id));
     assert!(hub.relay_indexed(&old_id));
     assert!(hub.is_local_origin(&old_id));
     assert!(hub.is_unbroadcast(&old_id));
@@ -12341,7 +12380,7 @@ fn submitpackage_trimmed_pass1_replacement_unindexes_all_side_tables() {
     assert!(!hub.contains(&rep_id));
     assert!(!hub.contains(&old_id));
     assert!(
-        !hub.scripthash_indexes_tx(&sh, &old_id),
+        !rbitcoin_net::testutil::script_indexes(&hub, &sh, &old_id),
         "sh_index leaked replaced {old_id}"
     );
     assert!(
@@ -12582,7 +12621,7 @@ fn package_success_unindexes_make_room_protecting_evictions() {
     assert!(hub.contains(&parent_id) && hub.contains(&child_id));
     assert!(!hub.contains(&victim_id));
     assert!(
-        !hub.scripthash_indexes_tx(&sh, &victim_id),
+        !rbitcoin_net::testutil::script_indexes(&hub, &sh, &victim_id),
         "sh_index leaked make_room eviction {victim_id}"
     );
     assert!(

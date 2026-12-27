@@ -187,7 +187,9 @@ fn outspend_json_spent_includes_vin() {
         )
         .unwrap();
     q.store().rebuild_height_fence().unwrap();
-    let v = outspend_json(&q, None, &[0xcb; 32], 0, Some(&view), 0).unwrap();
+    let v = rbitcoin_net::joined_read_at(&q, view, |read| outspend_json(read, &[0xcb; 32], 0))
+        .unwrap()
+        .unwrap();
     assert_eq!(v["spent"], true, "{v}");
     assert!(v.get("txid").is_some(), "{v}");
     assert_eq!(v["vin"], 0, "outspend vin from spent slot: {v}");
@@ -201,15 +203,10 @@ fn outspend_json_spent_includes_vin() {
     {
         let _ = q.store().sample_reset_tip_txid_lookups();
         let mut body = Vec::new();
-        rbitcoin_esplora::handlers::write_outspends(
-            &mut body,
-            &q,
-            None,
-            &[0xcb; 32],
-            30,
-            Some(&view),
-            0,
-        )
+        rbitcoin_net::joined_read_at(&q, view, |read| {
+            rbitcoin_esplora::handlers::write_outspends(&mut body, read, &[0xcb; 32], 30)
+        })
+        .unwrap()
         .unwrap();
         let slots: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
         assert_eq!(slots.len(), 30);

@@ -879,6 +879,8 @@ pub fn rpc_to_rest(v: Value) -> RestReply {
     } else if code == ERR_INVALID_PARAMETER || code == ERR_INVALID_PARAMS || code == ERR_TYPE_ERROR
     {
         axum::http::StatusCode::BAD_REQUEST
+    } else if msg.contains("chain view moved") {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
     } else {
         axum::http::StatusCode::INTERNAL_SERVER_ERROR
     };

@@ -357,7 +357,7 @@ fn restatus_notes_scans_intermediate_tick_heights() {
         let _ = q.sample_reset_sh_posting_loads();
         let _ = q.sample_reset_block_touch_builds();
     }
-    let only_tip = restatus_notes(&q, None, &[(sh, String::new())], Some(&[1]));
+    let only_tip = settled_restatus_notes(&q, None, &[(sh, String::new())], Some(&[1])).unwrap();
     assert!(
         only_tip.is_empty(),
         "height 1 does not touch the OP_TRUE script"
@@ -368,7 +368,7 @@ fn restatus_notes_scans_intermediate_tick_heights() {
         0,
         "an untouched subscription loads no posting list"
     );
-    let again = restatus_notes(&q, None, &[(sh, String::new())], Some(&[1]));
+    let again = settled_restatus_notes(&q, None, &[(sh, String::new())], Some(&[1])).unwrap();
     assert!(again.is_empty());
     #[cfg(debug_assertions)]
     assert_eq!(
@@ -376,11 +376,12 @@ fn restatus_notes_scans_intermediate_tick_heights() {
         1,
         "every connection shares one touch set per block"
     );
-    let range = restatus_notes(&q, None, &[(sh, String::new())], Some(&[1, 0]));
+    let range = settled_restatus_notes(&q, None, &[(sh, String::new())], Some(&[1, 0])).unwrap();
     assert_eq!(range.len(), 1, "range must include the height-0 create");
     // A height whose touch set cannot be read (no block at 7) could have
     // touched any script, so every subscription is read again.
-    let unreadable = restatus_notes(&q, None, &[(sh, String::new())], Some(&[1, 7]));
+    let unreadable =
+        settled_restatus_notes(&q, None, &[(sh, String::new())], Some(&[1, 7])).unwrap();
     assert_eq!(
         unreadable.len(),
         1,
@@ -569,15 +570,15 @@ fn assert_sh_degraded_and_stale_join() {
     );
     assert!(sh_tick_blocked(&q, &mut rescan), "degraded: skip");
     assert!(rescan, "every sub is read again once it serves");
-    let stale = settle_sh_dispatch(guard, &q, &mut conn, Ok(json!("short")));
+    let stale = settle_sh_attempt(guard.unwrap(), &q, &mut conn.sh_join, Ok("short"));
     assert_eq!(stale.unwrap_err(), "scripthash index rebuilding");
     assert!(conn.sh_join.is_none(), "the short join is not cached");
 
     let (_dir2, healthy) = tmp_store();
     conn.sh_join = Some(rbitcoin_query::testutil::sh_join_slot_small());
-    let guard = healthy.sh_read_enter();
-    let ok = settle_sh_dispatch(guard, &healthy, &mut conn, Ok(json!("whole")));
-    assert_eq!(ok.unwrap(), json!("whole"));
+    let guard = healthy.sh_read_enter().unwrap();
+    let ok = settle_sh_attempt(guard, &healthy, &mut conn.sh_join, Ok("whole"));
+    assert_eq!(ok.unwrap(), "whole");
     assert!(conn.sh_join.is_some());
 }
 
@@ -2244,11 +2245,19 @@ fn replace_block(q: &Query) {
 /// answered with nothing ahead of it means those reads pushed nothing. Once
 /// the pool is released, the next tick pushes the dropped script's null.
 async fn ping_then_null_push(pad: &mut PoolPad, hold: rbitcoin_net::tx_relay::TemplateHold<'_>) {
-    assert_eq!(pad.mp.pool_settle_gen() % 2, 1, "the hold is out");
+    assert_eq!(
+        rbitcoin_net::testutil::settle_gen(&pad.mp) % 2,
+        1,
+        "the hold is out"
+    );
     let ping = pad.call(9, "server.ping", json!([])).await;
     assert_eq!(ping["id"], 9, "pushed while the pool was held: {ping}");
     drop(hold);
-    assert_eq!(pad.mp.pool_settle_gen() % 2, 0, "the hold is back");
+    assert_eq!(
+        rbitcoin_net::testutil::settle_gen(&pad.mp) % 2,
+        0,
+        "the hold is back"
+    );
     tokio::time::advance(Duration::from_millis(60)).await;
     let push = pad.read().await;
     assert_eq!(push["method"], "blockchain.scripthash.subscribe", "{push}");
@@ -2258,7 +2267,7 @@ async fn ping_then_null_push(pad: &mut PoolPad, hold: rbitcoin_net::tx_relay::Te
 
 /// The coin reads of `sh`, and of a script nothing pays yet: its first payment
 /// can be in neither part of a read that straddles a connect.
-fn coin_read_calls(sh: &Value) -> [(&'static str, Value); 8] {
+fn coin_read_calls(sh: &Value) -> [(&'static str, Value); 9] {
     let mut txid = [0u8; 32];
     txid[31] = 0xce;
     let op = json!([rbitcoin_primitives::display_hash_hex(txid), 0]);
@@ -2272,6 +2281,7 @@ fn coin_read_calls(sh: &Value) -> [(&'static str, Value); 8] {
         ("blockchain.scripthash.listunspent", json!([unpaid])),
         ("blockchain.scripthash.get_balance", json!([unpaid])),
         ("blockchain.scripthash.subscribe", json!([unpaid])),
+        ("blockchain.scripthash.get_mempool", json!([sh])),
     ]
 }
 
@@ -2304,7 +2314,9 @@ async fn coin_reads_connect_hold_wait_asof_bypass_and_refusal() {
     }
 
     // 2. Named-block `asof:` reads never meet the pool, so a hold does not
-    // stall them. Neither does a history window with a `to_height`.
+    // stall them. Neither does a history window with a `to_height`, or a
+    // merkle proof.
+    let coinbase = rbitcoin_primitives::display_hash_hex(pad.q.block_txids(Height(0)).unwrap()[0]);
     pad.mp.set_settle_wait_max(Duration::from_secs(3));
     let mut tip = [0u8; 32];
     tip[0] = 0x44;
@@ -2315,6 +2327,7 @@ async fn coin_reads_connect_hold_wait_asof_bypass_and_refusal() {
         ("blockchain.scripthash.get_balance", json!([sh, asof])),
         ("blockchain.scripthash.get_history", json!([sh, asof])),
         ("blockchain.scripthash.get_history", json!([sh, 0, 1])),
+        ("blockchain.transaction.get_merkle", json!([coinbase, 0])),
     ]
     .into_iter()
     .enumerate()
@@ -2340,7 +2353,7 @@ async fn coin_reads_connect_hold_wait_asof_bypass_and_refusal() {
     mp.set_settle_wait_max(Duration::ZERO);
     let hold = mp.template_hold();
     for (i, (method, params)) in calls.iter().enumerate() {
-        let r = pad.call(i as u32 + 20, method, params.clone()).await;
+        let r = pad.call(i as u32 + 40, method, params.clone()).await;
         assert_eq!(
             r["error"]["message"], "chain view moved",
             "{method} while held: {r}"
@@ -3009,12 +3022,12 @@ async fn expiry_pushes_the_scripthash_and_outpoints_of_the_txs_it_drops() {
     assert!(want.iter().all(|w| pushes.contains(w)), "{pushes:?}");
 }
 
-/// A disconnect that takes out an outpoint's funder while its pool spender
-/// stays is refused until the pool settles, whether it lands before the
-/// funder read or after it.
+/// A disconnect takes out an outpoint's funder while its pool spender stays,
+/// before the funder read or after it. The status is read again, and is the
+/// one the chain and the pool have after the disconnect.
 #[cfg(debug_assertions)]
 #[tokio::test]
-async fn outpoint_whose_funder_a_disconnect_took_out_waits_for_the_pool() {
+async fn outpoint_whose_funder_a_disconnect_took_out_is_read_again() {
     for step in [
         OutpointReadStep::StatusStart,
         OutpointReadStep::StatusSpender,
@@ -3031,22 +3044,20 @@ async fn outpoint_whose_funder_a_disconnect_took_out_waits_for_the_pool() {
             drop(mp.template_hold());
             Ok(())
         });
-        let status = outpoint_status(
-            &pad.q,
-            Some(pad.mp.as_ref()),
-            &json!([funded.txid.to_string(), 0]),
-        )
-        .map(|s| s.to_json());
-        assert_eq!(status, Err("chain view moved".into()), "{step:?}");
+        let params = json!([funded.txid.to_string(), 0]);
+        let read = || outpoint_status(&pad.q, Some(pad.mp.as_ref()), &params);
+        let status = read().unwrap().to_json();
+        assert!(status.get("funder_height").is_none(), "{step:?}: {status}");
+        assert_eq!(status, read().unwrap().to_json(), "{step:?}");
     }
 }
 
-/// An outpoint-only lag recovery whose pool check overlaps a held pool or whose
-/// unspent status read fails `require_settled` retries on the session tick and
-/// pushes the freed status without waiting for a new block tip.
+/// An outpoint-only lag recovery whose pool check overlaps a held pool retries
+/// on the session tick. One whose status read overlaps a disconnect reads
+/// again at once. Both push the new status without a new block tip.
 #[cfg(debug_assertions)]
 #[tokio::test(start_paused = true)]
-async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
+async fn lagged_outpoint_rescan_retries_across_a_hold() {
     use bitcoin::hashes::Hash;
 
     let mut pad = pool_pad().await;
@@ -3104,9 +3115,9 @@ async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
         })
     );
 
-    // Beat 2: settle generation moves mid-read inside `outpoint_status`, so
-    // `require_settled` refuses the unspent answer during lag recovery; the
-    // next tick retries and pushes the unspent status with no new tip.
+    // Beat 2: the funding block goes inside `outpoint_status`, after its
+    // height was read. That attempt still has the height, so it is dropped,
+    // and the next attempt's status is pushed.
     let spender_b = spend(85_000);
     pad.mp.admit(&spender_b).expect("accept spender_b");
     let push = pad.read().await;
@@ -3116,22 +3127,21 @@ async fn lagged_outpoint_rescan_retries_after_settle_refusal() {
         "{push}"
     );
     let mp_hook = Arc::clone(&pad.mp);
-    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::StatusSpender, move |_| {
-        drop(mp_hook.template_hold());
+    set_outpoint_read_hook_for_test(&pad.q, OutpointReadStep::StatusSpender, move |q| {
+        let hold = mp_hook.template_hold();
+        q.disconnect_tip().map_err(|e| e.to_string())?;
+        drop(hold);
         Ok(())
     });
     assert_eq!(pad.mp.remove_expired_roots(&[spender_b.compute_txid()]), 1);
     overflow_announce(&pad.mp);
-    let ping = pad.call(3, "server.ping", json!([])).await;
-    assert_eq!(ping["id"], 3, "pushed despite settle refusal: {ping}");
-    tokio::time::advance(Duration::from_millis(60)).await;
     let push = pad.read().await;
     assert_eq!(
         push,
         json!({
             "jsonrpc": "2.0",
             "method": "blockchain.outpoint.subscribe",
-            "params": [watched_hex, 0, {"funder_height": 2}],
+            "params": [watched_hex, 0, {}],
         })
     );
 }

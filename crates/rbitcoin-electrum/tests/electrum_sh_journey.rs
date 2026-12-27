@@ -106,30 +106,31 @@ pub fn class_a_op_true(q: &Query, height: u32, prev: Fk, parent: [u8; 32]) -> [u
     hash
 }
 
+fn mempool_stats(
+    q: &Query,
+    hub: &rbitcoin_net::MempoolHub,
+    sh: &[u8; 32],
+) -> rbitcoin_electrum::MempoolShStats {
+    rbitcoin_net::joined_read(q, Some(hub), |read| {
+        rbitcoin_electrum::scripthash_mempool_stats_slot(read, sh, &mut None)
+    })
+    .unwrap()
+    .unwrap()
+}
+
 #[doc(hidden)]
 pub fn view_hash(q: &Query) -> ([u8; 32], Height) {
     let params = ChainParams::regtest();
     let cfg = local_cfg(&params);
     let sh = electrum_scripthash_hex(&[0x51]);
-    let (out, view) = electrum_at_chain_view(
-        q,
+    let (out, view) = dispatch_stamped(
         "blockchain.scripthash.get_balance",
         &json!([sh]),
-        |q, rpc_params, view, is_asof| {
-            let mut pin_conn = ElectrumConn::new();
-            Ok(dispatch_pinned(
-                "blockchain.scripthash.get_balance",
-                rpc_params,
-                q,
-                &cfg,
-                &params,
-                None,
-                &mut pin_conn,
-                view,
-                is_asof,
-                None,
-            ))
-        },
+        q,
+        &cfg,
+        &params,
+        None,
+        &mut ElectrumConn::new(),
     );
     assert!(out.is_ok(), "{out:?}");
     let v = view.unwrap();
@@ -1061,9 +1062,7 @@ async fn unconfirmed_until_sh_visible() {
             .iter()
             .filter_map(|row| row["tx_hash"].as_str().map(str::to_owned))
             .collect();
-        let stats =
-            rbitcoin_electrum::scripthash_mempool_stats_slot(&q, &hub, &script_sh, &mut None)
-                .unwrap();
+        let stats = mempool_stats(&q, &hub, &script_sh);
         // electrs answers the unconfirmed balance from these stats.
         assert_eq!(
             bal["unconfirmed"].as_i64(),
@@ -1102,7 +1101,7 @@ async fn unconfirmed_until_sh_visible() {
     assert_eq!(hist_n(id_b), 1, "covered spend is confirmed history once");
     assert_eq!(hist_n(id_a), 0);
     assert!(
-        hub.scripthash_mempool(&sh)
+        rbitcoin_net::testutil::script_txs(&hub, &sh)
             .iter()
             .any(|row| row.txid == id_b),
         "covered spend stays in the pool when connect does not strip"
@@ -1155,7 +1154,7 @@ async fn unconfirmed_until_sh_visible() {
     assert_eq!(q.tip_height(), Some(Height(height_a)));
     assert!(q.tx_fk_by_txid_tip(&id_a).unwrap().is_some());
     assert!(
-        hub.scripthash_mempool(&sh)
+        rbitcoin_net::testutil::script_txs(&hub, &sh)
             .iter()
             .any(|row| row.txid == id_a),
         "blink spend stays in the pool"
@@ -1275,7 +1274,7 @@ async fn unconfirmed_until_sh_visible() {
     );
     assert!(q.tx_fk_by_txid_tip(&id_child).unwrap().is_some());
     assert!(
-        hub.scripthash_mempool(&sh)
+        rbitcoin_net::testutil::script_txs(&hub, &sh)
             .iter()
             .any(|row| row.txid == id_b),
         "covered parent stays in the pool"
@@ -1369,7 +1368,7 @@ async fn pooled_unspendable_output_is_not_unspent() {
         "electrs indexes no row for it"
     );
     let sh = rbitcoin_store::script_hash(&burn_script);
-    let stats = rbitcoin_electrum::scripthash_mempool_stats_slot(&q, &hub, &sh, &mut None).unwrap();
+    let stats = mempool_stats(&q, &hub, &sh);
     assert_eq!(stats.tx_count, 0);
     assert_eq!((stats.funded_txo_count, stats.funded_txo_sum), (0, 0));
     handle.shutdown().await;
@@ -1597,8 +1596,7 @@ async fn mempool_stats_count_spends_inside_the_pool() {
         let want = electrs_mempool_stats(&pool, confirmed, script);
         assert!(want.spent_txo_count > 0, "the fixture spends the script");
         let sh = rbitcoin_store::script_hash(script);
-        let got =
-            rbitcoin_electrum::scripthash_mempool_stats_slot(&q, &hub, &sh, &mut None).unwrap();
+        let got = mempool_stats(&q, &hub, &sh);
         stats.push((script.to_vec(), got, want.clone()));
 
         let hex = electrum_scripthash_hex(script);
