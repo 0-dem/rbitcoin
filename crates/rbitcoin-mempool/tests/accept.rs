@@ -750,6 +750,47 @@ fn v3_of_vsize(inputs: &[OutPoint], value: u64, vsize: u64) -> Transaction {
         .expect("a padding that lands on the vsize")
 }
 
+/// The flow answer equals its definition on small random packages: no set of
+/// members closed under descendants is short in total.
+#[test]
+fn package_fees_cover_ancestors_exactly_when_no_tail_is_short() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut answers = [0u32; 2];
+    for _ in 0..20_000 {
+        let n = 2 + below(6) as usize;
+        let mut ancestors: Vec<BTreeSet<usize>> = Vec::new();
+        for _ in 0..n {
+            let mut above = BTreeSet::new();
+            for (parent, its) in ancestors.iter().enumerate() {
+                if below(2) == 0 {
+                    above.insert(parent);
+                    above.extend(its);
+                }
+            }
+            ancestors.push(above);
+        }
+        let spare: Vec<i128> = (0..n).map(|_| i128::from(below(13)) - 5).collect();
+        let covered = (1u32..1 << n).all(|set| {
+            let has = |m: usize| set & (1 << m) != 0;
+            let closed = (0..n).all(|m| has(m) || !ancestors[m].iter().any(|&a| has(a)));
+            !closed || (0..n).filter(|&m| has(m)).map(|m| spare[m]).sum::<i128>() >= 0
+        });
+        answers[usize::from(covered)] += 1;
+        assert_eq!(
+            rbitcoin_mempool::accept::fees_cover_ancestors(spare.clone(), &ancestors),
+            covered,
+            "{spare:?} {ancestors:?}"
+        );
+    }
+    assert!(answers.iter().all(|&n| n > 1_000), "{answers:?}");
+}
+
 /// BIP 431 sibling eviction (Core `SingleTRUCChecks`): a second child of a
 /// version-3 parent replaces the first when it pays the replacement fee.
 #[test]

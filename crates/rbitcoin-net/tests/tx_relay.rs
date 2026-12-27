@@ -5132,6 +5132,101 @@ fn spend_anchor(parent: &Transaction, fund: Txid, fee: u64) -> Transaction {
     )
 }
 
+/// A fee in a package pays for its own member and that member's ancestors. A
+/// parent that pays for itself does not carry a free child, whose 0-value
+/// output would then stay unspent, or make up for a cheap child of a cheap
+/// parent. A child that pays for a cheap parent still carries it.
+#[test]
+fn a_paying_parent_does_not_carry_a_free_child() {
+    let (_store, _dir, _q, cbs, hub) = pad_relay_hub(12);
+    let free_value = COINBASE_SAT - 20_000;
+    let refused = |txs: Vec<Transaction>| {
+        let ids: Vec<Txid> = txs.iter().map(Transaction::compute_txid).collect();
+        let r = block_on_test(hub.accept_package_async(txs)).expect_err("a member pays too little");
+        assert!(
+            matches!(r.error, AcceptError::Policy("min relay fee")),
+            "{:?}",
+            r.error
+        );
+        assert!(ids.iter().all(|id| !hub.try_contains(id)), "all or nothing");
+    };
+
+    let paying = spend_true(cbs[0], 20_000, op_true_script());
+    let free = tx_v2(
+        vec![tx_in_rbf(paying.compute_txid(), 0)],
+        vec![pay_true(free_value), pay_true(0)],
+    );
+    refused(vec![paying.clone(), free]);
+
+    let cheap = spend_true(cbs[1], 1, op_true_script());
+    let child = |fee: u64| {
+        tx_v2(
+            vec![
+                tx_in_rbf(cheap.compute_txid(), 0),
+                tx_in_rbf(paying.compute_txid(), 0),
+            ],
+            vec![pay_true(COINBASE_SAT - 1 + free_value - fee)],
+        )
+    };
+    refused(vec![cheap.clone(), paying.clone(), child(1)]);
+    // A chain: the middle member pays for its parent, not for its child.
+    let middle = tx_v2(
+        vec![tx_in_rbf(cheap.compute_txid(), 0)],
+        vec![pay_true(COINBASE_SAT - 1 - 20_000)],
+    );
+    let last = tx_v2(
+        vec![tx_in_rbf(middle.compute_txid(), 0)],
+        vec![pay_true(COINBASE_SAT - 1 - 20_000), pay_true(0)],
+    );
+    // Two parents that pay for their shared parent only together, and not
+    // for their child.
+    let shared = tx_v2(
+        vec![tx_in_rbf(cbs[2], 0)],
+        vec![
+            pay_true(COINBASE_SAT / 2),
+            pay_true(COINBASE_SAT / 2),
+            tx_out(
+                0,
+                ScriptBuf::from_bytes([&[0x6a, 0x4c, 90][..], &[0; 90]].concat()),
+            ),
+        ],
+    );
+    let half = |vout: u32| {
+        tx_v2(
+            vec![tx_in_rbf(shared.compute_txid(), vout)],
+            vec![pay_true(COINBASE_SAT / 2 - 23)],
+        )
+    };
+    let (left, right) = (half(0), half(1));
+    let floor = |vsize: usize| vsize.div_ceil(10);
+    assert!(
+        floor(shared.vsize() + left.vsize()) > 23,
+        "one is not enough"
+    );
+    let bottom = tx_v2(
+        vec![
+            tx_in_rbf(left.compute_txid(), 0),
+            tx_in_rbf(right.compute_txid(), 0),
+        ],
+        vec![pay_true(COINBASE_SAT - 46), pay_true(0)],
+    );
+    let diamond = vec![shared.clone(), left, right, bottom];
+    let vsize: usize = diamond.iter().map(Transaction::vsize).sum();
+    assert!(floor(vsize) <= 46, "together they meet the rate");
+
+    for txs in [vec![cheap.clone(), middle, last], diamond] {
+        let child = txs[txs.len() - 1].compute_txid();
+        let rows = block_on_test(hub.submit_package_rpc_eval_async(txs.clone(), true)).rows;
+        assert!(rows.iter().all(|r| r.result.is_err()), "{rows:?}");
+        assert!(!hub.try_contains(&child));
+        refused(txs);
+    }
+    let accepted =
+        block_on_test(hub.accept_package_async(vec![cheap.clone(), paying.clone(), child(20_000)]))
+            .expect("the child pays for its cheap parent");
+    assert_eq!(accepted.len(), 3);
+}
+
 /// `submitpackage` admits a 0-fee anchor parent beside the child that spends
 /// the anchor. Alone it is a low-fee parent; a child that skips the anchor
 /// is `missing-ephemeral-spends` and the parent does not stay.
