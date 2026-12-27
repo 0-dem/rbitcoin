@@ -7008,3 +7008,51 @@ MISSED   crates/rbitcoin-esplora/src/server.rs:39:53: replace * with / in 3s bui
 MISSED   crates/rbitcoin-cli/src/lib.rs:330:33: replace < with <= in connect_bound in 84s build + 17s test
 MISSED   crates/rbitcoin-cli/src/lib.rs:1152:27: replace < with <= in format_getinfo in 1s build + 17s test
 MISSED   crates/rbitcoin-consensus/src/params.rs:299:40: replace > with >= in ChainParams::bip54_period_last in 13s build + 96s test
+# 52070080298 2 e99709ac6928ad66389c212158172f85f72d5121
+MISSED   crates/rbitcoin-consensus/src/policy.rs:219:40: replace + with - in check_libre_fees_at in 15s build + 106s test
+MISSED   crates/rbitcoin-esplora/src/tx_json.rs:261:31: replace > with >= in history_items_to_tx_json in 85s build + 23s test
+MISSED   crates/rbitcoin-esplora/src/tx_json.rs:277:22: replace > with >= in history_items_to_tx_json in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:779:27: replace -= with += in FirstPeers<'_, C>::connect in 84s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:779:27: replace -= with /= in FirstPeers<'_, C>::connect in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:807:9: replace FirstPeers<'_, C>::found_or_i2p_room -> bool with true in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:807:9: replace FirstPeers<'_, C>::found_or_i2p_room -> bool with false in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:807:9: delete ! in FirstPeers<'_, C>::found_or_i2p_room in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:807:35: delete ! in FirstPeers<'_, C>::found_or_i2p_room in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:811:9: replace FirstPeers<'_, C>::found_or_all_ended -> bool with true in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:811:9: delete ! in FirstPeers<'_, C>::found_or_all_ended in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:818:55: replace < with <= in FirstPeers<'_, C>::wait_dark in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:829:49: replace + with - in FirstPeers<'_, C>::wait_dark in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:830:29: delete ! in FirstPeers<'_, C>::wait_dark in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:864:9: replace FirstPeers<'_, C>::drop_banned with () in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:914:70: replace == with != in take_dialed in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:933:20: replace - with + in take_dialed in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1484:90: replace > with == in ibd_outcome_cancellable in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1485:26: replace > with == in ibd_outcome_cancellable in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1491:37: replace == with != in ibd_outcome_cancellable in 4s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1493:37: replace != with == in ibd_outcome_cancellable in 5s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1507:46: replace == with != in ibd_outcome_cancellable in 5s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1507:54: delete ! in ibd_outcome_cancellable in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/mod.rs:1550:38: replace == with != in ibd_outcome_cancellable in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/assign.rs:572:28: replace < with <= in assign_densify in 83s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/assign.rs:578:81: replace + with * in assign_densify in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:901:47: replace match guard err.is_mutated() with false in ConfirmRejectClass::from_net in 79s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:913:9: replace ConfirmRejectClass::is_soft -> bool with true in 3s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/confirm/mod.rs:913:9: replace ConfirmRejectClass::is_soft -> bool with false in 3s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/dial.rs:365:44: replace + with - in Dials::start_wave in 85s build + 24s test
+MISSED   crates/rbitcoin-ibd/src/ibd/dial.rs:418:66: replace < with == in Dials::settle in 4s build + 23s test
+MISSED   crates/rbitcoin-ibd/src/ibd/dial.rs:418:66: replace < with <= in Dials::settle in 4s build + 23s test
+MISSED   crates/rbitcoin-consensus/src/script_pool.rs:98:5: replace pair_cap -> usize with 1 in 16s build + 107s test
+MISSED   crates/rbitcoin-consensus/src/shrincs.rs:93:31: replace < with <= in signature_size in 125s build + 107s test
+MISSED   crates/rbitcoin-consensus/src/shrincs.rs:164:45: replace | with ^ in be_uint in 14s build + 109s test
+MISSED   crates/rbitcoin-consensus/src/shrincs.rs:173:20: replace < with <= in base_2b in 13s build + 108s test
+MISSED   crates/rbitcoin-consensus/src/shrincs.rs:174:32: replace | with ^ in base_2b in 14s build + 106s test
+MISSED   crates/rbitcoin-consensus/src/shrincs.rs:251:18: replace < with <= in Keyed<'a>::verify_stateful in 15s build + 108s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:36:5: replace lock -> loom::sync::MutexGuard<'_, T> with MutexGuard::new() in 120s build + 107s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:36:5: replace lock -> loom::sync::MutexGuard<'_, T> with MutexGuard::from_iter([Default::default()]) in 13s build + 107s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:36:5: replace lock -> loom::sync::MutexGuard<'_, T> with MutexGuard::new(Default::default()) in 14s build + 107s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:36:5: replace lock -> loom::sync::MutexGuard<'_, T> with MutexGuard::from(Default::default()) in 14s build + 106s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:42:5: replace lock -> shuttle::sync::MutexGuard<'_, T> with MutexGuard::new() in 14s build + 107s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:42:5: replace lock -> shuttle::sync::MutexGuard<'_, T> with MutexGuard::from_iter([Default::default()]) in 12s build + 106s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:42:5: replace lock -> shuttle::sync::MutexGuard<'_, T> with MutexGuard::new(Default::default()) in 12s build + 106s test
+MISSED   crates/rbitcoin-consensus/src/sync.rs:42:5: replace lock -> shuttle::sync::MutexGuard<'_, T> with MutexGuard::from(Default::default()) in 15s build + 107s test
+MISSED   crates/rbitcoin-consensus/src/versionbits.rs:69:34: delete - in DeploymentStart::start_time in 13s build + 107s test
