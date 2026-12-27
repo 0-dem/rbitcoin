@@ -1858,6 +1858,37 @@ async fn queued_decode_keeps_the_block_ahead_of_ping_and_disconnect() {
 
     hub.set_minimum_chain_work(Some([0xff; 32]));
 
+    // An honest peer answers a tx `getdata` while a block is still decoding.
+    // More large txs than the block cap may wait behind it.
+    {
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let mut s = open_decode_session(Arc::clone(&hub), &peers, 18465, hub.tip_hash()).await;
+        drain_startup(&mut s.reader, s.magic).await;
+        write_v2_msg(&mut s.writer, NetworkMessage::Block(regtest_genesis()))
+            .await
+            .unwrap();
+        let large = tx_v2(
+            vec![tx_in_rbf(bitcoin::Txid::from_byte_array([0x44; 32]), 0)],
+            vec![op_true_out(1_000); 300],
+        );
+        assert!(large.total_size() > 1 + 64 * 36, "decoded off the reactor");
+        let txs = DECODE_Q_MAX_FRAMES + 1;
+        for _ in 0..txs {
+            write_v2_msg(&mut s.writer, NetworkMessage::Tx(large.clone()))
+                .await
+                .unwrap();
+        }
+        let nonce = 0x51a7_0002_u64;
+        write_v2_msg(&mut s.writer, NetworkMessage::Ping(nonce))
+            .await
+            .unwrap();
+        wait_decode_enqueued(&s.live, 2 + txs).await;
+        drop(held);
+        wait_pong(&mut s.reader, s.magic, nonce).await;
+        s.session.abort();
+        held = hold_decode_permits().await;
+    }
+
     // Ping stays behind the block. The same session then fills the heavy
     // queue and the cap ends it.
     {
