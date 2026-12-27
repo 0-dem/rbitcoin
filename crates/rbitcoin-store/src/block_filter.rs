@@ -303,7 +303,7 @@ impl BlockFilterTable {
             keep = last;
         };
         let idx_len = HDR + keep * SLOT;
-        if keep < seg.n_slots || seg.idx.logical_len() != idx_len || body_len != end {
+        if seg.idx.logical_len() != idx_len || body_len != end {
             rbitcoin_log::warn!(
                 "blockfilter: dropping torn tail file={:06} slots {}→{} body {}→{}",
                 seg.file_id,

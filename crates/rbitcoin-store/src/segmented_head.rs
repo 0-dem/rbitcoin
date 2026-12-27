@@ -1741,5 +1741,8 @@ pub fn read_meta_buf(buf: &[u8]) -> Result<(u32, Vec<SegDesc>), StoreError> {
             flags: le_u32!(rec, 20),
         });
     }
+    if descs.iter().any(|d| d.first_fk == 0) {
+        return Err(StoreError::Corrupt("tx.head.meta first fk"));
+    }
     Ok((bits, descs))
 }

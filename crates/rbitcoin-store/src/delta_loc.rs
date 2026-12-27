@@ -891,15 +891,10 @@ pub fn migrate_create_ovf_v22_if_needed(path: &Path) -> Result<(), StoreError> {
     if ver >= 23 {
         return Ok(());
     }
-    if data == 0 {
-        let hdr = leading_header_bytes(TableKind::DeltaLoc, FILE_HEADER_LEN as u64);
-        ovf.write_at(0, &hdr)?;
-        ovf.flush()?;
-        return Ok(());
-    }
-    if data.is_multiple_of(CREATE_OVF_SLOT) && !data.is_multiple_of(CREATE_OVF_SLOT_V22) {
-        let logical = FILE_HEADER_LEN as u64 + data;
-        let hdr = leading_header_bytes(TableKind::DeltaLoc, logical);
+    let wide = data.is_multiple_of(CREATE_OVF_SLOT) && !data.is_multiple_of(CREATE_OVF_SLOT_V22);
+    if data == 0 || wide {
+        // The rows, if any, are already 16 B. Only the header is old.
+        let hdr = leading_header_bytes(TableKind::DeltaLoc, ovf.logical_len());
         ovf.write_at(0, &hdr)?;
         ovf.flush()?;
         return Ok(());
@@ -910,8 +905,7 @@ pub fn migrate_create_ovf_v22_if_needed(path: &Path) -> Result<(), StoreError> {
     let mut bytes = vec![0u8; data as usize];
     ovf.read_at(FILE_HEADER_LEN as u64, &mut bytes)?;
     drop(ovf);
-    let n = (data / CREATE_OVF_SLOT_V22) as usize;
-    let mut payload = Vec::with_capacity(n * CREATE_OVF_SLOT as usize);
+    let mut payload = Vec::new();
     let mut prev = 0u64;
     let (raw, _) = bytes.as_chunks::<{ CREATE_OVF_SLOT_V22 as usize }>();
     for row in raw {
