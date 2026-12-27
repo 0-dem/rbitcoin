@@ -398,11 +398,11 @@ pub fn note_frame_rate(
 }
 
 /// Heavy frames (`block`, `headers`, `notfound`, `cmpctblock`, `blocktxn`, and
-/// `inv` / `getdata` / `tx` / `addr` / `addrv2` larger than `INLINE_INV_BYTES`)
+/// `inv` / `getdata` / `addr` / `addrv2` larger than `INLINE_INV_BYTES`)
 /// already read while a decode permit is held. Tip-follow asks for
 /// [`MAX_SERVE_BLOCKS`] bodies, and a Core versionbits test sends a period of
 /// unsolicited bodies (144), so the cap leaves room for both without treating
-/// that burst as a flood. Cheap frames (small `inv` / `tx` / `addr`, ping) use
+/// that burst as a flood. Cheap frames (small `inv` / `addr`, ping, and every `tx`) use
 /// [`DECODE_Q_MAX_CHEAP_FRAMES`], so a burst behind one block is not a
 /// disconnect. All queued payload bytes (heavy and cheap) share the per-peer
 /// cap [`DECODE_Q_MAX_BYTES`] and the process cap of the blocking-pool size
@@ -547,10 +547,10 @@ impl DecodeQueue {
         self.account(n, heavy);
     }
 
-    /// Queue one frame already taken off the socket. `heavy` matches
-    /// [`crate::codec::FramedMessage::decode_is_cpu_heavy`] (`block`,
-    /// `headers`, `notfound`, `cmpctblock`, `blocktxn`, and `inv` / `getdata` /
-    /// `tx` / `addr` / `addrv2` larger than `INLINE_INV_BYTES`).
+    /// Queue one frame already taken off the socket. `heavy` is
+    /// [`crate::codec::FramedMessage::decode_is_cpu_heavy`], except for `tx`:
+    /// a large one decodes off the reactor and counts as cheap, since a peer
+    /// may answer a `getdata` with more of them than the heavy cap.
     /// `true` when the peer has now passed a cap and must be disconnected
     /// after a drain.
     #[doc(hidden)]
@@ -3186,6 +3186,7 @@ pub async fn peer_session_with(
                     let n_req = follow.requested_blocks.len();
                     if frame.is_block() || frame.decode_is_cpu_heavy() {
                         let n = frame.payload_len();
+                        let heavy = !frame.is_tx();
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         let task = tokio::spawn(async move {
                             let _ = tx.send(decode_framed_offload(frame).await);
@@ -3196,7 +3197,7 @@ pub async fn peer_session_with(
                             &mut decode_q,
                             rx,
                             n,
-                            true,
+                            heavy,
                             DecodeDrain {
                                 hub: hub.as_ref(),
                                 out_tx: &out_tx,

@@ -93,6 +93,11 @@ impl FramedMessage {
     }
 
     #[inline]
+    pub fn is_tx(&self) -> bool {
+        self.command == *b"tx\0\0\0\0\0\0\0\0\0\0"
+    }
+
+    #[inline]
     pub fn is_headers(&self) -> bool {
         self.command == *b"headers\0\0\0\0\0"
     }
@@ -222,7 +227,7 @@ impl FramedMessage {
             || self.command == *b"cmpctblock\0\0"
             || self.command == *b"blocktxn\0\0\0\0"
             || ((self.is_inv_like()
-                || self.command == *b"tx\0\0\0\0\0\0\0\0\0\0"
+                || self.is_tx()
                 || self.command == *b"addr\0\0\0\0\0\0\0\0"
                 || self.command == *b"addrv2\0\0\0\0\0\0")
                 && self.payload.len() > INLINE_INV_BYTES)
