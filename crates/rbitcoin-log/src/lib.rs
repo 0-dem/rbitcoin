@@ -396,6 +396,13 @@ pub fn log_cat(level: Level, cat: Category, args: fmt::Arguments<'_>) {
     }
 }
 
+/// Whether a [`log_cat`] line at `level` in `cat` is written or captured.
+/// A caller whose arguments cost work to build (a message serialized to
+/// report its size) checks this first.
+pub fn cat_wanted(level: Level, cat: Category) -> bool {
+    CAPTURE.with(|c| c.get()) || log_enabled(level, cat)
+}
+
 /// Capture is independent of the level and the category set.
 fn capture(level: Level, args: &fmt::Arguments<'_>) {
     if CAPTURE.with(|c| c.get()) {

@@ -265,12 +265,11 @@ impl BlockCache {
         }
         g.by_hash.insert(hash, block);
         g.chain.push(hash);
+        // Bodies are kept for the last `body_depth` hashes only, and this
+        // push moved that window up by one: at most one body leaves it.
         let extra = g.chain.len().saturating_sub(self.body_depth);
-        if extra != 0 {
-            let stale: Vec<BlockHash> = g.chain[..extra].to_vec();
-            for h in stale {
-                g.by_hash.remove(&h);
-            }
+        if let Some(stale) = extra.checked_sub(1).map(|i| g.chain[i]) {
+            g.by_hash.remove(&stale);
         }
     }
 
