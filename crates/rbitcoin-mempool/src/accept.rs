@@ -3584,8 +3584,9 @@ impl ActiveMempool {
         !ancestors.is_empty() && ancestors.len() + 1 == txs.len()
     }
 
-    /// Combined ancestor/CPFP package fee vs total sigop-adjusted weight
-    /// against `sat_kvb`.
+    /// Combined ancestor/CPFP package fee, with each member's
+    /// `prioritisetransaction` delta (Core `m_total_modified_fees`), vs total
+    /// sigop-adjusted weight against `sat_kvb`.
     pub fn package_meets_min_relay(
         &self,
         txs: &[Transaction],
@@ -3610,7 +3611,7 @@ impl ActiveMempool {
             return false;
         }
         let mut created: BTreeMap<Txid, &[TxOut]> = BTreeMap::new();
-        let mut fee = 0u64;
+        let mut fee = 0i128;
         let mut weight = 0u64;
         for tx in txs {
             let mut prevouts = Vec::with_capacity(tx.input.len());
@@ -3637,10 +3638,14 @@ impl ActiveMempool {
             let Some((f, w)) = fee_and_adjusted_weight(tx, &prevouts, bytes_per_sigop) else {
                 return false;
             };
-            fee = fee.saturating_add(f);
+            let txid = tx.compute_txid();
+            fee += i128::from(f) + i128::from(self.graph.fee_delta(txid));
             weight = weight.saturating_add(w);
-            created.insert(tx.compute_txid(), &tx.output);
+            created.insert(txid, &tx.output);
         }
+        let Ok(fee) = u64::try_from(fee.min(i128::from(u64::MAX))) else {
+            return false;
+        };
         policy::meets_min_relay_fee_at(fee, weight, sat_kvb)
     }
 

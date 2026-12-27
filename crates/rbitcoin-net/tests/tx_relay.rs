@@ -1469,6 +1469,33 @@ async fn private_broadcast_resumes_after_a_restart() {
         isolated_sent(&hub, &waiting);
     }
 
+    // A standing peer sends it back mid-send, and the send ends while a block
+    // or an admit holds the pool. It is still queued for the standing peers.
+    let (next, _) = {
+        hub.requeue_unreturned();
+        hub.note_mock_now(u64::from(u32::MAX));
+        hub.requeue_unreturned();
+        tokio::time::timeout(Duration::from_secs(10), hub.next_isolated())
+            .await
+            .expect("sent again")
+    };
+    assert_eq!(next, waiting);
+    hub.note_returned(&waiting);
+    {
+        let _busy = hub.lock_write();
+        isolated_sent(&hub, &waiting);
+    }
+    assert!(!hub.skip_standing_inv(&waiting), "public");
+    let outbound = rbitcoin_net::inv_bucket::InvDirection::Outbound;
+    hub.set_inv_tokens(outbound, 1_000.0, 1_000_000.0);
+    hub.drain_inv_backlog(u64::from(u32::MAX) * 1_000);
+    let (_, invs) = hub.take_released_invs(outbound, 0, usize::MAX);
+    assert!(
+        invs.iter().any(|(_, txid, _)| *txid == waiting),
+        "never announced: {} other rows",
+        invs.len()
+    );
+
     // The admit itself saves the list: a crash right after the pool reached
     // the disk keeps the tx private.
     let late = tx(5);
@@ -8357,6 +8384,54 @@ fn connect_regtest_block(q: &Query, extra_txs: Vec<Transaction>, ts_bump: u32) {
         extra_txs,
     );
     accept_and_connect_block(q, &params, Height(next), &block, Milestone::NONE).unwrap();
+}
+
+/// The node restarts with a saved parent and child, and a block mines the
+/// parent while the startup recheck is on it. The parent leaves as confirmed.
+/// The child still spends a coin and stays.
+#[cfg(debug_assertions)]
+#[test]
+fn a_block_during_the_startup_recheck_keeps_the_mined_parents_child() {
+    let (_store, q, cbs) = copy_maturity_pad(3);
+    let parent = spend_true(cbs[0], 9_000, op_true_script());
+    let child = spend_vout(
+        OutPoint::new(parent.compute_txid(), 0),
+        parent.output[0].value.to_sat() - 1_000,
+    );
+    let loser = spend_true(cbs[1], 5_000, op_true_script());
+    let winner = spend_true(cbs[1], 6_000, op_true_script());
+    let (dir, hub) = open_relay_hub(Arc::clone(&q));
+    for tx in [&parent, &child, &loser] {
+        hub.admit(tx).unwrap();
+    }
+    hub.flush().unwrap();
+    drop(hub);
+
+    // The block's rows are still on their way into `tx.head` when the pass
+    // reads it, so a tx it does not list may be the one that was mined.
+    let drained = q.head_drain_fk();
+    let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
+    hub.set_between_relay_reads({
+        let (q, txs) = (Arc::clone(&q), vec![parent.clone(), winner]);
+        move || {
+            connect_regtest_block(&q, txs, 600);
+            q.head_drain_fk.store(drained, Ordering::Release);
+        }
+    });
+    hub.recheck_loaded();
+    assert!(!hub.contains(&parent.compute_txid()), "mined");
+    assert!(
+        hub.contains(&loser.compute_txid()),
+        "a spent input proves nothing until tx.head holds the block"
+    );
+    q.note_head_drain_fk(q.store().fence_max_connected_fk());
+    hub.recheck_loaded();
+    assert!(!hub.contains(&loser.compute_txid()), "double-spent");
+    assert!(
+        hub.contains(&child.compute_txid()),
+        "the child of the mined parent is still valid"
+    );
+    assert!(hub.mempool_loaded());
 }
 
 /// A reorg that finishes between prepare and commit must reject transactions
