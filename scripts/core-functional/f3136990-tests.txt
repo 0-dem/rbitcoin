@@ -1,4 +1,4 @@
-# Bitcoin Core f9e4b897 (master after v32.1) test/functional/*.py (289 files)
+# Bitcoin Core f3136990 (master after v32.1) test/functional/*.py (289 files)
 combine_logs.py
 create_cache.py
 example_test.py
@@ -231,6 +231,7 @@ wallet_backup.py
 wallet_backwards_compatibility.py
 wallet_balance.py
 wallet_basic.py
+wallet_birthtime.py
 wallet_blank.py
 wallet_bumpfee.py
 wallet_change_address.py
@@ -269,7 +270,6 @@ wallet_multisig_descriptor_psbt.py
 wallet_multiwallet.py
 wallet_musig.py
 wallet_orphanedreward.py
-wallet_reindex.py
 wallet_reorgsrestore.py
 wallet_rescan_unconfirmed.py
 wallet_resendwallettransactions.py
