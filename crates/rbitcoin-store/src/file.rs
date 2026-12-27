@@ -36,6 +36,7 @@
 use crate::durability::Durable as _;
 use crate::error::StoreError;
 use crate::io_handle::IoHandle;
+use crate::replace::{dir_of, Staged, StagedSynced};
 use crate::uring_session::cqe_len;
 use rbitcoin_primitives::{le_u64, schema_file_openable, TableKind, SCHEMA_VERSION, STORE_MAGIC};
 use std::fs::{File, OpenOptions};
@@ -224,23 +225,24 @@ where
             std::fs::create_dir_all(parent).map_err(|e| StoreError::io(parent, e))?;
         }
     }
-    {
-        let mut f = open_tmp(tmp, private).map_err(|e| StoreError::io(tmp, e))?;
-        write(&mut f)?;
-        if sync != TmpSync::None {
-            f.durable_sync_all().map_err(|e| StoreError::io(tmp, e))?;
-        }
+    let file = open_tmp(tmp, private).map_err(|e| StoreError::io(tmp, e))?;
+    let mut staged = Staged::from_file(file, tmp);
+    write(staged.file_mut())?;
+    if sync == TmpSync::None {
+        return staged
+            .rename_unsynced(path)
+            .map_err(|e| StoreError::io(path, e));
     }
+    let staged = staged.sync().map_err(|e| StoreError::io(tmp, e))?;
     after_sync()?;
-    std::fs::rename(tmp, path).map_err(|e| StoreError::io(path, e))?;
-    if sync == TmpSync::FileAndDir {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
-            }
-        }
+    let renamed = staged.rename(path).map_err(|e| StoreError::io(path, e))?;
+    if sync == TmpSync::File {
+        renamed.dir_unsynced();
+        return Ok(());
     }
-    Ok(())
+    renamed
+        .sync_dir()
+        .map_err(|e| StoreError::io(dir_of(path), e))
 }
 
 fn open_tmp(tmp: &Path, private: bool) -> std::io::Result<File> {
@@ -1931,6 +1933,17 @@ impl TableFile {
         let end = self.logical_len();
         self.flush_between(|_| {})?;
         Ok(Synced::new(self, end))
+    }
+
+    /// Flush and close a temp file so that it can be renamed. A file with
+    /// nothing written since it was created still has an unsynced header.
+    pub fn into_staged(self) -> Result<StagedSynced, StoreError> {
+        if self.needs_sync.load(Ordering::Acquire) {
+            self.flush()?;
+        } else {
+            self.sync_data_only()?;
+        }
+        Ok(StagedSynced::of_table(&self.path))
     }
 
     #[doc(hidden)]

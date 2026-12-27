@@ -37,6 +37,7 @@ mod page_guard;
 mod point_table;
 mod power_cut_create;
 mod readonly_map;
+mod replace;
 mod scripthash;
 mod scripthash_head;
 mod scripthash_layout;

@@ -39,6 +39,7 @@ use rbitcoin_primitives::{bytes, le_u16, le_u32, le_u64};
 use rbitcoin_store::durability::Durable as _;
 use rbitcoin_store::io_handle::IoHandle;
 use rbitcoin_store::page_guard::Armed;
+use rbitcoin_store::replace::{move_file, Renamed, Staged, StagedSynced};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1111,7 +1112,8 @@ impl Mempool {
         if latched(&slots_path) || latched(&slots_tmp) {
             return;
         }
-        if fs::rename(&slots_tmp, &slots_path).is_ok() {
+        if let Ok(renamed) = move_file(&slots_tmp, &slots_path) {
+            renamed.dir_unsynced();
             self.slots_pending = false;
         }
     }
@@ -1526,19 +1528,24 @@ impl Mempool {
         if self.slots_pending {
             // The live table is still here from an earlier install. Link it
             // before reusing the temp name, or the write would truncate it.
-            fs::rename(&slots_tmp, &slots_path).map_err(|e| MempoolError::io(&slots_path, e))?;
+            move_file(&slots_tmp, &slots_path)
+                .map_err(|e| MempoolError::io(&slots_path, e))?
+                .dir_unsynced();
             self.slots_pending = false;
         }
-        let body_file = write_file_synced(&body_tmp, &body[..logical])?;
-        let slots_file = write_file_synced(&slots_tmp, &slots)?;
-        fs::rename(&body_tmp, &body_path).map_err(|e| MempoolError::io(&body_path, e))?;
+        let (body_file, body_staged) = write_file_synced(&body_tmp, &body[..logical])?;
+        let (slots_file, slots_staged) = write_file_synced(&slots_tmp, &slots)?;
+        body_staged
+            .rename(&body_path)
+            .map_err(|e| MempoolError::io(&body_path, e))?
+            .dir_unsynced();
         self.body = body;
         self.body_file = body_file;
         self.body_persisted_len = logical as u64;
         self.body_synced_len = logical as u64;
         self.last_persist_ms = self.now_ms();
         self.body_dirty = false;
-        if let Err(e) = fs::rename(&slots_tmp, &slots_path) {
+        if let Err(e) = slots_staged.rename(&slots_path).map(Renamed::dir_unsynced) {
             self.adopt_slot_table(slots, slots_file, live_count, live_body_bytes);
             self.slots_pending = true;
             // The body is committed. A failed meta leaves a stale live_count,
@@ -1787,20 +1794,18 @@ pub fn body_logical_len(body: &[u8]) -> Result<usize, MempoolError> {
 }
 
 #[doc(hidden)]
-pub fn write_file_synced(path: &Path, bytes: &[u8]) -> Result<File, MempoolError> {
-    {
-        // `File::create` is write-only. The flush mark reads the live page
-        // back, and a write-only fd returns EBADF on that read.
-        let mut f = File::create(path).map_err(|e| MempoolError::io(path, e))?;
-        f.write_all(bytes).map_err(|e| MempoolError::io(path, e))?;
-        f.durable_sync_all()
-            .map_err(|e| MempoolError::io(path, e))?;
-    }
-    OpenOptions::new()
+pub fn write_file_synced(path: &Path, bytes: &[u8]) -> Result<(File, StagedSynced), MempoolError> {
+    let staged = Staged::write(path, bytes)
+        .and_then(Staged::sync)
+        .map_err(|e| MempoolError::io(path, e))?;
+    // The staged file was write-only. The flush mark reads the live page
+    // back, and a write-only fd returns EBADF on that read.
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
-        .map_err(|e| MempoolError::io(path, e))
+        .map_err(|e| MempoolError::io(path, e))?;
+    Ok((file, staged))
 }
 
 /// Finish a compact install interrupted after the body rename.
@@ -1817,7 +1822,9 @@ pub fn finish_pending_compact(dir: &Path) -> Result<(), MempoolError> {
         for path in [&slots_tmp, &dir.join("slots")] {
             rbitcoin_store::page_guard::refuse_if_latched(path).map_err(map_store)?;
         }
-        fs::rename(&slots_tmp, dir.join("slots")).map_err(|e| MempoolError::io(dir, e))?;
+        move_file(&slots_tmp, &dir.join("slots"))
+            .map_err(|e| MempoolError::io(dir, e))?
+            .dir_unsynced();
     }
     Ok(())
 }
@@ -1870,7 +1877,9 @@ pub fn quarantine_sidecar(dir: &Path) -> Result<PathBuf, MempoolError> {
             if let Some(parent) = to.parent() {
                 fs::create_dir_all(parent).map_err(|e| MempoolError::io(parent, e))?;
             }
-            fs::rename(&src, &to).map_err(|e| MempoolError::io(&src, e))?;
+            move_file(&src, &to)
+                .map_err(|e| MempoolError::io(&src, e))?
+                .dir_unsynced();
         }
     }
     Ok(dest)

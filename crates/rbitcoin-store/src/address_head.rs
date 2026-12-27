@@ -48,6 +48,7 @@
 use crate::error::StoreError;
 use crate::file::{TableFile, TRAILING_FOOTER_LEN};
 use crate::hashhead::HeadScale;
+use crate::replace::{dir_of, StagedSynced};
 use rbitcoin_primitives::{le_u16, le_u64, DisjointBits, Fk, TableKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -671,22 +672,23 @@ impl AddressHead {
                 refuse_if_snapshot_full(path)?;
                 self.write_image(file, generation)
             });
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return written;
-        }
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(StoreError::io(path, e));
-        }
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            crate::file::fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
-        }
+        let renamed = written
+            .and_then(|staged| staged.rename(path).map_err(|e| StoreError::io(path, e)))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
+        renamed
+            .sync_dir()
+            .map_err(|e| StoreError::io(dir_of(path), e))?;
         self.dirty.store(false, Ordering::Release);
         Ok(())
     }
 
-    fn write_image(&self, mut file: TableFile, generation: u64) -> Result<(), StoreError> {
+    fn write_image(
+        &self,
+        mut file: TableFile,
+        generation: u64,
+    ) -> Result<StagedSynced, StoreError> {
         let body = self.layout.body_bytes();
         let need = body + TRAILING_FOOTER_LEN as u64;
         file.ensure_capacity(need)?;
@@ -707,7 +709,7 @@ impl AddressHead {
         }
         file.flush()?;
         file.set_trailing_ext(encode_layout_ext(self.layout, generation))?;
-        file.flush()
+        file.into_staged()
     }
 
     #[inline]

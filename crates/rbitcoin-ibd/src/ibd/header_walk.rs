@@ -29,6 +29,7 @@ use bitcoin::CompactTarget;
 use bitcoin::Work;
 use rbitcoin_net::chain::ChainHub;
 use rbitcoin_net::most_work::saturating_add_work;
+use rbitcoin_store::replace::Staged;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -4453,7 +4454,8 @@ pub fn save_adopt(st: &mut IbdWorkState, hub: &ChainHub) {
     write_diff(&mut buf, &st.header_walk.base_diff);
     let path = adopt_path(hub);
     let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, &buf).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+    let saved = Staged::write(&tmp, &buf).and_then(|staged| staged.rename_unsynced(&path));
+    if saved.is_ok() {
         st.header_walk.last_adopt_height = Some(st.header_walk.tip_height());
     } else {
         // The bytes on disk are not this tip. The next proved batch retries.

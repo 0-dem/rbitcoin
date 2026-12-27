@@ -1,5 +1,5 @@
 use crate::error::StoreError;
-use crate::file::{self, Landed, TableFile, FILE_HEADER_LEN};
+use crate::file::{Landed, TableFile, FILE_HEADER_LEN};
 use crate::hashhead::{initial_slots_for, HashHead, HeadScale};
 use crate::page_guard;
 use bitcoin_hashes::{sha256, Hash, HashEngine};
@@ -455,12 +455,10 @@ impl HeaderTable {
         // is until the synced temp file is renamed over it, so no mark.
         dst.write_unnamed(FILE_HEADER_LEN as u64, &blob)?;
         dst.publish_len_unsynced(new_len)?;
-        dst.flush()?;
-        drop(dst);
+        let staged = dst.into_staged()?;
         drop(src);
-        std::fs::rename(&grow, &path).map_err(|e| StoreError::io(&path, e))?;
-        file::fsync_parent_dir(dir).map_err(|e| StoreError::io(dir, e))?;
-        Ok(())
+        let renamed = staged.rename(&path).map_err(|e| StoreError::io(&path, e))?;
+        renamed.sync_dir().map_err(|e| StoreError::io(dir, e))
     }
 
     pub fn head_target_slots(&self) -> u64 {

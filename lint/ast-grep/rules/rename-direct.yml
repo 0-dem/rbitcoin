@@ -1,0 +1,46 @@
+id: rename-direct
+language: rust
+severity: error
+message: Rename files with rbitcoin_store::replace, not fs::rename.
+note: Staged and move_file (crates/rbitcoin-store/src/replace.rs) keep the write, sync, rename, directory sync order, and make a skipped step explicit. An alias or glob import of fs would hide a rename from this rule.
+rule:
+  all:
+    - any:
+        # A call, a function value, or an import: std::fs::rename, fs::rename,
+        # tokio::fs::rename.
+        - kind: scoped_identifier
+          all:
+            - has: { field: name, regex: "^rename$" }
+            - has: { field: path, regex: "(^|::)\\s*fs$" }
+        # use std::fs::{rename, rename as mv, self as f, *}
+        - any:
+            - kind: identifier
+              regex: "^rename$"
+            - kind: use_as_clause
+              has: { field: path, regex: "^(rename|self)$" }
+            - kind: use_wildcard
+              regex: "^\\*$"
+          inside:
+            kind: use_list
+            inside:
+              kind: scoped_use_list
+              has: { field: path, regex: "(^|::)\\s*fs$" }
+        # use std::fs as f, use std::{fs as f}
+        - kind: use_as_clause
+          has: { field: path, regex: "(^|::)\\s*fs$" }
+        # use std::fs::*
+        - kind: use_wildcard
+          regex: "(^|::)\\s*fs\\s*::\\s*\\*$"
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          has:
+            field: name
+            regex: "tests$"
+ignores:
+  - "crates/rbitcoin-store/src/replace.rs"
+  - "**/*tests*.rs"
+  - "**/tests/**"
+  - "**/benches/**"
+  - "crates/rbitcoin-bench/**"

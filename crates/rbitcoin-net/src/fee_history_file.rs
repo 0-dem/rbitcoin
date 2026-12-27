@@ -18,7 +18,7 @@
 
 use crate::fee_history::HistoricalFeeBlock;
 use bitcoin::hashes::{sha256d, Hash};
-use rbitcoin_store::durability::Durable as _;
+use rbitcoin_store::replace::Staged;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -121,10 +121,12 @@ pub fn write_snapshot(
     generation.copy_from_slice(&check(&out)[..8]);
     out.extend_from_slice(&generation);
     let tmp = dir.join(format!("{SNAPSHOT_FILE}.tmp"));
-    let mut f = File::create(&tmp)?;
-    f.write_all(&out)?;
-    f.durable_sync_all()?;
-    std::fs::rename(&tmp, dir.join(SNAPSHOT_FILE))?;
+    // If a power cut brings the old snapshot back, its generation does not
+    // match the journal that extends the new one.
+    Staged::write(&tmp, &out)?
+        .sync()?
+        .rename(&dir.join(SNAPSHOT_FILE))?
+        .dir_unsynced();
     Ok(generation)
 }
 

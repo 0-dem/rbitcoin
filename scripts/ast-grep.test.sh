@@ -2,8 +2,8 @@
 # Contract: ast-grep scan is clean on lint/ast-grep/fixtures/good and
 # reports error-severity hits on fixtures/bad (detached tokio::spawn,
 # mem::forget/Box::leak, dropped thread::spawn, dropped crate-root pub,
-# direct TcpListener::bind, direct sync_all / sync_data as a method or a
-# path call, a flush-skip setter named outside skip_flushes_before_main!,
+# direct TcpListener::bind, direct fs::rename, direct sync_all / sync_data as a
+# method or a path call, a flush-skip setter named outside skip_flushes_before_main!,
 # that macro outside a tests/suite.rs, a raw pool lookup in an API crate).
 # Does not scan crates/.
 # Missing binary: fail in CI, skip locally.
@@ -74,6 +74,9 @@ assert_ok "bad fixtures report sync-direct" \
   grep -q 'sync-direct' <<<"$bad_json"
 assert_ok "bad fixtures include method and path sync_all and sync_data" \
   python3 -c 'import json,sys; d=json.load(sys.stdin); assert {e["text"] for e in d if e["ruleId"]=="sync-direct"} == {"f.sync_all()", "f.sync_data()", "std::fs::File::sync_all(f)", "std::fs::File::sync_data(f)"}' <<<"$bad_json"
+
+assert_ok "bad fixtures include called, passed, and imported fs::rename, and fs aliases and globs" \
+  python3 -c 'import json,sys; d=json.load(sys.stdin); assert sorted(e["text"] for e in d if e["ruleId"]=="rename-direct") == ["*", "fs as sfs", "fs::rename", "fs::rename", "rename", "rename as mv", "self as f", "std::fs::*", "std::fs::rename", "tokio::fs as tfs", "tokio::fs::rename"]' <<<"$bad_json"
 
 assert_ok "bad fixtures report skip-flushes-call" \
   grep -q 'skip-flushes-call' <<<"$bad_json"

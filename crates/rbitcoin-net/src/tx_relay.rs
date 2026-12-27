@@ -25,7 +25,6 @@ use rbitcoin_mempool::{
 };
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::{ConnectedOutputs, Query};
-use rbitcoin_store::durability::Durable as _;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -10828,15 +10827,14 @@ impl MempoolHub {
     /// version 2 file obfuscated with `key`, through `mempool.dat.new`, a
     /// sync and a rename.
     pub fn save_core_mempool_dat(&self, key: [u8; 8]) -> std::io::Result<PathBuf> {
-        use std::io::Write;
         let bytes = self.core_mempool_dat().encode(Some(key));
         let path = self.core_mempool_dat_path();
         let tmp = path.with_file_name("mempool.dat.new");
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&bytes)?;
-        f.durable_sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, &path)?;
+        // A power cut may bring the previous dump back, as in Core.
+        rbitcoin_store::replace::Staged::write(&tmp, &bytes)?
+            .sync()?
+            .rename(&path)?
+            .dir_unsynced();
         rbitcoin_log::info!(
             "Dumped mempool: {} transactions, {} bytes dumped to file",
             self.live_count(),
