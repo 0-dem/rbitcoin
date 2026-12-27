@@ -1906,6 +1906,8 @@ enum RecheckSource {
 
 enum RecheckSourceError {
     Gone,
+    /// A store read failed or raced the tip. The row waits for a later pass.
+    Unread,
     Bad(&'static str),
 }
 
@@ -1919,6 +1921,19 @@ fn recheck_entry_matches(g: &ActiveMempool, txid: &Txid, wtxid: &Wtxid) -> bool 
     g.graph
         .get(txid)
         .is_some_and(|e| e.wtxid == *wtxid && !g.trust_kept.contains(txid))
+}
+
+fn recheck_chain_prevout(
+    utxo: &QueryUtxoProvider<'_>,
+    op: &OutPoint,
+) -> Result<Coin, RecheckSourceError> {
+    match utxo.try_chain_prevout(op) {
+        Ok(ChainPrevout::Unspent(coin)) => Ok(coin),
+        Ok(ChainPrevout::KnownUnavailable) => {
+            Err(RecheckSourceError::Bad("spent or unavailable prevout"))
+        }
+        Ok(ChainPrevout::Unknown) | Err(()) => Err(RecheckSourceError::Unread),
+    }
 }
 
 fn recheck_parent_output(g: &ActiveMempool, creator: &Txid, vout: u32) -> Option<TxOut> {
@@ -2039,8 +2054,9 @@ pub struct MempoolHub {
     /// computing cluster stats ([`Self::set_after_verbose_copy`]).
     #[cfg(debug_assertions)]
     after_verbose_copy: Mutex<Option<crate::chain::TestHook>>,
-    /// Test hook. Runs once after a `mempool` reply has collected its rows, or
-    /// between the two reads of [`Self::serves_unannounced`].
+    /// Test hook. Runs once after a `mempool` reply has collected its rows,
+    /// between the two reads of [`Self::serves_unannounced`], or before the
+    /// startup recheck reads an entry's inputs.
     #[cfg(debug_assertions)]
     between_relay_reads: Mutex<Option<crate::chain::TestHook>>,
     /// Test hook. Runs once on the thread that verifies the scripts of the
@@ -3031,11 +3047,14 @@ impl MempoolHub {
         };
         // Stored accept times feed expiry and `getmempoolentry.time`. A loaded
         // tx is not queued for INV. Like Core's load, it takes a fresh entry
-        // sequence, so a peer cannot getdata it before an INV.
+        // sequence, so a peer cannot getdata it before an INV. Its size is
+        // kept for a rebroadcast, or for the end of a private broadcast.
         for (txid, wtxid, at) in loaded {
-            if hub.contains(&txid) {
+            let size = hub.lock_read().get_tx(&txid).map(Transaction::total_size);
+            if let Some(size) = size {
                 let seq = hub.next_relay_seq.fetch_add(1, Ordering::Relaxed);
                 hub.insert_relay_maps(txid, wtxid, seq, at);
+                hub.inv_sizes.lock().unwrap().insert(wtxid, size as u32);
             }
         }
         {
@@ -3882,8 +3901,7 @@ impl MempoolHub {
         Some(wtxid)
     }
 
-    /// Enqueue by txid using the size captured at accept. Falls back to a body
-    /// read only for a tx that was loaded without an announce.
+    /// Enqueue by txid using the size captured at accept or at open.
     fn enqueue_inv_txid(&self, txid: &Txid) -> bool {
         let wtxid = {
             let ix = self.relay_index.lock().unwrap();
@@ -3892,13 +3910,7 @@ impl MempoolHub {
         let Some(wtxid) = wtxid else {
             return false;
         };
-        let size = self
-            .inv_sizes
-            .lock()
-            .unwrap()
-            .get(&wtxid)
-            .copied()
-            .or_else(|| self.try_get_tx(txid).map(|tx| tx.total_size() as u32));
+        let size = self.inv_sizes.lock().unwrap().get(&wtxid).copied();
         let Some(size) = size else {
             return false;
         };
@@ -10017,6 +10029,9 @@ impl MempoolHub {
         tx: &Transaction,
         rules: TxRules,
     ) -> RecheckOutcome {
+        let inputs = self.recheck_prevouts(txid, wtxid, tx);
+        // After the inputs: a block that mines this tx spends them, and one
+        // that connects during the read must not look like a double spend.
         if let Some(outcome) = self.recheck_confirmed_entry(txid, wtxid) {
             return outcome;
         }
@@ -10024,9 +10039,13 @@ impl MempoolHub {
             prevouts,
             chain_coins,
             tip,
-        } = match self.recheck_prevouts(txid, wtxid, tx) {
+        } = match inputs {
             Ok(prevouts) => prevouts,
-            Err(outcome) => return outcome,
+            Err(RecheckSourceError::Gone) => return RecheckOutcome::Gone,
+            Err(RecheckSourceError::Unread) => return RecheckOutcome::Deferred,
+            Err(RecheckSourceError::Bad(reason)) => {
+                return self.drop_rechecked(txid, wtxid, reason);
+            }
         };
         let reserved_sigops = self.lock_read().graph.block_reserved_sigops();
         let sigop_cost =
@@ -10079,14 +10098,10 @@ impl MempoolHub {
         txid: &Txid,
         wtxid: &Wtxid,
         tx: &Transaction,
-    ) -> Result<RecheckedPrevouts, RecheckOutcome> {
-        let sources = match self.recheck_sources(txid, wtxid, tx) {
-            Ok(sources) => sources,
-            Err(RecheckSourceError::Gone) => return Err(RecheckOutcome::Gone),
-            Err(RecheckSourceError::Bad(reason)) => {
-                return Err(self.drop_rechecked(txid, wtxid, reason));
-            }
-        };
+    ) -> Result<RecheckedPrevouts, RecheckSourceError> {
+        #[cfg(debug_assertions)]
+        self.run_between_relay_reads();
+        let sources = self.recheck_sources(txid, wtxid, tx)?;
         let utxo = self.utxo_provider();
         utxo.note_spender(tx);
         let tip = self.chain_tip_ctx();
@@ -10099,7 +10114,7 @@ impl MempoolHub {
                     chain_coins.push(None);
                 }
                 RecheckSource::Chain(op) => {
-                    let coin = self.recheck_chain_prevout(&utxo, txid, wtxid, &op)?;
+                    let coin = recheck_chain_prevout(&utxo, &op)?;
                     prevouts.push(coin.txout.clone());
                     chain_coins.push(Some(coin));
                 }
@@ -10110,22 +10125,6 @@ impl MempoolHub {
             chain_coins,
             tip,
         })
-    }
-
-    fn recheck_chain_prevout(
-        &self,
-        utxo: &QueryUtxoProvider<'_>,
-        txid: &Txid,
-        wtxid: &Wtxid,
-        op: &OutPoint,
-    ) -> Result<Coin, RecheckOutcome> {
-        match utxo.try_chain_prevout(op) {
-            Ok(ChainPrevout::Unspent(coin)) => Ok(coin),
-            Ok(ChainPrevout::KnownUnavailable) => {
-                Err(self.drop_rechecked(txid, wtxid, "spent or unavailable prevout"))
-            }
-            Ok(ChainPrevout::Unknown) | Err(()) => Err(RecheckOutcome::Deferred),
-        }
     }
 
     fn recheck_sources(
