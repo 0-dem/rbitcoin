@@ -1,5 +1,5 @@
 Fixed
 
-- **`prioritisetransaction` can no longer hang the node.** When it ran while a
-  transaction was being accepted, or while a block mined a prioritised one,
-  the two could wait for each other forever.
+- **`prioritisetransaction` can no longer hang the node.** It could wait
+  forever on a transaction that was being accepted, and that transaction on it.
+  So could a block that mined a prioritised transaction.
