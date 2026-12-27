@@ -4956,42 +4956,80 @@ fn predecessor_falls_back_to_base_when_extent_n_is_inflated() {
 }
 
 /// Two suffix unlinks on an inflated extent. The first frees the glued page
-/// that `extent_n` names and keeps `extent_n`. The freed page's bytes then
-/// read as a bogus `next`; here a link back to itself, the loop a freelist
-/// link can decode to. The second unlink must still find its predecessor by
-/// walking from `base`, not fail on the freed page.
+/// that `extent_n` names and keeps `extent_n`. Freeing writes an 8-byte
+/// freelist link over that page's header, and the link reads back as a
+/// `next`. The second unlink must find its predecessor from `base` whatever
+/// the link decodes to:
+/// - a link back to the freed page itself (a false loop), or
+/// - a link to the tail page being dropped (a false hit, which would name
+///   the freed page as the predecessor).
 #[test]
 fn extent_inflated_consecutive_tail_unlinks_fall_back_to_base() {
     use rbitcoin_store::scripthash::unlink::{page_fks, read_page};
-    let (_dir, t) = sh_tiny();
-    let mut sh = [0u8; 32];
-    sh[0] = 0x21;
-    sh[1] = 0xe0;
-    let (base, glue, _) = write_inflated_after_tail(&t, sh, true);
-    let all = t.create_fks(&sh).unwrap();
-    let body = t.body_for(&sh, t.key_home(&sh).unwrap());
-    let fks_on = |off: u64| page_fks(&read_page(body, off).unwrap()).unwrap();
+    for false_hit in [false, true] {
+        let (_dir, t) = sh_tiny();
+        let mut sh = [0u8; 32];
+        sh[0] = 0x21;
+        sh[1] = 0xe0;
+        let (base, glue, _) = write_inflated_after_tail(&t, sh, true);
+        let all = t.create_fks(&sh).unwrap();
+        let body = t.body_for(&sh, t.key_home(&sh).unwrap());
+        let fks_on = |off: u64| page_fks(&read_page(body, off).unwrap()).unwrap();
 
-    let glue_fks = fks_on(glue);
-    t.unlink_creates_batch(&[(sh, glue_fks.clone())]).unwrap();
-    let (base1, tail, n1) = extent_meta(&t, &sh);
-    assert_eq!((base1, n1), (base, 3), "extent_n outlives the freed page");
-    assert_ne!(tail, glue);
+        let glue_fks = fks_on(glue);
+        t.unlink_creates_batch(&[(sh, glue_fks.clone())]).unwrap();
+        let (base1, tail, n1) = extent_meta(&t, &sh);
+        assert_eq!((base1, n1), (base, 3), "extent_n outlives the freed page");
+        assert_ne!(tail, glue);
 
-    let mut freed = read_page(body, glue).unwrap();
-    sh_page_set_next(&mut freed, glue).unwrap();
-    body.write_at(glue, &freed).unwrap();
+        // A page-aligned freelist link whose bytes 3..8 decode as `next`.
+        let target = if false_hit { tail } else { glue };
+        let link = ((target / SH_PAGE_SIZE as u64) << 1) << 24;
+        assert_eq!(link % SH_PAGE_SIZE as u64, 0);
+        body.write_at(glue, &link.to_le_bytes()).unwrap();
+        let freed = read_page(body, glue).unwrap();
+        assert_eq!(
+            rbitcoin_store::scripthash_pages::sh_page_next(&freed).unwrap(),
+            target
+        );
 
-    let tail_fks = fks_on(tail);
-    t.unlink_creates_batch(&[(sh, tail_fks.clone())]).unwrap();
-    let want: Vec<Fk> = all
-        .iter()
-        .copied()
-        .filter(|fk| !glue_fks.contains(fk) && !tail_fks.contains(fk))
-        .collect();
-    assert_eq!(t.create_fks(&sh).unwrap(), want);
-    let (_, last, _) = extent_meta(&t, &sh);
-    assert_eq!(last, base + SH_PAGE_SIZE as u64);
+        let tail_fks = fks_on(tail);
+        t.unlink_creates_batch(&[(sh, tail_fks.clone())])
+            .unwrap_or_else(|e| panic!("false_hit={false_hit}: {e:?}"));
+        let want: Vec<Fk> = all
+            .iter()
+            .copied()
+            .filter(|fk| !glue_fks.contains(fk) && !tail_fks.contains(fk))
+            .collect();
+        assert_eq!(t.create_fks(&sh).unwrap(), want, "false_hit={false_hit}");
+        let (_, last, _) = extent_meta(&t, &sh);
+        assert_eq!(last, base + SH_PAGE_SIZE as u64, "false_hit={false_hit}");
+    }
+}
+
+#[test]
+fn predecessor_rejects_a_freed_extent_last_page_linking_to_the_target() {
+    let page = SH_PAGE_SIZE as u64;
+    let dir = tmp();
+    let body = TableFile::create(dir.join("freed-hit.body"), TableKind::ScriptHash).unwrap();
+    body.set_logical_len(page * 12).unwrap();
+    // List 1 -> 2 -> 10 with `extent_n = 3`. Page 3 was freed: its header is
+    // a page-aligned freelist link whose bytes decode as `next = 10`.
+    link_page(&body, page, page * 2);
+    link_page(&body, page * 2, page * 10);
+    link_page(&body, page * 10, 0);
+    let link = (10u64 << 1) << 24;
+    body.write_at(page * 3, &link.to_le_bytes()).unwrap();
+    let freed = rbitcoin_store::scripthash::unlink::read_page(&body, page * 3).unwrap();
+    assert_eq!(
+        rbitcoin_store::scripthash_pages::sh_page_next(&freed).unwrap(),
+        page * 10
+    );
+    assert_eq!(
+        predecessor(&body, page, 3, page * 10).unwrap(),
+        Some(page * 2),
+        "the freed page must not be taken as the predecessor"
+    );
 }
 
 #[test]
