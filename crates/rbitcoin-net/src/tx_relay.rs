@@ -10807,7 +10807,8 @@ impl MempoolHub {
             fee_sat,
             modified_fee_sat: rbitcoin_consensus::policy::modified_fee_sat(
                 fee_sat,
-                self.fee_delta(&txid),
+                // The pool's copy: `fee_deltas` is taken before `inner`.
+                g.graph.fee_delta(txid),
             ),
             weight,
             slot,
