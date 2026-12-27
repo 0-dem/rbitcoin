@@ -79,6 +79,10 @@ pub struct BlockFilterSlot {
     pub filter_header: [u8; 32],
 }
 
+/// The block header of the row at a stop height, and the filter headers at
+/// every thousandth height through it.
+pub type StopCheckpoints = (Fk, Vec<[u8; 32]>);
+
 /// One height to append.
 pub struct BlockFilterRecord<'a> {
     pub height: Height,
@@ -386,17 +390,19 @@ impl BlockFilterTable {
         Ok(Some(out))
     }
 
-    /// Filter headers at heights 1,000, 2,000, … through `stop`.
+    /// The block header of the row at `stop`, and the filter headers at
+    /// heights 1,000, 2,000, … through `stop`, from one sample of the index.
     ///
-    /// One idx pread per checkpoint. `None` when `stop` is past the watermark.
-    pub fn checkpoint_headers(&self, stop: Height) -> Result<Option<Vec<[u8; 32]>>, StoreError> {
+    /// One idx pread per checkpoint and one for `stop`. `None` when `stop` is
+    /// past the watermark.
+    pub fn checkpoint_headers(&self, stop: Height) -> Result<Option<StopCheckpoints>, StoreError> {
         let inner = self.read();
-        if inner.locate(stop).is_none() {
+        let Some(groups) = Self::rows(&inner, stop, stop)? else {
             return Ok(None);
-        }
-        if stop.0 < 1000 {
-            return Ok(Some(Vec::new()));
-        }
+        };
+        let Some(at_stop) = groups.first().and_then(|(_, rows)| rows.first()) else {
+            return Err(StoreError::Corrupt("blockfilter checkpoint slot missing"));
+        };
         let mut out = Vec::new();
         let mut h = 1000u32;
         while h <= stop.0 {
@@ -410,7 +416,7 @@ impl BlockFilterTable {
             out.push(row.slot.filter_header);
             h = h.saturating_add(1000);
         }
-        Ok(Some(out))
+        Ok(Some((at_stop.slot.header_fk, out)))
     }
 
     /// Idx facts for `start..=end`. `None` when `end` is past the watermark.
