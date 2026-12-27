@@ -12205,7 +12205,7 @@ fn getcfcheckpt_returns_a_header_every_thousand_heights() {
     assert_eq!(hub.query.basic_filter_hwm().unwrap(), Some(1_000));
     let rows = hub
         .query
-        .basic_filter_hashes_and_headers(1_000, 1_000)
+        .basic_filter_hashes_and_headers(1_000, 1_000, hub.tip_hash().unwrap().as_byte_array())
         .unwrap()
         .expect("sealed range");
     let (tx, mut rx) = peer_out_channel();
@@ -12221,6 +12221,93 @@ fn getcfcheckpt_returns_a_header_every_thousand_heights() {
         other => panic!("expected cfcheckpt, got {other:?}"),
     }
     assert!(rx.try_recv().is_err(), "one checkpoint message");
+}
+
+/// A reorg between resolving a compact-filter request's stop and reading the
+/// index is silence, as a stop off the best chain is. It must not answer with
+/// the new branch's filters under the old stop, nor say the old stop has no
+/// checkpoints. The new tip is then served, each filter under the hash its
+/// own index row names.
+#[cfg(debug_assertions)]
+#[test]
+fn a_reorg_inside_a_compact_filter_request_mixes_no_chains() {
+    use bitcoin::p2p::message_filter::{GetCFCheckpt, GetCFHeaders, GetCFilters};
+    use rbitcoin_query::chain_view::after_next_height_of_hash_hit;
+
+    let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cf-reorg");
+    let hub = Arc::new(hub);
+    hub.query.set_block_filter_index(true).unwrap();
+    hub.ensure_genesis().unwrap();
+    let get_filters: fn(BlockHash) -> NetworkMessage = |stop_hash| {
+        NetworkMessage::GetCFilters(GetCFilters {
+            filter_type: 0,
+            start_height: 1,
+            stop_hash,
+        })
+    };
+    let get_headers: fn(BlockHash) -> NetworkMessage = |stop_hash| {
+        NetworkMessage::GetCFHeaders(GetCFHeaders {
+            filter_type: 0,
+            start_height: 1,
+            stop_hash,
+        })
+    };
+    let get_checkpoints: fn(BlockHash) -> NetworkMessage = |stop_hash| {
+        NetworkMessage::GetCFCheckpt(GetCFCheckpt {
+            filter_type: 0,
+            stop_hash,
+        })
+    };
+    // Each request meets its own reorg of the tip block at `tip_h`.
+    let mut spk = 0x52u8;
+    for (tip_h, requests) in [
+        (3, &[get_filters, get_headers, get_checkpoints][..]),
+        (1_000, &[get_checkpoints][..]),
+    ] {
+        hub.confirm_empty_regtest(tip_h - hub.tip_height().unwrap())
+            .unwrap();
+        for request in requests {
+            let old = hub.tip_hash().unwrap();
+            let h2 = Arc::clone(&hub);
+            after_next_height_of_hash_hit(move |_| {
+                h2.disconnect_to(tip_h - 1).unwrap();
+                h2.mine(1, ScriptBuf::from_bytes(vec![spk]), vec![])
+                    .unwrap();
+            });
+            spk += 1;
+            let raced = compact_filter_replies(&hub, &request(old)).unwrap();
+            let new = hub.tip_hash().unwrap();
+            assert_ne!(old, new, "the reorg ran inside the request");
+            assert_eq!(hub.query.basic_filter_hwm().unwrap(), Some(tip_h));
+            assert!(raced.is_empty(), "the stop left the chain: {raced:?}");
+            assert!(!compact_filter_replies(&hub, &request(new))
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    let stop = 3;
+    let want: Vec<_> = (1..=stop)
+        .map(|h| {
+            let (_, rec) = hub.query.header_at_height(Height(h)).unwrap().unwrap();
+            let body = hub.query.basic_filter_at(h).unwrap().unwrap().0;
+            (BlockHash::from_byte_array(rec.hash), body)
+        })
+        .collect();
+    // A block hash read by height, after the filters, could be another
+    // chain's. No such read happens: one at height 2 would fail.
+    Query::fail_header_reads_at_height(Some(2));
+    let replies = compact_filter_replies(&hub, &get_filters(want[2].0));
+    Query::fail_header_reads_at_height(None);
+    let got: Vec<_> = replies
+        .unwrap()
+        .into_iter()
+        .map(|m| match m {
+            NetworkMessage::CFilter(f) => (f.block_hash, f.filter),
+            other => panic!("expected cfilter, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(got, want);
 }
 
 fn addrfetch_peer() -> Arc<rbitcoin_net::peers::LivePeer> {

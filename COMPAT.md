@@ -1079,6 +1079,7 @@ Slots 22–27 are live for BIP158 basic filters while `--block-filter-index` is
 on (`NODE_COMPACT_FILTERS` once filters first reach the tip, `getcfilters`,
 `getcfheaders`, `getcfcheckpt`, `getblockfilter`). A request whose stop height
 is past the filter watermark is silence, not an empty filter or a short batch.
+So is one whose stop block a reorg replaces while it is answered.
 
 As in Core's `PrepareBlockFilterRequest`, start past stop, 1000+ `getcfilters`,
 or 2000+ `getcfheaders` heights disconnects the peer.

@@ -63,6 +63,9 @@ fn lie_filter_row(mut row: Option<(Vec<u8>, FilterHeader)>) -> Option<(Vec<u8>, 
     row
 }
 
+/// A block hash and that block's filter bytes.
+pub type HashedFilter = ([u8; 32], Vec<u8>);
+
 /// Core `getblockfilter` when the index has not reached this block.
 pub const FILTER_STILL_INDEXING: &str =
     "Filter not found. Block filters are still in the process of being indexed.";
@@ -658,62 +661,108 @@ impl Query {
         Ok(row)
     }
 
-    /// Filter bytes for `start..=end` in one idx and one body read per
-    /// segment. `None` when the index is off or `end` is past the watermark.
-    pub fn basic_filters(&self, start: u32, end: u32) -> Result<Option<Vec<Vec<u8>>>, QueryError> {
+    /// Whether the index row that names `header_fk` is for the block `hash`.
+    fn filter_row_is_block(&self, header_fk: Fk, hash: &[u8; 32]) -> Result<bool, QueryError> {
+        Ok(self.store.get_header(header_fk)?.hash == *hash)
+    }
+
+    /// Block hash and filter bytes for `start..=end` in one idx and one body
+    /// read per segment. `None` when the index is off, `end` is past the
+    /// watermark, or the row at `end` is not for `end_hash`.
+    ///
+    /// The index holds one chain, and all rows come from one sample of it. So
+    /// when the last row is for `end_hash`, the rest are its ancestors.
+    pub fn basic_filters(
+        &self,
+        start: u32,
+        end: u32,
+        end_hash: &[u8; 32],
+    ) -> Result<Option<Vec<HashedFilter>>, QueryError> {
         let Some(table) = self.block_filter_table() else {
             return Ok(None);
         };
-        table
-            .filters(Height(start), Height(end))?
-            .map(|v| {
-                v.into_iter()
-                    .enumerate()
-                    .map(|(i, (body, slot))| {
-                        self.repaired_filter_body(start.saturating_add(i as u32), body, &slot)
-                            .map(|(body, _slot)| body)
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()
+        let Some(rows) = table.filters(Height(start), Height(end))? else {
+            return Ok(None);
+        };
+        let Some((_, last)) = rows.last() else {
+            return Ok(None);
+        };
+        if !self.filter_row_is_block(last.header_fk, end_hash)? {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for (h, (body, slot)) in (start..).zip(rows) {
+            // A repair that meets a reorg finds the row gone, or reads the
+            // one that replaced it.
+            let (body, repaired) = match self.repaired_filter_body(h, body, &slot) {
+                Ok(row) => row,
+                Err(StoreError::NotFound) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if repaired.header_fk != slot.header_fk {
+                return Ok(None);
+            }
+            out.push((self.store.get_header(slot.header_fk)?.hash, body));
+        }
+        Ok(Some(out))
     }
 
-    /// Filter headers at heights 1,000, 2,000, … through `stop`.
-    /// `None` when the index is off or `stop` is past the watermark.
+    /// Filter headers at heights 1,000, 2,000, … through `stop`, which is
+    /// none of them for a `stop` under 1,000. `None` when
+    /// the index is off, `stop` is past the watermark, or the row at `stop`
+    /// is not for `stop_hash`.
     pub fn basic_filter_checkpoint_headers(
         &self,
         stop: u32,
+        stop_hash: &[u8; 32],
     ) -> Result<Option<Vec<FilterHeader>>, QueryError> {
         let Some(table) = self.block_filter_table() else {
             return Ok(None);
         };
-        Ok(table.checkpoint_headers(Height(stop))?.map(|rows| {
+        let Some((at_stop, rows)) = table.checkpoint_headers(Height(stop))? else {
+            return Ok(None);
+        };
+        if !self.filter_row_is_block(at_stop, stop_hash)? {
+            return Ok(None);
+        }
+        Ok(Some(
             rows.into_iter()
                 .map(FilterHeader::from_byte_array)
-                .collect()
-        }))
+                .collect(),
+        ))
     }
 
-    /// Filter hash and header for `start..=end` without filter bytes.
-    /// `None` when the index is off or `end` is past the watermark.
+    /// Filter hash and header for `start..=end` without filter bytes. `None`
+    /// when the index is off, `end` is past the watermark, or the row at
+    /// `end` is not for `end_hash`.
     pub fn basic_filter_hashes_and_headers(
         &self,
         start: u32,
         end: u32,
+        end_hash: &[u8; 32],
     ) -> Result<Option<Vec<(FilterHash, FilterHeader)>>, QueryError> {
         let Some(table) = self.block_filter_table() else {
             return Ok(None);
         };
-        Ok(table.slots(Height(start), Height(end))?.map(|v| {
-            v.into_iter()
+        let Some(rows) = table.slots(Height(start), Height(end))? else {
+            return Ok(None);
+        };
+        let Some(last) = rows.last() else {
+            return Ok(None);
+        };
+        if !self.filter_row_is_block(last.header_fk, end_hash)? {
+            return Ok(None);
+        }
+        Ok(Some(
+            rows.into_iter()
                 .map(|s| {
                     (
                         FilterHash::from_byte_array(s.filter_hash),
                         FilterHeader::from_byte_array(s.filter_header),
                     )
                 })
-                .collect()
-        }))
+                .collect(),
+        ))
     }
 
     /// Heights index write-behind may seal now: released through tip.

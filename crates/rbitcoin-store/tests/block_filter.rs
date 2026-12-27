@@ -166,11 +166,14 @@ fn checkpoint_headers_are_every_thousandth_slot() {
     put_range(&t, 0, 2_500);
     assert_eq!(
         t.checkpoint_headers(Height(999)).unwrap(),
-        Some(Vec::<[u8; 32]>::new())
+        Some((slot(999).header_fk, Vec::new()))
     );
     assert_eq!(
         t.checkpoint_headers(Height(2_500)).unwrap(),
-        Some(vec![slot(1_000).filter_header, slot(2_000).filter_header])
+        Some((
+            slot(2_500).header_fk,
+            vec![slot(1_000).filter_header, slot(2_000).filter_header]
+        ))
     );
     assert!(t.checkpoint_headers(Height(2_501)).unwrap().is_none());
 }

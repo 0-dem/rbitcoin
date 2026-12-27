@@ -5020,8 +5020,9 @@ pub fn compact_filter_range(start: u32, stop: u32, max: u32) -> Result<(), NetEr
 }
 
 /// Stop height of a basic-filter request. `None` (silence: not a short
-/// batch, not an empty filter) when the index is off, the stop hash is not
-/// on the best chain, or the stop is past the filter watermark.
+/// batch, not an empty filter) when the index is off or the stop hash is not
+/// on the best chain. A reorg can move the chain before the index is read, so
+/// the read checks that its last row is for the stop hash.
 #[doc(hidden)]
 pub fn compact_filter_stop(
     hub: &ChainHub,
@@ -5051,24 +5052,20 @@ fn getcfilters_replies(
     if !within_filter_watermark(hub, stop)? {
         return Ok(Vec::new());
     }
-    let Some(filters) = filter_q(hub.query.basic_filters(m.start_height, stop))? else {
+    let stop_hash = m.stop_hash.as_byte_array();
+    let Some(filters) = filter_q(hub.query.basic_filters(m.start_height, stop, stop_hash))? else {
         return Ok(Vec::new());
     };
-    let mut out = Vec::with_capacity(filters.len());
-    for (h, body) in (m.start_height..).zip(filters) {
-        let Some((_, rec)) = filter_q(hub.query.header_at_height(rbitcoin_primitives::Height(h)))?
-        else {
-            break;
-        };
-        out.push(NetworkMessage::CFilter(
-            bitcoin::p2p::message_filter::CFilter {
+    Ok(filters
+        .into_iter()
+        .map(|(hash, filter)| {
+            NetworkMessage::CFilter(bitcoin::p2p::message_filter::CFilter {
                 filter_type: 0,
-                block_hash: bitcoin::BlockHash::from_byte_array(rec.hash),
-                filter: body,
-            },
-        ));
-    }
-    Ok(out)
+                block_hash: bitcoin::BlockHash::from_byte_array(hash),
+                filter,
+            })
+        })
+        .collect())
 }
 
 fn getcfheaders_reply(
@@ -5086,7 +5083,12 @@ fn getcfheaders_reply(
     }
     // One idx read covers the previous header and every hash in range.
     let first = m.start_height.saturating_sub(1);
-    let Some(rows) = filter_q(hub.query.basic_filter_hashes_and_headers(first, stop))? else {
+    let stop_hash = m.stop_hash.as_byte_array();
+    let Some(rows) = filter_q(
+        hub.query
+            .basic_filter_hashes_and_headers(first, stop, stop_hash),
+    )?
+    else {
         return Ok(None);
     };
     let (previous, hashes) = if m.start_height == 0 {
@@ -5115,13 +5117,12 @@ fn getcfcheckpt_reply(
     if !within_filter_watermark(hub, stop)? {
         return Ok(None);
     }
-    let mut filter_headers = Vec::new();
-    if stop >= 1000 {
-        let Some(headers) = filter_q(hub.query.basic_filter_checkpoint_headers(stop))? else {
-            return Ok(None);
-        };
-        filter_headers = headers;
-    }
+    let stop_hash = m.stop_hash.as_byte_array();
+    let Some(filter_headers) =
+        filter_q(hub.query.basic_filter_checkpoint_headers(stop, stop_hash))?
+    else {
+        return Ok(None);
+    };
     Ok(Some(NetworkMessage::CFCheckpt(
         bitcoin::p2p::message_filter::CFCheckpt {
             filter_type: 0,
