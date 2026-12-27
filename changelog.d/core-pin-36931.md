@@ -1,7 +1,11 @@
 Changed
 
-- **Core's tests now run from Bitcoin Core master `f9e4b897`.** It is the
-  merge of bitcoin/bitcoin#36853 and includes bitcoin/bitcoin#36931.
+- **Core's tests now run from Bitcoin Core master `f3136990`.** It is the
+  merge of bitcoin/bitcoin#37039 and includes bitcoin/bitcoin#36853,
+  bitcoin/bitcoin#36931, and bitcoin/bitcoin#37131. `script_tests.json`
+  gains four rows where an empty or one-byte signature is found in the
+  scriptCode, now 1,284. `feature_csv_activation.py` runs
+  `OP_CHECKSEQUENCEVERIFY` again in its mixed time-type case (#2503).
   `tx_invalid.json` gains a negative output after a positive one, now 98
   rows. The `tx_invalid` harness runs `CheckTransaction` through the
   shipped block checks instead of its own copy, and both negative-output

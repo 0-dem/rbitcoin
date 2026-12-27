@@ -2,7 +2,7 @@
 # status=run only when an unmodified script is green against rbitcoin.
 # Do not use reason=unknown.
 pin = "v32.1"
-core_commit = "f9e4b8970709b737abc50bbc73911fab40bd4cc1"
+core_commit = "f3136990412781b6d7e95ee34d405712fe6559a8"
 
 [release]
 base_url = "https://bitcoincore.org/bin/bitcoin-core-32.1"
@@ -1192,6 +1192,11 @@ status = "skip"
 reason = "no-wallet"
 
 [[test]]
+name = "wallet_birthtime.py"
+status = "skip"
+reason = "no-wallet"
+
+[[test]]
 name = "wallet_blank.py"
 status = "skip"
 reason = "no-wallet"
@@ -1378,11 +1383,6 @@ reason = "no-wallet"
 
 [[test]]
 name = "wallet_orphanedreward.py"
-status = "skip"
-reason = "no-wallet"
-
-[[test]]
-name = "wallet_reindex.py"
 status = "skip"
 reason = "no-wallet"
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shallow, sparse checkout of bitcoin/bitcoin @ the inventory core_commit
-# (master at bitcoin/bitcoin#36853, after v32.1).
+# (master at bitcoin/bitcoin#37039, after v32.1).
 # cargo test stages script_tests.json / tx_*.json from src/test/data each run.
 #
 # A git checkout already at PIN_SHA, with the corpus files and the functional
@@ -17,7 +17,7 @@ fi
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DEST="${1:-${ROOT}/third_party/bitcoin}"
-PIN_SHA="f9e4b8970709b737abc50bbc73911fab40bd4cc1"
+PIN_SHA="f3136990412781b6d7e95ee34d405712fe6559a8"
 URL="https://github.com/bitcoin/bitcoin.git"
 
 # Corpus names stage_core_json reads, plus the functional runner core-functional
