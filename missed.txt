@@ -6963,3 +6963,48 @@ MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:1174:32: replace == with != 
 MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:1811:9: delete field header from struct WalkTip expression in note_challenger in 1s build + 11s test
 MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:754:13: delete field matched from struct Self expression in WitnessLead::retire in 2s build + 12s test
 MISSED   crates/rbitcoin-ibd/src/ibd/header_walk.rs:1811:9: delete field header from struct WalkTip expression in note_challenger in 1s build + 12s test
+# 52070080298 1 e99709ac6928ad66389c212158172f85f72d5121
+MISSED   crates/rbitcoin-cli/src/lib.rs:899:19: replace match guard ok with false in rpc_http in 82s build + 17s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1100:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 113s build + 96s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1099:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 13s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1098:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 12s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1097:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 12s build + 96s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1096:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 12s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1095:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 14s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1094:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 14s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1093:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 12s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1092:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 11s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1091:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 12s build + 94s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1090:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 12s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1089:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 12s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1088:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 13s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1087:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 11s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1086:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 13s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1085:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 13s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/block/mod.rs:1084:13: replace | with ^ in ScriptVerifyFlags::flag_bits in 12s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:713:66: replace - with / in eval_script_sig_pushes in 114s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/script/stack_item.rs:68:5: replace item_bytes_read -> u64 with 0 in 112s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/script/stack_item.rs:68:5: replace item_bytes_read -> u64 with 1 in 11s build + 94s test
+MISSED   crates/rbitcoin-consensus/src/script/stack_item.rs:73:5: replace note_read with () in 11s build + 95s test
+MISSED   crates/rbitcoin-consensus/src/script/stack_item.rs:74:47: replace + with * in note_read in 11s build + 94s test
+MISSED   crates/rbitcoin-consensus/src/script/stack_item.rs:223:53: replace | with ^ in bytes_eq in 14s build + 95s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:593:25: replace < with <= in LineReader<R>::has_hold_room in 84s build + 28s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:593:61: replace < with <= in LineReader<R>::has_hold_room in 4s build + 28s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:599:29: replace -= with += in LineReader<R>::read_line in 4s build + 28s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:599:29: replace -= with /= in LineReader<R>::read_line in 4s build + 28s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:973:49: replace * with + in 3s build + 21s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:1202:56: replace - with + in build_tx_outspends_attempt in 3s build + 21s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:1709:31: replace match guard prev != block_hash_hex(&tip.hash) with true in block_template_sync in 3s build + 21s test
+MISSED   crates/rbitcoin-esplora/src/internal.rs:186:28: replace < with == in confirmed_or_mempool_txs in 81s build + 21s test
+MISSED   crates/rbitcoin-esplora/src/internal.rs:186:28: replace < with > in confirmed_or_mempool_txs in 3s build + 21s test
+MISSED   crates/rbitcoin-esplora/src/internal.rs:186:28: replace < with <= in confirmed_or_mempool_txs in 3s build + 21s test
+MISSED   crates/rbitcoin-esplora/src/internal.rs:721:47: replace == with != in build_outspends_for_txid_opts_attempt in 3s build + 21s test
+MISSED   crates/rbitcoin-esplora/src/internal.rs:798:25: replace > with >= in parse_outpoint_array in 3s build + 21s test
+MISSED   crates/rbitcoin-esplora/src/internal.rs:879:40: replace - with + in post_outspends_by_outpoint in 3s build + 21s test
+MISSED   crates/rbitcoin-esplora/src/server.rs:39:60: replace * with + in 88s build + 21s test
+MISSED   crates/rbitcoin-esplora/src/server.rs:39:60: replace * with / in 3s build + 21s test
+MISSED   crates/rbitcoin-esplora/src/server.rs:39:53: replace * with + in 3s build + 21s test
+MISSED   crates/rbitcoin-esplora/src/server.rs:39:53: replace * with / in 3s build + 21s test
+MISSED   crates/rbitcoin-cli/src/lib.rs:330:33: replace < with <= in connect_bound in 84s build + 17s test
+MISSED   crates/rbitcoin-cli/src/lib.rs:1152:27: replace < with <= in format_getinfo in 1s build + 17s test
+MISSED   crates/rbitcoin-consensus/src/params.rs:299:40: replace > with >= in ChainParams::bip54_period_last in 13s build + 96s test
