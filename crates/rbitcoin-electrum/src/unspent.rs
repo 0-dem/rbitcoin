@@ -2,72 +2,45 @@
 
 use bitcoin::hashes::Hash;
 use bitcoin::OutPoint;
-use rbitcoin_net::MempoolHub;
+use rbitcoin_net::JoinedRead;
 use rbitcoin_primitives::Fk;
-use rbitcoin_query::{ChainView, Query, QueryError, ScriptHashUtxo, ShJoinSlot};
+use rbitcoin_query::{QueryError, ScriptHashUtxo, ShJoinSlot};
 use rbitcoin_store::script_hash;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Confirmed SH UTXOs plus mempool funding, minus mempool spends (Electrum rules).
-/// The list is refused while the pool is not settled: a coin whose spend was
-/// disconnected and is not back in the mempool would read unspent, and an
-/// empty list can miss a first payment that a block is confirming.
-/// `settled` is that check, [`rbitcoin_net::require_settled`] against a
-/// [`rbitcoin_net::pool_settle`] sampled before any view the read uses was
-/// pinned.
-pub fn scripthash_utxos_with_mempool_slot(
-    query: &Query,
-    mempool: Option<&MempoolHub>,
+/// The script's coins as `read` sees them: the confirmed ones at its view,
+/// plus mempool funding, minus mempool spends (Electrum rules). At a named
+/// block, the confirmed ones alone.
+pub fn scripthash_utxos(
+    read: &JoinedRead<'_>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
-    settled: impl FnOnce() -> Result<(), QueryError>,
 ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
-    let mut out = query.scripthash_listunspent_slot(sh, slot)?;
-    overlay_mempool_utxos(&mut out, mempool, sh);
-    settled()?;
-    Ok(out)
-}
-
-/// Slot UTXOs at a caller-pinned view, then the same mempool overlay.
-/// `settled` checks a sample taken before `view` was pinned: a read that
-/// waited out a connect must pin the tip that connect left.
-pub fn scripthash_utxos_with_mempool_slot_in(
-    query: &Query,
-    mempool: Option<&MempoolHub>,
-    sh: &[u8; 32],
-    slot: &mut Option<Arc<ShJoinSlot>>,
-    view: &ChainView,
-    settled: impl FnOnce() -> Result<(), QueryError>,
-) -> Result<Vec<ScriptHashUtxo>, QueryError> {
-    let mut out = query.scripthash_listunspent_slot_in(sh, slot, view)?;
-    overlay_mempool_utxos(&mut out, mempool, sh);
-    settled()?;
-    Ok(out)
-}
-
-#[doc(hidden)]
-pub fn overlay_mempool_utxos(
-    out: &mut Vec<ScriptHashUtxo>,
-    mempool: Option<&MempoolHub>,
-    sh: &[u8; 32],
-) {
-    let Some(mp) = mempool else {
-        return;
+    let query = read.query();
+    let mut out = match read.view() {
+        Some(view) if read.is_at_block() => return query.scripthash_listunspent_in(sh, &view),
+        Some(view) => query.scripthash_listunspent_slot_in(sh, slot, &view)?,
+        None => query.scripthash_listunspent_slot(sh, slot)?,
     };
+    overlay_mempool_utxos(&mut out, read, sh);
+    Ok(out)
+}
+
+fn overlay_mempool_utxos(out: &mut Vec<ScriptHashUtxo>, read: &JoinedRead<'_>, sh: &[u8; 32]) {
     out.retain(|x| {
         let op = OutPoint {
             txid: bitcoin::Txid::from_byte_array(x.tx_hash),
             vout: x.tx_pos,
         };
-        !mp.spends_outpoint(&op)
+        read.pool_spender(&op).is_none()
     });
-    for item in mp.scripthash_mempool(sh) {
+    for item in read.pool_script_txs(sh) {
         if out.iter().any(|u| u.tx_hash == item.txid) {
             continue;
         }
         let tid = bitcoin::Txid::from_byte_array(item.txid);
-        let Some(tx) = mp.get_tx(&tid) else {
+        let Some(tx) = read.pool_tx(&tid) else {
             continue;
         };
         for (vout, o) in tx.output.iter().enumerate() {
@@ -78,7 +51,7 @@ pub fn overlay_mempool_utxos(
                 txid: tid,
                 vout: vout as u32,
             };
-            if mp.spends_outpoint(&op) {
+            if read.pool_spender(&op).is_some() {
                 continue;
             }
             out.push(ScriptHashUtxo {
@@ -101,7 +74,7 @@ fn pays_coin_to(o: &bitcoin::TxOut, sh: &[u8; 32]) -> bool {
 /// Esplora `mempool_stats` for a scripthash, counted as electrs counts its
 /// mempool history: every coin a pooled tx pays the script is funded, and
 /// every pooled input that spends a coin of the script is spent, whether that
-/// coin is confirmed or itself in the pool. The settle check is the caller's.
+/// coin is confirmed or itself in the pool.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MempoolShStats {
     pub tx_count: u32,
@@ -112,19 +85,19 @@ pub struct MempoolShStats {
 }
 
 pub fn scripthash_mempool_stats_slot(
-    query: &Query,
-    mp: &MempoolHub,
+    read: &JoinedRead<'_>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
 ) -> Result<MempoolShStats, QueryError> {
-    let items = mp.scripthash_mempool(sh);
+    let query = read.query();
+    let items = read.pool_script_txs(sh);
     let mut stats = MempoolShStats::default();
     for u in query.scripthash_listunspent_slot(sh, slot)? {
         let op = OutPoint {
             txid: bitcoin::Txid::from_byte_array(u.tx_hash),
             vout: u.tx_pos,
         };
-        if mp.spends_outpoint(&op) {
+        if read.pool_spender(&op).is_some() {
             stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
             stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(u.value);
         }
@@ -148,7 +121,7 @@ pub fn scripthash_mempool_stats_slot(
         }
         stats.tx_count = stats.tx_count.saturating_add(1);
         let txid = bitcoin::Txid::from_byte_array(item.txid);
-        let Some(tx) = mp.get_tx(&txid) else {
+        let Some(tx) = read.pool_tx(&txid) else {
             continue;
         };
         for (vout, o) in tx.output.iter().enumerate() {

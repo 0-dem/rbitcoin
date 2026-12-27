@@ -30,6 +30,7 @@ pub mod fee_look;
 pub mod i2p_sam;
 #[doc(hidden)]
 pub mod inv_bucket;
+mod joined_read;
 #[doc(hidden)]
 pub mod json_cpu;
 #[doc(hidden)]
@@ -116,6 +117,9 @@ pub use fee_look::{
 pub use i2p_sam::{
     i2p_addr_from_sam_b64, I2pBackoff, I2pKeeper, I2pSam, SAM_RETRY, SAM_RETRY_TEST,
 };
+pub use joined_read::{
+    joined_read, joined_read_at, joined_read_once, HoldWait, JoinedRead, ReadRefused,
+};
 pub use json_cpu::{assert_light_on_reactor, heavy_off_reactor, json_is_cpu_heavy, JSON_CPU_MIN};
 pub use most_work::{saturating_add_work, sum_work, WorkOverflow};
 pub use msg_decode::{
@@ -167,12 +171,11 @@ pub use test_accept::{
     package_has_conflicts, submit_tx_version_nonstandard, TestAcceptRow, TestAcceptVerdict,
 };
 pub use tx_relay::{
-    arm_template_prev_sample, pool_settle, pool_settle_for_coins, require_settled,
-    sample_template_prev, sample_template_prev_for_build, CoreDatImport, ElectrumMempoolItem,
-    FeeHistoryBackfillStats, LocalBroadcast, MempoolAnnounce, MempoolHub, MempoolOutpoint,
-    MempoolPerfSample, MempoolTxSnapEntry, MempoolTxSnapshot, MempoolVerboseRow, PoolOutpoint,
-    QueryUtxoProvider, SettleWaitMeter, TemplateBuildSample, TxOrigin, COIN_SETTLE_WAIT_MAX,
-    SETTLE_WAITS, SETTLE_WAIT_MAX,
+    arm_template_prev_sample, sample_template_prev, sample_template_prev_for_build, CoreDatImport,
+    ElectrumMempoolItem, FeeHistoryBackfillStats, LocalBroadcast, MempoolAnnounce, MempoolHub,
+    MempoolOutpoint, MempoolPerfSample, MempoolTxSnapEntry, MempoolTxSnapshot, MempoolVerboseRow,
+    PoolOutpoint, QueryUtxoProvider, SettleWaitMeter, TemplateBuildSample, TxOrigin,
+    COIN_SETTLE_WAIT_MAX, SETTLE_WAITS, SETTLE_WAIT_MAX,
 };
 pub use v2::{encode_v2_contents, parse_v2_regtest, parse_v2_regtest_named};
 pub use versionbits_warn::{trust_warning_line, versionbit_warning_strings};

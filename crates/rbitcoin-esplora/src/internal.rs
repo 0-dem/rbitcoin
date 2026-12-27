@@ -4,21 +4,18 @@
 use crate::handlers::{outspend_json, resolve_address_sh, sh_info_reply};
 use crate::handlers::{spawn_join, write_outspends};
 use crate::server::{
-    block_hash_hex, json_reply_here, listed_output_count, parse_path_hash32, pin_or_reject,
-    store_err, AppState,
+    block_hash_hex, json_reply_here, listed_output_count, parse_path_hash32, store_err, AppState,
 };
 #[cfg(unix)]
 use crate::server::{
-    maybe_attach_view, not_found, parse_hash32, parse_path_scripthash, stored_tx_listing,
-    view_over, AsOf,
+    maybe_attach_view, not_found, parse_hash32, parse_path_scripthash, pin_or_reject, view_over,
+    AsOf,
 };
-use crate::tx_json::require_settled;
 #[cfg(unix)]
 use crate::tx_json::Listing;
 #[cfg(unix)]
 use crate::tx_json::{
-    build_tx_json, build_tx_json_from_tx, build_tx_json_from_tx_with_status, pool_settle,
-    status_for,
+    build_tx_json, build_tx_json_from_tx, build_tx_json_from_tx_with_status, status_for, tx_listing,
 };
 #[cfg(unix)]
 use axum::body::Bytes;
@@ -27,8 +24,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bitcoin::hashes::Hash;
 use bitcoin::Txid;
+use rbitcoin_net::JoinedRead;
 #[cfg(unix)]
-use rbitcoin_net::{MempoolHub, MempoolTxSnapEntry};
+use rbitcoin_net::{joined_read, MempoolHub, MempoolTxSnapEntry};
 #[cfg(unix)]
 use rbitcoin_primitives::Fk;
 #[cfg(unix)]
@@ -146,10 +144,8 @@ pub fn entry_json(st: &AppState, mp: &MempoolHub, e: &MempoolTxSnapEntry) -> Opt
 type TxRows = Result<(Vec<Value>, Option<ChainView>), rbitcoin_query::QueryError>;
 
 /// One row per listed id: the stored tx while it is confirmed, else the
-/// mempool's copy. An id that is neither is left out, but only once the pool
-/// has settled, else the batch is a 503 (see
-/// [`crate::tx_json::require_settled`]). The view covers every confirmed
-/// row, `None` when there is none.
+/// mempool's copy. An id that is neither is left out. The view covers every
+/// confirmed row, `None` when there is none.
 #[cfg(unix)]
 #[doc(hidden)]
 pub fn confirmed_or_mempool_txs(st: &AppState, ids: &[[u8; 32]]) -> TxRows {
@@ -157,60 +153,65 @@ pub fn confirmed_or_mempool_txs(st: &AppState, ids: &[[u8; 32]]) -> TxRows {
         Stored(Fk),
         Mempool(Value),
     }
-    let settle0 = pool_settle(st.mempool.as_deref());
-    let mut rows = Vec::new();
-    let mut confirmed = Vec::new();
-    for id in ids {
-        if let Some(fk) = st.query.tx_fk_by_txid(id)? {
-            match stored_tx_listing(st, fk, id, settle0)? {
-                Listing::Confirmed => {
-                    confirmed.push(fk);
-                    rows.push(Row::Stored(fk));
-                    continue;
+    joined_read(&st.query, st.mempool.as_deref(), |read| {
+        let mut rows = Vec::new();
+        let mut confirmed = Vec::new();
+        for id in ids {
+            if let Some(fk) = st.query.tx_fk_by_txid(id)? {
+                match tx_listing(read, fk, id)? {
+                    Listing::Confirmed => {
+                        confirmed.push(fk);
+                        rows.push(Row::Stored(fk));
+                        continue;
+                    }
+                    Listing::Mempool => {}
+                    Listing::Gone => continue,
                 }
-                Listing::Mempool => {}
-                Listing::Gone => continue,
             }
+            rows.extend(mempool_tx_json(st, read, id).map(Row::Mempool));
         }
-        match mempool_tx_json(st, id) {
-            Some(tx) => rows.push(Row::Mempool(tx)),
-            None => require_settled(st.mempool.as_deref(), settle0)?,
-        }
-    }
-    let view = if confirmed.is_empty() {
-        None
-    } else {
-        let view = view_over(&st.query, &confirmed)?;
-        // A block that connected during the batch can have confirmed an id
-        // that was found pending, or not at all, before the view.
-        if confirmed.len() < ids.len() {
-            require_settled(st.mempool.as_deref(), settle0)?;
-        }
-        Some(view)
-    };
-    let out = rows
-        .into_iter()
-        .map(|row| match row {
-            // A confirmed row that cannot be built is a store error, not a
-            // tx the batch leaves out.
-            Row::Stored(fk) => build_tx_json(&st.query, fk, st.network, view.as_ref()),
-            Row::Mempool(tx) => Ok(tx),
-        })
-        .collect::<Result<_, _>>()?;
-    Ok((out, view))
+        let view = if confirmed.is_empty() {
+            None
+        } else {
+            let view = view_over(read, &confirmed)?;
+            // A block that connected during the batch can have confirmed an id
+            // that was found pending, or not at all, before the view.
+            if confirmed.len() < ids.len() {
+                read.needs_settled();
+            }
+            Some(view)
+        };
+        let out = rows
+            .into_iter()
+            .map(|row| match row {
+                // A confirmed row that cannot be built is a store error, not a
+                // tx the batch leaves out.
+                Row::Stored(fk) => build_tx_json(&st.query, fk, st.network, view.as_ref()),
+                Row::Mempool(tx) => Ok(tx),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok((out, view))
+    })?
 }
 
 #[cfg(unix)]
 #[doc(hidden)]
-pub fn mempool_tx_json(st: &AppState, id: &[u8; 32]) -> Option<Value> {
+pub fn mempool_tx_json(st: &AppState, read: &JoinedRead<'_>, id: &[u8; 32]) -> Option<Value> {
     let mp = st.mempool.as_ref()?;
     let tid = Txid::from_byte_array(*id);
-    if let Some(e) = mp.mempool_tx_snapshot().get(&tid) {
-        return entry_json(st, mp, e);
+    let row = match mp.mempool_tx_snapshot().get(&tid) {
+        Some(e) => entry_json(st, mp, e),
+        None => read.pool_tx(&tid).and_then(|tx| {
+            let fee = mp.get_live_meta(&tid).map(|(f, _)| f as i64);
+            build_tx_json_from_tx(&st.query, &tx, st.network, fee, Some(mp)).ok()
+        }),
+    };
+    if row.is_none() {
+        // Also a tx that was there but whose row could not be built: a parent
+        // can have left with a tip move. The batch leaves the id out.
+        read.needs_settled();
     }
-    let tx = mp.get_tx(&tid)?;
-    let fee = mp.get_live_meta(&tid).map(|(f, _)| f as i64);
-    build_tx_json_from_tx(&st.query, &tx, st.network, fee, Some(mp)).ok()
+    row
 }
 
 #[cfg(unix)]
@@ -243,8 +244,10 @@ pub async fn post_internal_txs(State(st): State<AppState>, body: Bytes) -> Respo
 #[cfg(unix)]
 pub async fn post_internal_mempool_txs(State(st): State<AppState>, body: Bytes) -> Response {
     post_tx_batch(st, body, |st, ids| {
-        let rows = ids.iter().filter_map(|id| mempool_tx_json(st, id));
-        Ok((rows.collect(), None))
+        joined_read(&st.query, st.mempool.as_deref(), |read| {
+            let rows = ids.iter().filter_map(|id| mempool_tx_json(st, read, id));
+            (rows.collect(), None)
+        })
     })
     .await
 }
@@ -469,13 +472,14 @@ enum HistoryStart {
 async fn sh_history_stream(st: AppState, sh: [u8; 32], asof: Option<[u8; 32]>) -> Response {
     let q = std::sync::Arc::clone(&st.query);
     let stall = st.send_stall;
-    let started =
-        crate::handlers::store_blocking(move |_| match crate::handlers::sh_pin(&st, asof) {
+    let started = crate::handlers::store_blocking(move |_| {
+        match pin_or_reject(&st.query, ChainViewKind::ScriptHash, asof) {
             Ok(Some(view)) => HistoryStart::Pinned(view),
             Ok(None) => HistoryStart::Reply(json_reply_here(Vec::<Value>::new())),
             Err(resp) => HistoryStart::Reply(resp),
-        })
-        .await;
+        }
+    })
+    .await;
     let view = match started {
         Ok(HistoryStart::Pinned(view)) => view,
         Ok(HistoryStart::Reply(resp)) => return resp,
@@ -657,16 +661,15 @@ pub const MAX_OUTSPENDS_ENTRIES: u64 = 250_000;
 
 #[allow(clippy::result_large_err)] // public error enum
 fn plan_outspends_for_txid_opts(
-    st: &AppState,
+    read: &JoinedRead<'_>,
     ids: &[Option<[u8; 32]>],
-    settle0: u64,
 ) -> Result<(Vec<u32>, u64), Response> {
     let mut nouts = Vec::with_capacity(ids.len());
     let mut total = 0u64;
     for id in ids {
         let nout = match id {
             None => 0,
-            Some(id) => match listed_output_count(st, id, None, settle0) {
+            Some(id) => match listed_output_count(read, id) {
                 Ok(n) => n.unwrap_or(0),
                 // A failed lookup is not an unknown txid: `[]` would say
                 // nothing spends its outputs.
@@ -689,57 +692,39 @@ fn build_outspends_for_txid_opts_attempt(
     at_cap: bool,
     grant: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> crate::handlers::OutspendsAttempt {
-    let Some(settle0) =
-        crate::handlers::settle_for_outspends_attempt(st.mempool.as_deref(), None, grant.is_some())
-    else {
-        drop(grant);
-        return crate::handlers::OutspendsAttempt::NeedSettle;
-    };
-    let (nouts, total) = match plan_outspends_for_txid_opts(st, ids, settle0) {
-        Ok(p) => p,
-        Err(r) => return crate::handlers::OutspendsAttempt::Reply(r),
-    };
-    let needed = crate::handlers::outspends_initial_bytes(total, ids.len());
-    if needed > reserved && !at_cap {
-        return crate::handlers::OutspendsAttempt::NeedBytes(needed);
-    }
-    crate::handlers::with_outspends_turn(grant, || {
-        let _turn = match crate::handlers::outspends_heavy_turn(&st.query, total) {
-            Ok(t) => t,
-            Err(e) => return crate::handlers::OutspendsAttempt::Reply(store_err(e)),
+    use crate::handlers::OutspendsAttempt;
+    crate::handlers::outspends_read(st, None, grant, |read, grant| {
+        let (nouts, total) = match plan_outspends_for_txid_opts(read, ids) {
+            Ok(p) => p,
+            Err(r) => return OutspendsAttempt::Reply(r),
         };
-        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
-            Ok(v) => v,
-            Err(r) => return crate::handlers::OutspendsAttempt::Reply(r),
-        };
-        let mp = st.mempool.as_deref();
-        // A block that connected since can have confirmed a txid found
-        // nowhere, whose slots are not read below.
-        if ids
-            .iter()
-            .zip(&nouts)
-            .any(|(id, &n)| id.is_some() && n == 0)
-        {
-            if let Err(e) = require_settled(mp, settle0) {
-                return crate::handlers::OutspendsAttempt::Reply(store_err(e));
-            }
+        let needed = crate::handlers::outspends_initial_bytes(total, ids.len());
+        if needed > reserved && !at_cap {
+            return OutspendsAttempt::NeedBytes(needed);
         }
-        let mut body = vec![b'['];
-        for (i, (id, &nout)) in ids.iter().zip(&nouts).enumerate() {
-            if i > 0 {
-                body.push(b',');
+        crate::handlers::with_outspends_turn(grant, || {
+            let _turn = match crate::handlers::outspends_heavy_turn(&st.query, total) {
+                Ok(t) => t,
+                Err(e) => return OutspendsAttempt::Reply(store_err(e)),
+            };
+            if let Err(e) = read.pin(ChainViewKind::Tip) {
+                return OutspendsAttempt::Reply(store_err(e));
             }
-            // An unparseable id has `nout == 0`, so it writes `[]`.
-            let id = id.as_ref().unwrap_or(&[0; 32]);
-            if let Err(e) =
-                write_outspends(&mut body, &st.query, mp, id, nout, view.as_ref(), settle0)
-            {
-                return crate::handlers::OutspendsAttempt::Reply(store_err(e));
+            let mut body = vec![b'['];
+            for (i, (id, &nout)) in ids.iter().zip(&nouts).enumerate() {
+                if i > 0 {
+                    body.push(b',');
+                }
+                // An unparseable id has `nout == 0`, so it writes `[]`.
+                let id = id.as_ref().unwrap_or(&[0; 32]);
+                if let Err(e) = write_outspends(&mut body, read, id, nout) {
+                    return OutspendsAttempt::Reply(store_err(e));
+                }
             }
-        }
-        body.push(b']');
-        body.shrink_to_fit();
-        crate::handlers::OutspendsAttempt::Done(body, view)
+            body.push(b']');
+            body.shrink_to_fit();
+            OutspendsAttempt::Done(body, read.view())
+        })
     })
 }
 
@@ -817,48 +802,42 @@ fn build_outspends_by_outpoint_attempt(
     entries: &[OutpointEntry],
     grant: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> crate::handlers::OutspendsAttempt {
-    let mp = st.mempool.as_deref();
-    // On a retry with a granted turn, never block in `SettleGate::wait_even`
-    // while holding `heavy_sh_join`; odd generation drops the grant and waits
-    // via `NeedSettle` with neither permit held.
-    let Some(settle0) = crate::handlers::settle_for_outspends_attempt(mp, None, grant.is_some())
-    else {
-        drop(grant);
-        return crate::handlers::OutspendsAttempt::NeedSettle;
-    };
-    crate::handlers::with_outspends_turn(grant, || {
-        let _turn = match crate::handlers::outspends_heavy_turn(&st.query, entries.len() as u64) {
-            Ok(t) => t,
-            Err(e) => return crate::handlers::OutspendsAttempt::Reply(store_err(e)),
-        };
-        let view = match pin_or_reject(&st.query, ChainViewKind::Tip, None) {
-            Ok(v) => v,
-            Err(r) => return crate::handlers::OutspendsAttempt::Reply(r),
-        };
-        #[cfg(all(unix, debug_assertions, feature = "testutil"))]
-        outspends_pinned(&st.query);
-        let mut body = vec![b'['];
-        for (i, entry) in entries.iter().enumerate() {
-            if i > 0 {
-                body.push(b',');
-            }
-            let Some((txid, vout)) = entry else {
-                body.extend_from_slice(br#"{"spent":false}"#);
-                continue;
+    use crate::handlers::OutspendsAttempt;
+    crate::handlers::outspends_read(st, None, grant, |read, grant| {
+        crate::handlers::with_outspends_turn(grant, || {
+            let _turn = match crate::handlers::outspends_heavy_turn(&st.query, entries.len() as u64)
+            {
+                Ok(t) => t,
+                Err(e) => return OutspendsAttempt::Reply(store_err(e)),
             };
-            let slot = match outspend_json(&st.query, mp, txid, *vout, view.as_ref(), settle0) {
-                Ok(s) => s,
-                Err(e) => return crate::handlers::OutspendsAttempt::Reply(store_err(e)),
-            };
-            if serde_json::to_writer(&mut body, &slot).is_err() {
-                return crate::handlers::OutspendsAttempt::Reply(
-                    (StatusCode::INTERNAL_SERVER_ERROR, "json encode failed").into_response(),
-                );
+            if let Err(e) = read.pin(ChainViewKind::Tip) {
+                return OutspendsAttempt::Reply(store_err(e));
             }
-        }
-        body.push(b']');
-        body.shrink_to_fit();
-        crate::handlers::OutspendsAttempt::Done(body, view)
+            #[cfg(all(unix, debug_assertions, feature = "testutil"))]
+            outspends_pinned(&st.query);
+            let mut body = vec![b'['];
+            for (i, entry) in entries.iter().enumerate() {
+                if i > 0 {
+                    body.push(b',');
+                }
+                let Some((txid, vout)) = entry else {
+                    body.extend_from_slice(br#"{"spent":false}"#);
+                    continue;
+                };
+                let slot = match outspend_json(read, txid, *vout) {
+                    Ok(s) => s,
+                    Err(e) => return OutspendsAttempt::Reply(store_err(e)),
+                };
+                if serde_json::to_writer(&mut body, &slot).is_err() {
+                    return OutspendsAttempt::Reply(
+                        (StatusCode::INTERNAL_SERVER_ERROR, "json encode failed").into_response(),
+                    );
+                }
+            }
+            body.push(b']');
+            body.shrink_to_fit();
+            OutspendsAttempt::Done(body, read.view())
+        })
     })
 }
 

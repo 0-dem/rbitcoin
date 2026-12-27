@@ -2102,7 +2102,7 @@ pub struct MempoolHub {
     pub meter_inv_tx: AtomicU64,
     pub meter_getdata_tx: AtomicU64,
     pub meter_announce: AtomicU64,
-    /// Chain prevouts resolved by [`Self::scripthash_unconfirmed_delta`].
+    /// Chain prevouts resolved by `scripthash_unconfirmed_delta`.
     pub meter_delta_prevouts: AtomicU64,
     /// Full live-set clones ([`Self::list_live`]).
     pub meter_list_live: AtomicU64,
@@ -2626,7 +2626,7 @@ impl SettleGate {
     }
 
     /// An even generation, waiting for a hold to end. Returns the odd one
-    /// after `wait_max`, which [`require_settled`] refuses. On a reactor
+    /// after `wait_max`, which [`crate::JoinedRead`] refuses. On a reactor
     /// thread, or during a hold a read already gave up on, it does not wait.
     ///
     /// A coin read passes when it began. Its longer bound runs from there,
@@ -2794,7 +2794,7 @@ pub struct SettleWaitMeter {
     /// Holds that outlasted the bound for a waiting read. Reads during such
     /// a hold after the first give-up do not wait.
     pub gave_up: crate::perf_meter::PerfCounter,
-    /// Settle checks [`require_settled`] refused: the read waited past the
+    /// Settle checks [`crate::joined_read_once`] refused: the read waited past the
     /// bound, or a tip move started during it. A read that samples again and
     /// retries counts each refused attempt, also when the retry answers.
     pub refused: crate::perf_meter::PerfCounter,
@@ -2812,45 +2812,19 @@ impl SettleWaitMeter {
 
 pub static SETTLE_WAITS: SettleWaitMeter = SettleWaitMeter::new();
 
-/// The mempool's settle generation for an API read. Take it before the
-/// reads that decide a listing or a spend, and hand it to
-/// [`require_settled`]. While a connect, disconnect or reorg holds the pool
-/// this waits for it to end, up to [`SETTLE_WAIT_MAX`]. It blocks, so call it
-/// off the reactor, and before any pin or mempool lock. 0 without a mempool.
-pub fn pool_settle(mempool: Option<&MempoolHub>) -> u64 {
+/// The mempool's settle generation for a [`crate::JoinedRead`]. While a
+/// connect, disconnect or reorg holds the pool this waits for it to end, up
+/// to [`SETTLE_WAIT_MAX`]. It blocks, so call it off the reactor, and before
+/// any pin or mempool lock. 0 without a mempool.
+pub(crate) fn pool_settle(mempool: Option<&MempoolHub>) -> u64 {
     mempool.map_or(0, |m| m.pool_settle.wait_even(None))
 }
 
 /// [`pool_settle`] for a coin read that began at `since`. It waits for the
 /// chain to settle up to [`COIN_SETTLE_WAIT_MAX`] from there, also during a
 /// hold that other reads gave up on.
-pub fn pool_settle_for_coins(mempool: &MempoolHub, since: Instant) -> u64 {
+pub(crate) fn pool_settle_for_coins(mempool: &MempoolHub, since: Instant) -> u64 {
     mempool.pool_settle.wait_even(Some(since))
-}
-
-/// Refuse to call a tx gone, or a coin unspent, while the chain tip may be
-/// moving.
-///
-/// A disconnect or reorg holds the settle generation odd from before the tip
-/// moves until the mempool has re-accepted what the disconnected blocks held
-/// (`accept_branch_prefix`). A connect holds it odd from its tip move to the
-/// end of its pool strip ([`SettleWindow`]). In that window a transaction of a
-/// disconnected block is neither confirmed nor in the mempool yet, and a 404
-/// would tell a client it was dropped. A coin that transaction spent reads
-/// unspent, and a client could spend it again. A generation that is odd, or has moved
-/// since `settle0`, means the reads may straddle a tip change: 503, as for a
-/// pinned view that moved. Without a mempool there is nothing to wait for.
-pub fn require_settled(
-    mempool: Option<&MempoolHub>,
-    settle0: u64,
-) -> Result<(), rbitcoin_store::StoreError> {
-    match mempool {
-        Some(m) if settle0 % 2 == 1 || m.pool_settle_gen() != settle0 => {
-            SETTLE_WAITS.refused.add(1);
-            Err(rbitcoin_store::StoreError::Stale("chain view moved"))
-        }
-        _ => Ok(()),
-    }
 }
 
 impl MempoolHub {
@@ -9021,20 +8995,13 @@ impl MempoolHub {
     /// scripthash records and the pool strip) happens inside the window.
     /// The spill seal runs before it opens: no read reaches the spill until
     /// the tip moves. Before it, store and pool are both at the old tip; after it,
-    /// both are at the new one. Readers, each sampling before its pin and
-    /// checking after its pool read:
-    ///
-    /// - Esplora tx, status, outspend(s), `/utxo`, script stats and the
-    ///   `/internal` batches, and Electrum `outpoint_status`
-    ///   ([`pool_settle`], [`require_settled`]).
-    /// - Electrum `get_balance`, `listunspent` and open `get_history` (`ReadSettle`),
-    ///   `pool_status_changed` and `settled_restatus_notes` (drop the tick
-    ///   and read again on the next one).
-    /// - RPC `gettxout` and REST `getutxos` (`lookup_utxos_pinned`).
+    /// both are at the new one. Readers go through [`crate::JoinedRead`],
+    /// which samples before its pin and checks after its pool read. This is
+    /// crate-private so that they have to.
     ///
     /// Template builds read [`Self::template_mark_gen`] instead, which stays
     /// odd for the whole connect.
-    pub fn pool_settle_gen(&self) -> u64 {
+    pub(crate) fn pool_settle_gen(&self) -> u64 {
         self.pool_settle.gen()
     }
 
@@ -10352,13 +10319,13 @@ impl MempoolHub {
     }
 
     /// Live mempool spender of `op`, if any.
-    pub fn spending_txid(&self, op: &OutPoint) -> Option<Txid> {
+    pub(crate) fn spending_txid(&self, op: &OutPoint) -> Option<Txid> {
         self.lock_read().graph.conflict_txid(op)
     }
 
     /// The live tx that creates `op` and the live tx that spends it, with
     /// their Electrum heights, under one read lock.
-    pub fn outpoint_pool_status(&self, op: &OutPoint) -> PoolOutpoint {
+    pub(crate) fn outpoint_pool_status(&self, op: &OutPoint) -> PoolOutpoint {
         let g = self.lock_read();
         let funder_height = g
             .get_tx(&op.txid)
@@ -11294,13 +11261,16 @@ impl MempoolHub {
         self.unbroadcast.lock().unwrap().live.contains(txid)
     }
 
-    /// True if a live mempool tx spends `op` (RBF conflict map; no body load).
-    pub fn spends_outpoint(&self, op: &OutPoint) -> bool {
-        self.lock_read().graph.conflict_txid(op).is_some()
+    /// The output `op` of a live tx, spent or not. For the prevouts of a tx
+    /// already found: a miss does not say the output is gone. That answer is
+    /// [`crate::JoinedRead`]'s.
+    pub fn pooled_output(&self, op: &OutPoint) -> Option<TxOut> {
+        let g = self.lock_read();
+        g.get_tx(&op.txid)?.output.get(op.vout as usize).cloned()
     }
 
     /// Mempool spentness and unspent output for each outpoint under one read lock.
-    pub fn outpoint_overlays(&self, ops: &[OutPoint]) -> Vec<MempoolOutpoint> {
+    pub(crate) fn outpoint_overlays(&self, ops: &[OutPoint]) -> Vec<MempoolOutpoint> {
         let g = self.lock_read();
         ops.iter()
             .map(|op| {
@@ -11330,7 +11300,7 @@ impl MempoolHub {
 
     /// Electrum `blockchain.scripthash.get_mempool` rows for `scripthash`, in
     /// the protocol's `(-height, tx_hash)` order with the txid as displayed.
-    pub fn scripthash_mempool(&self, scripthash: &[u8; 32]) -> Vec<ElectrumMempoolItem> {
+    pub(crate) fn scripthash_mempool(&self, scripthash: &[u8; 32]) -> Vec<ElectrumMempoolItem> {
         let want: Vec<Txid> = self.sh_index.lock().unwrap().txs_for(scripthash).collect();
         if want.is_empty() {
             return Vec::new();
@@ -11359,7 +11329,7 @@ impl MempoolHub {
 
     /// `true` when `txid` is in the live scripthash index for `scripthash`.
     /// The index only: no graph walk and no tx body.
-    pub fn scripthash_indexes_tx(&self, scripthash: &[u8; 32], txid: &Txid) -> bool {
+    pub(crate) fn scripthash_indexes_tx(&self, scripthash: &[u8; 32], txid: &Txid) -> bool {
         self.sh_index
             .lock()
             .unwrap()
@@ -11372,7 +11342,7 @@ impl MempoolHub {
     /// [`Self::scripthash_mempool`], sorted by internal txid bytes. A graph
     /// entry with no body is skipped.
     /// Bodies are not cloned.
-    pub fn scripthash_mempool_fees(&self, scripthash: &[u8; 32]) -> Vec<([u8; 32], i64)> {
+    pub(crate) fn scripthash_mempool_fees(&self, scripthash: &[u8; 32]) -> Vec<([u8; 32], i64)> {
         let want: Vec<Txid> = self.sh_index.lock().unwrap().txs_for(scripthash).collect();
         if want.is_empty() {
             return Vec::new();
@@ -11407,7 +11377,7 @@ impl MempoolHub {
     /// Uses [`MempoolShIndex`] (same as `scripthash_mempool`). A full-graph walk
     /// plus chain `get_txout` per input is ~1.5 s per empty Cake key on a live
     /// mainnet mempool.
-    pub fn scripthash_unconfirmed_delta(
+    pub(crate) fn scripthash_unconfirmed_delta(
         &self,
         scripthash: &[u8; 32],
     ) -> Result<i64, rbitcoin_query::QueryError> {

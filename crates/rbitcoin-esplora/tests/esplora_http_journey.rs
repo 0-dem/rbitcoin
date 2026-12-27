@@ -1764,7 +1764,9 @@ async fn reorged_out_tx_is_gone_unless_the_mempool_holds_it() {
     // after it. The row is not served on that view.
     let row = rbitcoin_esplora::server::parse_hash32(&ids[1]).unwrap();
     let row = pad.q.tx_fk_by_txid(&row).unwrap().expect("stored row");
-    let moved = rbitcoin_esplora::server::view_over(&pad.q, &[row]);
+    let moved = rbitcoin_net::joined_read(&pad.q, Some(&pad.hub), |read| {
+        rbitcoin_esplora::server::view_over(read, &[row])
+    });
     assert!(matches!(moved, Err(rbitcoin_store::StoreError::Stale(_))), "{moved:?}");
 
     // The mempool takes the non-conflicting one back: pending, not gone.
@@ -2081,7 +2083,8 @@ async fn unlisted_tx_is_503_while_a_reorg_holds_the_pool() {
 
 /// In the same window the disconnected spend of a coin is neither confirmed
 /// nor back in the mempool. Outspends and the script's UTXO list answer 503
-/// instead of calling the coin unspent, and answer once the pool settles.
+/// instead of calling the coin unspent, and the script's history pages
+/// instead of leaving the spend out. They answer once the pool settles.
 #[tokio::test(flavor = "current_thread")]
 async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
     let (_dir, mut pad, handle) = reorg_pad("reorg-window-spends").await;
@@ -2096,7 +2099,10 @@ async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
         format!("/tx/{cb}/outspends"),
         format!("/scripthash/{sh}/utxo"),
         format!("/scripthash/{sh}"),
+        format!("/scripthash/{sh}/txs"),
+        format!("/scripthash/{sh}/txs/mempool"),
     ];
+    let many = json!([sh]).to_string();
 
     pad.hub.set_settle_wait_max(std::time::Duration::ZERO);
     let hold = pad.hub.template_hold();
@@ -2104,7 +2110,20 @@ async fn spent_coin_is_503_not_unspent_while_a_reorg_holds_the_pool() {
         let (st, body) = http_get(pad.addr, path).await;
         assert_eq!((st, body.as_str()), (503, "chain view moved"), "{path}");
     }
+    let (st, body) = http_post(pad.addr, "/scripthashes/txs", many.as_bytes()).await;
+    assert_eq!((st, body.as_str()), (503, "chain view moved"));
+    // The confirmed pages do not meet the pool, so they go on.
+    for page in ["txs/chain", "txs/summary"] {
+        let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/{page}")).await;
+        assert_eq!(st, 200, "{page}: {body}");
+    }
     drop(hold);
+    for path in &routes[4..] {
+        let (st, body) = http_get(pad.addr, path).await;
+        assert_eq!(st, 200, "{path}: {body}");
+    }
+    let (st, body) = http_post(pad.addr, "/scripthashes/txs", many.as_bytes()).await;
+    assert_eq!(st, 200, "{body}");
     let (st, body) = http_get(pad.addr, &routes[0]).await;
     assert_eq!((st, body.as_str()), (200, r#"{"spent":false}"#));
     let (st, body) = http_get(pad.addr, &routes[2]).await;
@@ -2192,18 +2211,15 @@ async fn a_utxo_read_across_a_connect_pins_the_new_tip() {
 }
 
 /// A block connected after the view was pinned spends the coin above the
-/// view, and its spend has already left the pool. An outspend read on that
-/// view once the pool has settled again is a 503, not unspent.
+/// view, and its spend has already left the pool. The read is not an answer:
+/// it runs again on the new tip, and finds the spend there.
 #[cfg(all(unix, debug_assertions))]
 #[tokio::test(flavor = "current_thread")]
 async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
     use bitcoin::hashes::Hash;
-    use rbitcoin_esplora::handlers::write_outspends;
     let (_dir, pad, handle) = reorg_pad("outspend-after-pin").await;
     let tx = spend_tx(&pad, 0);
     let cb = pad.cbs[0];
-    let settle0 = pad.hub.pool_settle_gen();
-    let view = pad.q.pin_chain_view().unwrap().expect("tip");
     let h = u32::try_from(pad.hashes.len()).unwrap();
     let (header, coinbase_tx) = coinbase(h, pad.tip_fk, pad.hashes.last().copied());
     let txs = vec![coinbase_tx, stored_spend(&tx, cb)];
@@ -2222,16 +2238,14 @@ async fn outspend_after_a_connect_past_the_pinned_view_is_not_unspent() {
         Bytes::from(json!([outpoint]).to_string()),
     )
     .await;
-    assert_eq!(resp.status(), 503);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.extensions().get::<rbitcoin_query::ChainView>().map(|v| v.height), Some(Height(h)));
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    assert_eq!(&body[..], b"chain view moved");
-
-    let mut body = Vec::new();
-    let err = write_outspends(&mut body, &pad.q, Some(&pad.hub), &cb, 1, Some(&view), settle0)
-        .expect_err("outspends on the pinned view");
-    assert_eq!(err.to_string(), "chain view moved", "{err}");
+    let rows: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rows[0]["spent"], true, "{rows}");
+    assert_eq!(rows[0]["status"]["block_height"], h, "{rows}");
 
     handle.shutdown().await;
 }
@@ -2304,9 +2318,10 @@ async fn a_tx_confirmed_during_a_txs_read_is_listed_once() {
 /// `tx_status` reads the status on the view it pinned and asks the mempool
 /// only for an unconfirmed answer. A tx dropped after the row was found is
 /// `200 {"confirmed":false}` once the pool is unchanged, as any txid the
-/// mempool lacks, and a 503 when the pool moved since the request began.
+/// mempool lacks. When the pool moved since the request began, that answer
+/// is dropped and the status is read again: 503 while the pool is still held.
 #[tokio::test(flavor = "current_thread")]
-async fn status_of_a_tx_dropped_mid_request_waits_for_the_pool() {
+async fn status_of_a_tx_dropped_mid_request_is_read_again() {
     let (_dir, mut pad, handle) = reorg_pad("status-mid-request").await;
     let st = app_state(&pad);
     let ran = std::cell::Cell::new(0u32);
@@ -2331,18 +2346,27 @@ async fn status_of_a_tx_dropped_mid_request_waits_for_the_pool() {
     assert_eq!(body.as_ref(), br#"{"confirmed":false}"#);
     forget_tip(&mut pad);
 
-    // The pool moves (a disconnect holds and releases it) in the same gap.
+    // A disconnect holds the pool from the same gap on.
     let second = spend_tx(&pad, 1);
     let apply = stored_spend(&second, pad.cbs[1]);
     connect_salted(&mut pad, vec![apply], 2);
     let (q, hub) = (Arc::clone(&pad.q), Arc::clone(&pad.hub));
+    let mut hold = None;
+    hub.set_settle_wait_max(std::time::Duration::ZERO);
     let resp = rbitcoin_esplora::server::tx_status_reply(&st, &id(&second), None, || {
         ran.set(ran.get() + 1);
-        let hold = hub.template_hold();
+        hold = Some(hub.template_hold());
         q.disconnect_tip().unwrap();
-        drop(hold);
     });
-    assert_eq!(resp.status(), 503, "the pool moved during the request");
+    assert_eq!(resp.status(), 503, "the pool moved and is still held");
+    drop(hold);
+    hub.set_settle_wait_max(rbitcoin_net::SETTLE_WAIT_MAX);
+    let resp = rbitcoin_esplora::server::tx_status_reply(&st, &id(&second), None, || {});
+    assert_eq!(resp.status(), 200, "settled");
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), br#"{"confirmed":false}"#);
     forget_tip(&mut pad);
 
     // With the mempool holding the tx the same gap answers unconfirmed.
@@ -3373,7 +3397,7 @@ async fn reads_between_the_tip_move_and_the_strip(label: &str, at: rbitcoin_net:
         let r = pad.electrum_call(id, method, json!([esh])).await;
         assert_eq!(r["error"]["message"], "chain view moved", "{method}: {r}");
     }
-    assert_eq!(pad.mp.pool_settle_gen() % 2, 1, "the window is open");
+    assert_eq!(rbitcoin_net::testutil::settle_gen(&pad.mp) % 2, 1, "the window is open");
 
     connect.release();
     pad.close().await;
@@ -3383,10 +3407,10 @@ async fn reads_between_the_tip_move_and_the_strip(label: &str, at: rbitcoin_net:
 /// then a whole connect runs (tip move, strip) before the read looks at the
 /// pool. The coin's spend is above the pinned view and has left the pool,
 /// so the joined answer would be `{"spent":false}`. The settle generation
-/// moved across the read, so it is a 503 instead.
+/// moved across the read, so it is read again and finds the block's spend.
 #[cfg(all(unix, debug_assertions))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_outspend_read_straddling_a_connect_is_refused_not_unspent() {
+async fn an_outspend_read_straddling_a_connect_is_read_again_not_unspent() {
     let pad = ChainPad::open("settle-straddle").await;
     let (block, spend) = pad.pooled_respend_block();
     let chain = Arc::clone(&pad.chain);
@@ -3405,11 +3429,13 @@ async fn an_outspend_read_straddling_a_connect_is_refused_not_unspent() {
         Bytes::from(json!([outpoint]).to_string()),
     )
     .await;
-    assert_eq!(resp.status(), 503);
+    assert_eq!(resp.status(), 200);
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    assert_eq!(&body[..], b"chain view moved");
+    let rows: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rows[0]["txid"], display_txid(spend.compute_txid()), "{rows}");
+    assert_eq!(rows[0]["status"]["block_height"], 103, "{rows}");
     assert_eq!(pad.chain.tip_height(), Some(103), "the connect ran");
     assert!(!pad.mp.contains(&spend.compute_txid()), "and stripped");
     pad.close().await;

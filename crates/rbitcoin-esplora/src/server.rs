@@ -2,8 +2,7 @@
 
 use crate::handlers;
 use crate::tx_json::{
-    build_tx_json, build_tx_json_from_tx, pool_settle, require_settled, tx_listing,
-    tx_status_json_in, Listing,
+    build_tx_json, build_tx_json_from_tx, tx_listing, tx_status_json_in, Listing,
 };
 use axum::extract::{Extension, FromRequestParts, Path, Query as AxumQuery, Request, State};
 use axum::http::request::Parts;
@@ -13,10 +12,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use bitcoin::consensus::Encodable;
+use bitcoin::hashes::Hash as _;
 use bitcoin::Network;
+use bitcoin::Txid;
 use rbitcoin_electrum::ServeLimits;
 use rbitcoin_net::MempoolHub;
 use rbitcoin_net::RequestMeter;
+use rbitcoin_net::{joined_read, joined_read_at, JoinedRead, ReadRefused};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::{ChainView, ChainViewKind, Query, ShJoinSlot};
 #[cfg(unix)]
@@ -2098,9 +2100,8 @@ pub async fn tx_status(
 /// is found and before the view is pinned, where a tip change would land.
 ///
 /// The status is read on the pinned view. Only an unconfirmed answer asks the
-/// mempool. The pool's settle generation is taken first, so while a reorg
-/// still holds a dropped tx out of the pool the answer is a 503, not
-/// unconfirmed.
+/// mempool, so while a reorg still holds a dropped tx out of the pool the
+/// answer is a 503, not unconfirmed.
 ///
 /// A txid the mempool does not hold and the store never saw, or saw only in
 /// a block that left the chain, answers 200 `confirmed: false`, as electrs
@@ -2113,32 +2114,29 @@ pub fn tx_status_reply(
     asof: Option<[u8; 32]>,
     after_lookup: impl FnOnce(),
 ) -> Response {
-    let settle0 = crate::tx_json::settle_unless_asof(st.mempool.as_deref(), asof);
-    match st.query.tx_fk_by_txid(txid) {
-        Ok(Some(fk)) => {
-            after_lookup();
-            let view = match pin_or_reject(&st.query, ChainViewKind::Tip, asof) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            let status = match &view {
-                Some(v) => tx_status_json_in(&st.query, fk, v),
-                None => Ok(json!({ "confirmed": false })),
-            };
-            let status = match status {
-                Ok(v) => v,
-                Err(e) => return store_err(e),
-            };
-            if asof.is_none() && status["confirmed"] != true {
-                if let Err(e) = mempool_holds(st, txid, settle0) {
-                    return store_err(e);
-                }
-            }
-            maybe_attach_view(json_reply_here(status), view)
+    let mut after_lookup = Some(after_lookup);
+    let status = joined(st, ChainViewKind::Tip, asof, |read| {
+        let Some(fk) = st.query.tx_fk_by_txid(txid)? else {
+            return Ok(None);
+        };
+        if let Some(f) = after_lookup.take() {
+            f();
         }
-        Ok(None) if asof.is_some() => not_found(),
-        Ok(None) => json_reply_here(json!({ "confirmed": false })),
-        Err(e) => store_err(e),
+        let status = match read.pin(ChainViewKind::Tip)? {
+            Some(v) => tx_status_json_in(&st.query, fk, &v)?,
+            None => json!({ "confirmed": false }),
+        };
+        if status["confirmed"] != true && !read.is_at_block() {
+            read.pool_holds(&Txid::from_byte_array(*txid));
+        }
+        Ok::<_, StoreError>(Some((status, read.view())))
+    });
+    match status {
+        Ok(Ok(Some((status, view)))) => maybe_attach_view(json_reply_here(status), view),
+        Ok(Ok(None)) if asof.is_some() => not_found(),
+        Ok(Ok(None)) => json_reply_here(json!({ "confirmed": false })),
+        Ok(Err(e)) => store_err(e),
+        Err(refused) => refused,
     }
 }
 
@@ -2291,34 +2289,37 @@ pub fn parse_hash32(s: &str) -> Result<[u8; 32], ()> {
     rbitcoin_primitives::parse_display_hash32(s).map_err(|_| ())
 }
 
-/// Whether a stored tx row is served, and from where. See [`tx_listing`].
-pub fn stored_tx_listing(
+/// Read the chain and the pool as one state ([`rbitcoin_net::joined_read`]),
+/// or at the block `asof` names. `Err` is the reply when there is no such
+/// block, or no state to read.
+#[allow(clippy::result_large_err)] // axum Response, same as pin_or_reject
+pub(crate) fn joined<T>(
     st: &AppState,
-    fk: rbitcoin_primitives::Fk,
-    txid: &[u8; 32],
-    settle0: u64,
-) -> Result<Listing, rbitcoin_query::QueryError> {
-    tx_listing(&st.query, st.mempool.as_deref(), fk, txid, settle0)
+    kind: ChainViewKind,
+    asof: Option<[u8; 32]>,
+    f: impl FnMut(&JoinedRead<'_>) -> T,
+) -> Result<T, Response> {
+    joined_with(st, st.mempool.as_deref(), kind, asof, f)
 }
 
-/// The mempool holds `txid`. A txid it does not hold is only called missing
-/// once the pool has settled since `settle0` ([`require_settled`]).
-pub fn mempool_holds(
+/// [`joined`] for a read that may not need the pool. Without one it does not
+/// wait out a connect.
+#[allow(clippy::result_large_err)] // axum Response, same as pin_or_reject
+pub(crate) fn joined_with<T>(
     st: &AppState,
-    txid: &[u8; 32],
-    settle0: u64,
-) -> Result<bool, rbitcoin_query::QueryError> {
-    if mempool_wire_contains(st, txid) {
-        return Ok(true);
+    pool: Option<&rbitcoin_net::MempoolHub>,
+    kind: ChainViewKind,
+    asof: Option<[u8; 32]>,
+    f: impl FnMut(&JoinedRead<'_>) -> T,
+) -> Result<T, Response> {
+    if asof.is_some() {
+        let view = pin_or_reject(&st.query, kind, asof)?.ok_or_else(not_found)?;
+        return joined_read_at(&st.query, view, f).map_err(|refused| match refused {
+            ReadRefused::Store(e) => store_err(e),
+            ReadRefused::Held | ReadRefused::Moved => not_found(),
+        });
     }
-    require_settled(st.mempool.as_deref(), settle0)?;
-    Ok(false)
-}
-
-fn mempool_wire_contains(st: &AppState, txid: &[u8; 32]) -> bool {
-    use bitcoin::hashes::Hash;
-    let tid = bitcoin::Txid::from_byte_array(*txid);
-    st.mempool.as_ref().is_some_and(|m| m.contains(&tid))
+    joined_read(&st.query, pool, f).map_err(store_err)
 }
 
 /// The transaction a tx route serves.
@@ -2332,81 +2333,76 @@ pub enum TxBody {
 
 /// The live tip, pinned after `confirmed` were found confirmed, so it covers
 /// their blocks. [`StoreError::Stale`] when a reorg took one of them off the
-/// chain in between: its stored row is then not an answer.
+/// chain in between: its stored row is then not an answer, and the read is
+/// run again.
 #[doc(hidden)]
 pub fn view_over(
-    query: &Query,
+    read: &JoinedRead<'_>,
     confirmed: &[rbitcoin_primitives::Fk],
 ) -> Result<ChainView, rbitcoin_query::QueryError> {
-    let moved = StoreError::Stale("chain view moved");
-    let Some(view) = query.pin_chain_view()? else {
-        return Err(moved);
-    };
+    let view = read.pin(ChainViewKind::Tip)?.ok_or_else(|| read.moved())?;
     for &fk in confirmed {
-        if !query
+        if !read
+            .query()
             .store()
             .is_confirmed_strong_at(fk, Some(view.height.0))?
         {
-            return Err(moved);
+            return Err(read.moved());
         }
     }
     Ok(view)
 }
 
 /// Pick the body of `txid`: the stored row while it is confirmed, else the
-/// mempool's copy, else `None` (404), and that only once the pool has
-/// settled: a transaction of a connecting block can be in neither place. See
-/// [`tx_listing`].
+/// mempool's copy, else `None` (404). See [`tx_listing`].
 pub fn tx_body_source(
     st: &AppState,
     txid: &[u8; 32],
 ) -> Result<Option<TxBody>, rbitcoin_query::QueryError> {
-    let settle0 = pool_settle(st.mempool.as_deref());
-    if let Some(fk) = st.query.tx_fk_by_txid(txid)? {
-        match stored_tx_listing(st, fk, txid, settle0)? {
-            Listing::Confirmed => {
-                return view_over(&st.query, &[fk]).map(|view| Some(TxBody::Stored(fk, view)))
+    joined_read(&st.query, st.mempool.as_deref(), |read| {
+        if let Some(fk) = st.query.tx_fk_by_txid(txid)? {
+            match tx_listing(read, fk, txid)? {
+                Listing::Confirmed => {
+                    return view_over(read, &[fk]).map(|view| Some(TxBody::Stored(fk, view)))
+                }
+                Listing::Mempool => {}
+                Listing::Gone => return Ok(None),
             }
-            Listing::Mempool => {}
-            Listing::Gone => return Ok(None),
         }
-    }
-    let pooled = mempool_wire(st, txid);
-    if pooled.is_none() {
-        require_settled(st.mempool.as_deref(), settle0)?;
-    }
-    Ok(pooled.map(TxBody::Mempool))
+        let pooled = read.pool_tx(&Txid::from_byte_array(*txid));
+        Ok(pooled.map(TxBody::Mempool))
+    })?
 }
 
 /// Output count of `txid` for an outspends read, `None` when it is not
-/// listed. At a named block (`asof`) that is a tx confirmed there. Live it is
-/// one that is confirmed or in the mempool, and it is only called missing
-/// once the pool has settled since `settle0`.
+/// listed. At a named block that is a tx confirmed there. Live it is one that
+/// is confirmed or in the mempool.
 pub(crate) fn listed_output_count(
-    st: &AppState,
+    read: &JoinedRead<'_>,
     txid: &[u8; 32],
-    asof: Option<&ChainView>,
-    settle0: u64,
 ) -> Result<Option<u32>, rbitcoin_query::QueryError> {
-    let stored = st.query.tx_fk_by_txid(txid)?;
-    let listed = match (stored, asof) {
+    let query = read.query();
+    let named = read.view().filter(|_| read.is_at_block());
+    let stored = query.tx_fk_by_txid(txid)?;
+    let listed = match (stored, named) {
         (None, Some(_)) => false,
-        (Some(fk), Some(view)) => st
-            .query
+        (Some(fk), Some(view)) => query
             .store()
             .is_confirmed_strong_at(fk, Some(view.height.0))?,
-        (Some(fk), None) => stored_tx_listing(st, fk, txid, settle0)? != Listing::Gone,
+        (Some(fk), None) => match tx_listing(read, fk, txid)? {
+            // The outputs are read at the pin, so the tx has to be there.
+            Listing::Confirmed => view_over(read, &[fk]).map(|_| true)?,
+            Listing::Mempool => true,
+            Listing::Gone => false,
+        },
         (None, None) => {
-            let pooled = mempool_wire(st, txid);
-            if pooled.is_none() {
-                require_settled(st.mempool.as_deref(), settle0)?;
-            }
+            let pooled = read.pool_tx(&Txid::from_byte_array(*txid));
             return Ok(pooled.map(|tx| tx.output.len() as u32));
         }
     };
     stored
         .filter(|_| listed)
-        .map(|fk| handlers::confirmed_output_count(&st.query, fk))
+        .map(|fk| handlers::confirmed_output_count(query, fk))
         .transpose()
 }
 
@@ -2415,12 +2411,6 @@ pub(crate) fn listed_output_count(
 #[allow(clippy::result_unit_err)] // bad hex is (); callers map it to not found
 pub fn parse_scripthash(s: &str) -> Result<[u8; 32], ()> {
     rbitcoin_primitives::parse_hash32_hex(s).map_err(|_| ())
-}
-
-pub fn mempool_wire(st: &AppState, txid: &[u8; 32]) -> Option<bitcoin::Transaction> {
-    use bitcoin::hashes::Hash;
-    let tid = bitcoin::Txid::from_byte_array(*txid);
-    st.mempool.as_ref().and_then(|m| m.get_tx(&tid))
 }
 
 #[doc(hidden)]

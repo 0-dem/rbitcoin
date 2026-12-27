@@ -322,39 +322,6 @@ impl Query {
     pub fn pin_chain_view_at(&self, hash: &[u8; 32]) -> Result<Option<ChainView>, QueryError> {
         Ok(self.pin_active_header(hash)?.map(|(view, _)| view))
     }
-
-    /// Pin, run `f`, return the body if that pin is still published; else retry.
-    ///
-    /// Bound is 8. Empty chain is [`StoreError::NotFound`]. A pin that never
-    /// stays live is [`StoreError::Stale`], not corruption.
-    pub fn run_at_chain_view<T, F>(&self, f: F) -> Result<(ChainView, T), QueryError>
-    where
-        F: FnMut(&ChainView) -> Result<T, QueryError>,
-    {
-        self.run_at_view(ChainViewKind::Tip, f)
-    }
-
-    /// Pin by [`ChainViewKind`], run `f`, retry while that pin stays published.
-    pub fn run_at_view<T, F>(
-        &self,
-        kind: ChainViewKind,
-        mut f: F,
-    ) -> Result<(ChainView, T), QueryError>
-    where
-        F: FnMut(&ChainView) -> Result<T, QueryError>,
-    {
-        const BOUND: u32 = 8;
-        for _ in 0..BOUND {
-            let Some(view) = self.pin_view(kind, None)? else {
-                return Err(StoreError::NotFound);
-            };
-            let out = f(&view)?;
-            if view.still_live(self)? {
-                return Ok((view, out));
-            }
-        }
-        Err(StoreError::Stale("chain view moved"))
-    }
 }
 
 /// Confirmed header hash at the BIP34 height, remembered for this process.

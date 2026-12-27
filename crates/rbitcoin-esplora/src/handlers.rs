@@ -2,15 +2,15 @@
 
 use crate::server::{
     attach_chain_view, bad_request, block_hash_hex, block_not_found, block_store_err, hash_or_400,
-    json_bytes_reply, json_reply_here, listed_output_count, maybe_attach_view, not_found,
-    parse_hash32, parse_path_hash32, parse_scripthash, pin_or_reject, plain_ok, scripthash_or_400,
-    shared_json_response, store_err, tx_body_source, tx_not_found, tx_store_err,
+    joined, joined_with, json_bytes_reply, json_reply_here, listed_output_count, maybe_attach_view,
+    not_found, parse_hash32, parse_path_hash32, parse_scripthash, pin_or_reject, plain_ok,
+    scripthash_or_400, shared_json_response, store_err, tx_body_source, tx_not_found, tx_store_err,
     tx_unconfirmed_not_found, tx_unconfirmed_store_err, AppState, AsOf, FlightGuard, FlightSlot,
     GbtCache, GbtFlightOutcome, JoinClient, SharedReply, TxBody, TxidsBuildResult,
 };
 use crate::tx_json::{
     build_tx_json, build_tx_json_from_tx, confirmed_status_json_in, history_items_to_tx_json,
-    settle_unless_asof, tx_status_json_in, utxo_list_body, vout_fields,
+    tx_status_json_in, utxo_list_body, vout_fields,
 };
 use axum::body::Bytes;
 use axum::extract::{Path, Query as AxumQuery, State};
@@ -21,7 +21,10 @@ use bitcoin::consensus::{deserialize, encode::serialize, Encodable};
 use bitcoin::hashes::Hash;
 use bitcoin::pow::{CompactTarget, Target};
 use bitcoin::{MerkleBlock, Network, OutPoint, Txid};
-use rbitcoin_net::{MempoolHub, RemovalReason};
+use rbitcoin_net::{
+    joined_read, joined_read_at, joined_read_once, HoldWait, JoinedRead, MempoolHub, ReadRefused,
+    RemovalReason,
+};
 use rbitcoin_primitives::{Fk, Height};
 
 use rbitcoin_query::{
@@ -825,29 +828,6 @@ pub async fn tx_out(
     .await
 }
 
-/// The view a read at a named block (`?asof=`) is pinned to, `None` for a
-/// live read.
-#[allow(clippy::result_large_err)] // axum Response, same as pin_or_reject
-fn named_view(query: &Query, asof: Option<[u8; 32]>) -> Result<Option<ChainView>, Response> {
-    match asof {
-        Some(_) => pin_or_reject(query, ChainViewKind::Tip, asof),
-        None => Ok(None),
-    }
-}
-
-/// `named`, else the live tip. A live read pins after it found its
-/// transaction, so the view covers the block that has just confirmed it.
-#[allow(clippy::result_large_err)] // axum Response, same as pin_or_reject
-fn live_view_unless(
-    query: &Query,
-    named: Option<ChainView>,
-) -> Result<Option<ChainView>, Response> {
-    match named {
-        Some(view) => Ok(Some(view)),
-        None => pin_or_reject(query, ChainViewKind::Tip, None),
-    }
-}
-
 pub async fn tx_outspend(
     State(st): State<AppState>,
     Path((txid_hex, vout)): Path<(String, u32)>,
@@ -858,28 +838,20 @@ pub async fn tx_outspend(
             Ok(h) => h,
             Err(r) => return r,
         };
-        let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
-        let named = match named_view(&st.query, asof) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        match listed_output_count(&st, &txid, named.as_ref(), settle0) {
-            Ok(Some(_)) => {}
-            Ok(None) => return tx_not_found(),
-            Err(e) => return tx_store_err(e),
-        }
-        let view = match live_view_unless(&st.query, named) {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-        let mp = if asof.is_none() {
-            st.mempool.as_deref()
-        } else {
-            None
-        };
-        match outspend_json(&st.query, mp, &txid, vout, view.as_ref(), settle0) {
-            Ok(v) => maybe_attach_view(json_reply_here(v), view),
-            Err(e) => tx_store_err(e),
+        let read = joined(&st, ChainViewKind::Tip, asof, |read| {
+            if listed_output_count(read, &txid)?.is_none() {
+                return Ok(None);
+            }
+            // Pinned after the transaction was found, so the view covers the
+            // block that has just confirmed it.
+            read.pin(ChainViewKind::Tip)?;
+            outspend_json(read, &txid, vout).map(|v| Some((v, read.view())))
+        });
+        match read {
+            Ok(Ok(Some((v, view)))) => maybe_attach_view(json_reply_here(v), view),
+            Ok(Ok(None)) => tx_not_found(),
+            Ok(Err(e)) => tx_store_err(e),
+            Err(refused) => refused,
         }
     })
     .await
@@ -928,25 +900,41 @@ pub(crate) enum OutspendsAttempt {
     Reply(Response),
 }
 
-/// Read the settle generation for an outspends attempt.
+/// One read of an outspends attempt, with the heavy turn it holds, if any.
 ///
-/// When `has_grant` is true, `SettleGate::wait_even` is never called so a
-/// contended heavy-turn retry never holds `heavy_sh_join` across a settle
-/// wait: if the generation is odd, returns `None` and the builder drops the
-/// grant and returns [`OutspendsAttempt::NeedSettle`].
-pub(crate) fn settle_for_outspends_attempt(
-    mp: Option<&rbitcoin_net::MempoolHub>,
+/// With a turn it never waits out a hold, so a contended retry does not hold
+/// `heavy_sh_join` across one: it drops the turn and answers
+/// [`OutspendsAttempt::NeedSettle`]. So does a read the tip moved under.
+pub(crate) fn outspends_read(
+    st: &AppState,
     asof: Option<[u8; 32]>,
-    has_grant: bool,
-) -> Option<u64> {
+    grant: Option<tokio::sync::OwnedSemaphorePermit>,
+    f: impl FnOnce(&JoinedRead<'_>, Option<tokio::sync::OwnedSemaphorePermit>) -> OutspendsAttempt,
+) -> OutspendsAttempt {
     if asof.is_some() {
-        return Some(0);
+        let view = match pinned_tip(&st.query, asof) {
+            Ok(view) => view,
+            Err(r) => return OutspendsAttempt::Reply(r),
+        };
+        return joined_read_at(&st.query, view, |read| f(read, grant)).unwrap_or_else(|refused| {
+            OutspendsAttempt::Reply(match refused {
+                ReadRefused::Store(e) => tx_store_err(e),
+                ReadRefused::Held | ReadRefused::Moved => not_found(),
+            })
+        });
     }
-    if has_grant {
-        let gen = mp.map_or(0, |m| m.pool_settle_gen());
-        return gen.is_multiple_of(2).then_some(gen);
-    }
-    Some(crate::tx_json::pool_settle(mp))
+    let (wait, has_turn) = match grant {
+        Some(_) => (HoldWait::Never, true),
+        None => (HoldWait::Bounded, false),
+    };
+    joined_read_once(&st.query, st.mempool.as_deref(), wait, |read| {
+        f(read, grant)
+    })
+    .unwrap_or_else(|refused| match refused {
+        ReadRefused::Held if has_turn => OutspendsAttempt::NeedSettle,
+        ReadRefused::Moved => OutspendsAttempt::NeedSettle,
+        refused => OutspendsAttempt::Reply(tx_store_err(refused.into())),
+    })
 }
 
 /// Run `f` under `heavy_turn_job` with `grant` so `outspends_heavy_turn`
@@ -1001,6 +989,9 @@ async fn acquire_outspends_permit(
         .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "reply budget exceeded").into_response())
 }
 
+/// Attempts a moving tip may end before an outspends build gives up.
+const OUTSPENDS_SETTLES: u32 = 8;
+
 /// Run an outspends build with a dedicated reply-byte budget for large replies
 /// (> [`OUTSPENDS_BUDGET_SKIP_MAX`]) and deadlock-free permit ordering:
 /// - Small replies (`<= OUTSPENDS_BUDGET_SKIP_MAX`) skip `outspends_reply_bytes`
@@ -1032,6 +1023,7 @@ where
 {
     let mut deadline = st.outspends_reply_bytes.deadline();
     let mut want_bytes = initial_bytes;
+    let mut settles = 0;
     let mut grant: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let mut permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
     loop {
@@ -1117,18 +1109,25 @@ where
             }
             OutspendsAttempt::NeedSettle => {
                 drop(returned_permit);
+                settles += 1;
+                if settles == OUTSPENDS_SETTLES {
+                    return tx_store_err(StoreError::Stale("chain view moved"));
+                }
                 if let Some(mp) = st.mempool.clone() {
                     let store = rbitcoin_net::acquire_armed_store_budget().await;
                     let sh_hold = crate::server::sh_read_hold();
+                    let query = Arc::clone(&st.query);
                     let settled = tokio::task::spawn_blocking(move || {
                         let _store = store;
                         let _sh_hold = sh_hold;
                         let _g = rbitcoin_net::BlockingRegion::enter();
-                        crate::tx_json::pool_settle(Some(&mp))
+                        joined_read_once(&query, Some(&mp), HoldWait::Bounded, |read| {
+                            read.needs_settled();
+                        })
                     })
                     .await;
                     match settled {
-                        Ok(gen) if !gen.is_multiple_of(2) => {
+                        Ok(Err(ReadRefused::Held)) => {
                             return tx_store_err(StoreError::Stale("chain view moved"));
                         }
                         Ok(_) => {}
@@ -1161,25 +1160,6 @@ pub(crate) async fn finish_outspends_reply(
     maybe_attach_view(crate::server::shared_json_response(shared), view)
 }
 
-/// The txid, the view an `asof` names, and the slots one reply covers.
-#[allow(clippy::result_large_err)] // public error enum
-#[allow(clippy::type_complexity)] // four plain values with one caller
-fn resolve_tx_outspends_plan(
-    st: &AppState,
-    txid_hex: &str,
-    asof: Option<[u8; 32]>,
-    start: Option<u32>,
-    settle0: u64,
-) -> Result<([u8; 32], Option<ChainView>, u32, u32), Response> {
-    let txid = hash_or_400(txid_hex)?;
-    let named = named_view(&st.query, asof)?;
-    let nout = listed_output_count(st, &txid, named.as_ref(), settle0)
-        .map_err(tx_store_err)?
-        .ok_or_else(tx_not_found)?;
-    let (first, end) = outspends_page(start, nout)?;
-    Ok((txid, named, first, end))
-}
-
 fn build_tx_outspends_attempt(
     st: &AppState,
     txid_hex: &str,
@@ -1189,48 +1169,40 @@ fn build_tx_outspends_attempt(
     at_cap: bool,
     grant: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> OutspendsAttempt {
-    let Some(settle0) = settle_for_outspends_attempt(st.mempool.as_deref(), asof, grant.is_some())
-    else {
-        drop(grant);
-        return OutspendsAttempt::NeedSettle;
+    let txid = match hash_or_400(txid_hex) {
+        Ok(h) => h,
+        Err(r) => return OutspendsAttempt::Reply(r),
     };
-    let (txid, named, first, end) =
-        match resolve_tx_outspends_plan(st, txid_hex, asof, start, settle0) {
-            Ok(p) => p,
-            Err(r) => return OutspendsAttempt::Reply(r),
-        };
-    let needed = outspends_initial_bytes(u64::from(end - first), 1);
-    if needed > reserved && !at_cap {
-        return OutspendsAttempt::NeedBytes(needed);
-    }
-    with_outspends_turn(grant, || {
-        let _turn = match outspends_heavy_turn(&st.query, u64::from(end - first)) {
-            Ok(t) => t,
+    outspends_read(st, asof, grant, |read, grant| {
+        let nout = match listed_output_count(read, &txid) {
+            Ok(Some(n)) => n,
+            Ok(None) => return OutspendsAttempt::Reply(tx_not_found()),
             Err(e) => return OutspendsAttempt::Reply(tx_store_err(e)),
         };
-        let view = match live_view_unless(&st.query, named) {
-            Ok(v) => v,
+        let (first, end) = match outspends_page(start, nout) {
+            Ok(page) => page,
             Err(r) => return OutspendsAttempt::Reply(r),
         };
-        let mp = if asof.is_none() {
-            st.mempool.as_deref()
-        } else {
-            None
-        };
-        let mut body = Vec::new();
-        if let Err(e) = write_outspends_range(
-            &mut body,
-            &st.query,
-            mp,
-            &txid,
-            first..end,
-            view.as_ref(),
-            settle0,
-        ) {
-            return OutspendsAttempt::Reply(tx_store_err(e));
+        let needed = outspends_initial_bytes(u64::from(end - first), 1);
+        if needed > reserved && !at_cap {
+            return OutspendsAttempt::NeedBytes(needed);
         }
-        body.shrink_to_fit();
-        OutspendsAttempt::Done(body, view)
+        with_outspends_turn(grant, || {
+            let _turn = match outspends_heavy_turn(&st.query, u64::from(end - first)) {
+                Ok(t) => t,
+                Err(e) => return OutspendsAttempt::Reply(tx_store_err(e)),
+            };
+            let mut body = Vec::new();
+            // Pinned after the transaction was found, as in [`tx_outspend`].
+            let built = read
+                .pin(ChainViewKind::Tip)
+                .and_then(|_| write_outspends_range(&mut body, read, &txid, first..end));
+            if let Err(e) = built {
+                return OutspendsAttempt::Reply(tx_store_err(e));
+            }
+            body.shrink_to_fit();
+            OutspendsAttempt::Done(body, read.view())
+        })
     })
 }
 
@@ -1283,19 +1255,14 @@ pub fn outspends_page(start: Option<u32>, nout: u32) -> Result<(u32, u32), Respo
 
 /// Append the JSON array of `txid`'s first `nout` outspends to `out`. Each
 /// slot is encoded as it is read, so no `Value` tree is held for the array.
-/// `settle0` is the pool settle generation read before `view` was pinned
-/// ([`crate::tx_json::pool_settle`]).
 #[doc(hidden)]
 pub fn write_outspends(
     out: &mut Vec<u8>,
-    query: &Query,
-    mempool: Option<&MempoolHub>,
+    read: &JoinedRead<'_>,
     txid: &[u8; 32],
     nout: u32,
-    view: Option<&rbitcoin_query::ChainView>,
-    settle0: u64,
 ) -> Result<(), rbitcoin_query::QueryError> {
-    write_outspends_range(out, query, mempool, txid, 0..nout, view, settle0)
+    write_outspends_range(out, read, txid, 0..nout)
 }
 
 /// Like [`write_outspends`] for `vouts`. Each slot is what
@@ -1305,15 +1272,13 @@ pub fn write_outspends(
 #[doc(hidden)]
 pub fn write_outspends_range(
     out: &mut Vec<u8>,
-    query: &Query,
-    mempool: Option<&MempoolHub>,
+    read: &JoinedRead<'_>,
     txid: &[u8; 32],
     vouts: std::ops::Range<u32>,
-    view: Option<&rbitcoin_query::ChainView>,
-    settle0: u64,
 ) -> Result<(), rbitcoin_query::QueryError> {
+    let (query, view) = (read.query(), read.view());
     let std::ops::Range { start: first, end } = vouts;
-    let confirmed = match view {
+    let confirmed = match &view {
         Some(v) => query.first_strong_spenders_at_range(txid, first, end, Some(v.height.0))?,
         None => Vec::new(),
     };
@@ -1327,7 +1292,7 @@ pub fn write_outspends_range(
         let hit = confirmed
             .get((vout - first) as usize)
             .and_then(Option::as_ref);
-        let slot = match (hit, view) {
+        let slot = match (hit, &view) {
             (Some((p, height)), Some(view)) => {
                 let spend_txid = match spend_txids.get(&p.spending_tx_fk) {
                     Some(t) => t.clone(),
@@ -1352,7 +1317,7 @@ pub fn write_outspends_range(
                     "status": status,
                 })
             }
-            _ => outspend_slot(query, mempool, txid, None, vout, view, settle0)?,
+            _ => outspend_slot(read, txid, None, vout)?,
         };
         serde_json::to_writer(&mut *out, &slot).expect("Value encodes into a Vec");
     }
@@ -1360,55 +1325,36 @@ pub fn write_outspends_range(
     Ok(())
 }
 
-/// One outspend slot of `txid` on `view`. `settle0` is the pool settle
-/// generation read before `view` was pinned: a spend in a block connected
-/// after the pin has left the pool, and only a generation that predates the
-/// pin sees that the pool moved.
+/// One outspend slot of `txid` on the view `read` pinned.
 pub fn outspend_json(
-    query: &Query,
-    mempool: Option<&MempoolHub>,
+    read: &JoinedRead<'_>,
     txid: &[u8; 32],
     vout: u32,
-    view: Option<&rbitcoin_query::ChainView>,
-    settle0: u64,
 ) -> Result<Value, rbitcoin_query::QueryError> {
-    let create = spend_create(query, txid, view)?;
-    outspend_slot(query, mempool, txid, create, vout, view, settle0)
+    // The confirmed create whose spends a view reads. As `Query::spenders_at`
+    // resolved it: the connected instance, whether or not the tx index serves
+    // txid lookups.
+    let create = match read.view() {
+        Some(_) => read.query().store().get_fk_by_txid_tip(txid)?,
+        None => None,
+    };
+    outspend_slot(read, txid, create, vout)
 }
 
-/// The confirmed create of `txid` whose spends a view reads, looked up once
-/// for every output of the tx.
-fn spend_create(
-    query: &Query,
-    txid: &[u8; 32],
-    view: Option<&rbitcoin_query::ChainView>,
-) -> Result<Option<Fk>, rbitcoin_query::QueryError> {
-    if view.is_none() {
-        return Ok(None);
-    }
-    // As `Query::spenders_at` resolved it: the connected instance, whether or
-    // not the tx index serves txid lookups.
-    query.store().get_fk_by_txid_tip(txid)
-}
-
-/// [`outspend_json`] for the create [`spend_create`] resolved. Unspent is
-/// answered only once the pool has settled since `settle0`
-/// ([`crate::tx_json::require_settled`]).
+/// [`outspend_json`] for a create already looked up.
 fn outspend_slot(
-    query: &Query,
-    mempool: Option<&MempoolHub>,
+    read: &JoinedRead<'_>,
     txid: &[u8; 32],
     create: Option<Fk>,
     vout: u32,
-    view: Option<&rbitcoin_query::ChainView>,
-    settle0: u64,
 ) -> Result<Value, rbitcoin_query::QueryError> {
-    if let (Some(view), Some(create)) = (view, create) {
+    let query = read.query();
+    if let (Some(view), Some(create)) = (read.view(), create) {
         let spenders = query.spenders_at_fk(txid, create, vout, Some(view.height.0))?;
         if !spenders.is_empty() {
             let p = &spenders[0];
             let spend_txid = query.store().txs.body_txid(p.spending_tx_fk)?;
-            let status = tx_status_json_in(query, p.spending_tx_fk, view)?;
+            let status = tx_status_json_in(query, p.spending_tx_fk, &view)?;
             return Ok(json!({
                 "spent": true,
                 "txid": block_hash_hex(&spend_txid),
@@ -1417,28 +1363,25 @@ fn outspend_slot(
             }));
         }
     }
-    if let Some(mp) = mempool {
-        let op = OutPoint {
-            txid: Txid::from_byte_array(*txid),
-            vout,
-        };
-        if let Some(spend) = mp.spending_txid(&op) {
-            let vin = mp.get_tx(&spend).and_then(|tx| {
-                tx.input
-                    .iter()
-                    .position(|i| i.previous_output == op)
-                    .map(|i| i as u32)
-            });
-            return Ok(json!({
-                "spent": true,
-                "txid": block_hash_hex(&spend.to_byte_array()),
-                "vin": vin.unwrap_or(0),
-                "status": { "confirmed": false },
-            }));
-        }
-    }
-    crate::tx_json::require_settled(mempool, settle0)?;
-    Ok(json!({ "spent": false }))
+    let op = OutPoint {
+        txid: Txid::from_byte_array(*txid),
+        vout,
+    };
+    let Some(spend) = read.pool_spender(&op) else {
+        return Ok(json!({ "spent": false }));
+    };
+    let vin = read.pool_tx(&spend).and_then(|tx| {
+        tx.input
+            .iter()
+            .position(|i| i.previous_output == op)
+            .map(|i| i as u32)
+    });
+    Ok(json!({
+        "spent": true,
+        "txid": block_hash_hex(&spend.to_byte_array()),
+        "vin": vin.unwrap_or(0),
+        "status": { "confirmed": false },
+    }))
 }
 
 pub async fn block_template(State(st): State<AppState>) -> Response {
@@ -1744,48 +1687,26 @@ pub async fn spawn_join(mut f: impl FnMut() -> Response + Send + 'static) -> Res
     }
 }
 
-#[allow(clippy::result_large_err)] // public error enum
-#[doc(hidden)]
-pub fn sh_pin(
+/// A script's confirmed part of `read`, at the last height the script index
+/// has reached: `asof_fn` at a named block, else `live_fn` on the script's
+/// join, else `missing` on an empty chain.
+fn sh_confirmed<T>(
     st: &AppState,
-    asof: Option<[u8; 32]>,
-) -> Result<Option<rbitcoin_query::ChainView>, Response> {
-    pin_or_reject(&st.query, ChainViewKind::ScriptHash, asof)
-}
-
-#[allow(clippy::result_large_err)] // public error enum
-#[doc(hidden)]
-pub fn sh_at_view<T>(
-    st: &AppState,
+    read: &JoinedRead<'_>,
     sh: &[u8; 32],
-    asof: Option<[u8; 32]>,
-    asof_fn: impl Fn(&Query, &rbitcoin_query::ChainView) -> Result<T, rbitcoin_query::QueryError>,
-    live_fn: impl Fn(
+    client: Option<&str>,
+    asof_fn: impl FnOnce(&Query, &ChainView) -> Result<T, rbitcoin_query::QueryError>,
+    live_fn: impl FnOnce(
         &Query,
         &mut Option<Arc<rbitcoin_query::ShJoinSlot>>,
-        &rbitcoin_query::ChainView,
+        &ChainView,
     ) -> Result<T, rbitcoin_query::QueryError>,
     missing: T,
-    client: Option<&str>,
-) -> Result<(T, Option<rbitcoin_query::ChainView>), Response> {
-    if asof.is_some() {
-        let view = sh_pin(st, asof)?;
-        let Some(v) = view.as_ref() else {
-            return Err(not_found());
-        };
-        match asof_fn(&st.query, v) {
-            Ok(t) => Ok((t, view)),
-            Err(e) => Err(store_err(e)),
-        }
-    } else {
-        let ran = st.query.run_at_view(ChainViewKind::ScriptHash, |view| {
-            st.with_sh_join(client, sh, |s| live_fn(&st.query, s, view))
-        });
-        match ran {
-            Ok((view, t)) => Ok((t, Some(view))),
-            Err(StoreError::NotFound) => Ok((missing, None)),
-            Err(e) => Err(store_err(e)),
-        }
+) -> Result<T, rbitcoin_query::QueryError> {
+    match read.pin(ChainViewKind::ScriptHash)? {
+        Some(view) if read.is_at_block() => asof_fn(&st.query, &view),
+        Some(view) => st.with_sh_join(client, sh, |slot| live_fn(&st.query, slot, &view)),
+        None => Ok(missing),
     }
 }
 
@@ -1863,29 +1784,19 @@ pub fn utxo_response(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    // Before the pin: a read that waits out a connect then pins the tip that
-    // connect left.
-    let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
-    let (list, view) = match sh_at_view(
-        st,
-        sh,
-        asof,
-        |q, view| q.scripthash_listunspent_in(sh, view),
-        |q, slot, view| {
-            rbitcoin_electrum::scripthash_utxos_with_mempool_slot_in(
-                q,
-                st.mempool.as_deref(),
-                sh,
-                slot,
-                view,
-                || crate::tx_json::require_settled(st.mempool.as_deref(), settle0),
-            )
-        },
-        Vec::new(),
-        client,
-    ) {
-        Ok(x) => x,
-        Err(r) => return r,
+    let read = joined(st, ChainViewKind::ScriptHash, asof, |read| {
+        if read.pin(ChainViewKind::ScriptHash)?.is_none() {
+            return Ok((Vec::new(), None));
+        }
+        st.with_sh_join(client, sh, |slot| {
+            rbitcoin_electrum::scripthash_utxos(read, sh, slot)
+        })
+        .map(|list| (list, read.view()))
+    });
+    let (list, view) = match read {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => return store_err(e),
+        Err(refused) => return refused,
     };
     maybe_attach_view(
         match utxo_list_body(&st.query, list) {
@@ -1929,16 +1840,26 @@ pub fn sh_stats_json(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Result<(Value, Option<rbitcoin_query::ChainView>), Response> {
-    let settle0 = settle_unless_asof(st.mempool.as_deref(), asof);
-    let (chain, view) = sh_at_view(
-        st,
-        sh,
-        asof,
-        |q, view| q.scripthash_chain_stats_in(sh, view),
-        |q, slot, view| q.scripthash_chain_stats_slot_in(sh, slot, view),
-        ScriptHashChainStats::default(),
-        client,
-    )?;
+    let (chain, pooled, view) = joined(st, ChainViewKind::ScriptHash, asof, |read| {
+        let chain = sh_confirmed(
+            st,
+            read,
+            sh,
+            client,
+            |q, view| q.scripthash_chain_stats_in(sh, view),
+            |q, slot, view| q.scripthash_chain_stats_slot_in(sh, slot, view),
+            ScriptHashChainStats::default(),
+        )?;
+        let pooled = if read.is_at_block() || st.mempool.is_none() {
+            rbitcoin_electrum::MempoolShStats::default()
+        } else {
+            st.with_sh_join(client, sh, |slot| {
+                rbitcoin_electrum::scripthash_mempool_stats_slot(read, sh, slot)
+            })?
+        };
+        Ok((chain, pooled, read.view()))
+    })?
+    .map_err(store_err)?;
     let chain_stats = json!({
         "tx_count": chain.tx_count,
         "funded_txo_count": chain.funded_txo_count,
@@ -1946,37 +1867,13 @@ pub fn sh_stats_json(
         "spent_txo_count": chain.spent_txo_count,
         "spent_txo_sum": chain.spent_txo_sum,
     });
-    let zeros = json!({
-        "tx_count": 0,
-        "funded_txo_count": 0,
-        "funded_txo_sum": 0,
-        "spent_txo_count": 0,
-        "spent_txo_sum": 0,
+    let mempool_stats = json!({
+        "tx_count": pooled.tx_count,
+        "funded_txo_count": pooled.funded_txo_count,
+        "funded_txo_sum": pooled.funded_txo_sum,
+        "spent_txo_count": pooled.spent_txo_count,
+        "spent_txo_sum": pooled.spent_txo_sum,
     });
-    let mempool_stats = if asof.is_some() {
-        zeros
-    } else if let Some(mp) = st.mempool.as_ref() {
-        st.with_sh_join(client, sh, |slot| {
-            rbitcoin_electrum::scripthash_mempool_stats_slot(&st.query, mp, sh, slot).map(|s| {
-                json!({
-                    "tx_count": s.tx_count,
-                    "funded_txo_count": s.funded_txo_count,
-                    "funded_txo_sum": s.funded_txo_sum,
-                    "spent_txo_count": s.spent_txo_count,
-                    "spent_txo_sum": s.spent_txo_sum,
-                })
-            })
-        })
-        .map_err(store_err)?
-    } else {
-        zeros
-    };
-    // A funded script may hold a coin whose spend is re-entering the pool,
-    // and an unfunded one a first payment that a block is confirming
-    // ([`crate::tx_json::require_settled`]).
-    if asof.is_none() {
-        crate::tx_json::require_settled(st.mempool.as_deref(), settle0).map_err(store_err)?;
-    }
     let mut obj = json!({
         "chain_stats": chain_stats,
         "mempool_stats": mempool_stats,
@@ -2240,35 +2137,36 @@ pub fn summary_page_sh(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    if let Some(id) = after {
-        match txid_is_known(st, &id) {
-            Ok(true) => {}
-            Ok(false) => return after_txid_not_found(),
-            Err(e) => return store_err(e),
-        }
-    }
     let filter = spec.filter(after);
-    let (page, view) = match sh_at_view(
-        st,
-        sh,
-        asof,
-        |q, view| q.scripthash_history_summary_filtered_in(sh, &filter, view),
-        |q, slot, view| q.scripthash_history_summary_filtered_slot_in(sh, &filter, slot, view),
-        cursor_page(after),
-        client,
-    ) {
-        Ok(x) => x,
-        Err(r) => return r,
-    };
-    let Some(items) = rows_or_cursor_missing(page) else {
-        return after_txid_not_found();
-    };
-    let Some(view) = view else {
-        return json_reply_here(Vec::<Value>::new());
-    };
-    match summaries_json(&st.query, &items, &view) {
-        Ok(v) => attach_chain_view(json_reply_here(v), view),
-        Err(e) => store_err(e),
+    // Only a cursor can be a pooled tx.
+    let pool = after.and(st.mempool.as_deref());
+    let read = joined_with(st, pool, ChainViewKind::ScriptHash, asof, |read| {
+        if !cursor_is_known(read, after)? {
+            return Ok(None);
+        }
+        let page = sh_confirmed(
+            st,
+            read,
+            sh,
+            client,
+            |q, view| q.scripthash_history_summary_filtered_in(sh, &filter, view),
+            |q, slot, view| q.scripthash_history_summary_filtered_slot_in(sh, &filter, slot, view),
+            cursor_page(after),
+        )?;
+        let Some(items) = rows_or_cursor_missing(page) else {
+            return Ok(None);
+        };
+        let rows = match read.view() {
+            Some(view) => summaries_json(&st.query, &items, &view)?,
+            None => Value::Array(Vec::new()),
+        };
+        Ok(Some((rows, read.view())))
+    });
+    match read {
+        Ok(Ok(Some((rows, view)))) => maybe_attach_view(json_reply_here(rows), view),
+        Ok(Ok(None)) => after_txid_not_found(),
+        Ok(Err(e)) => store_err(e),
+        Err(refused) => refused,
     }
 }
 
@@ -2330,28 +2228,64 @@ pub fn chain_page_sh(
     client: Option<&str>,
 ) -> Response {
     let filter = spec.filter(after);
-    let (page, view) = match sh_at_view(
+    let read = joined_with(st, None, ChainViewKind::ScriptHash, asof, |read| {
+        history_page(st, read, sh, &filter, &[], client)
+    });
+    history_reply(read)
+}
+
+/// The script's confirmed page of `filter` after the `pooled` rows, rendered
+/// on the view `read` pins.
+fn history_page(
+    st: &AppState,
+    read: &JoinedRead<'_>,
+    sh: &[u8; 32],
+    filter: &HistoryFilter,
+    pooled: &[([u8; 32], i64)],
+    client: Option<&str>,
+) -> Result<HistoryPage, rbitcoin_query::QueryError> {
+    let page = sh_confirmed(
         st,
+        read,
         sh,
-        asof,
-        |q, view| q.scripthash_history_filtered_in(sh, &filter, view),
-        |q, slot, view| q.scripthash_history_filtered_slot_in(sh, &filter, slot, view),
-        cursor_page(after),
         client,
-    ) {
-        Ok(x) => x,
-        Err(r) => return r,
-    };
+        |q, view| q.scripthash_history_filtered_in(sh, filter, view),
+        |q, slot, view| q.scripthash_history_filtered_slot_in(sh, filter, slot, view),
+        cursor_page(filter.after_txid),
+    )?;
     let Some(items) = rows_or_cursor_missing(page) else {
-        return after_txid_not_found();
+        return Ok(HistoryPage::CursorMissing);
     };
-    let Some(view) = view else {
-        return json_reply_here(Vec::<Value>::new());
+    // Rendered on the pinned view, so a row that a block confirmed since the
+    // pool was read is only on the chain page.
+    let mut out = mempool_rows_json(st, read, pooled)?;
+    let Some(view) = read.view() else {
+        return Ok(HistoryPage::Rows(out, None));
     };
-    match history_items_to_tx_json(&st.query, &[], &items, st.network, &view) {
-        Ok(Some(v)) => attach_chain_view(json_reply_here(v), view),
-        Ok(None) => page_too_large(),
-        Err(e) => store_err(e),
+    Ok(
+        match history_items_to_tx_json(&st.query, &out, &items, st.network, &view)? {
+            Some(chain) => {
+                out.extend(chain);
+                HistoryPage::Rows(out, Some(view))
+            }
+            None => HistoryPage::TooLarge,
+        },
+    )
+}
+
+enum HistoryPage {
+    Rows(Vec<Value>, Option<ChainView>),
+    CursorMissing,
+    TooLarge,
+}
+
+fn history_reply(read: Result<Result<HistoryPage, StoreError>, Response>) -> Response {
+    match read {
+        Ok(Ok(HistoryPage::Rows(rows, view))) => maybe_attach_view(json_reply_here(rows), view),
+        Ok(Ok(HistoryPage::CursorMissing)) => after_txid_not_found(),
+        Ok(Ok(HistoryPage::TooLarge)) => page_too_large(),
+        Ok(Err(e)) => store_err(e),
+        Err(refused) => refused,
     }
 }
 
@@ -2369,72 +2303,26 @@ pub fn combined_txs(
     if spec.asc {
         return chain_page_sh(st, sh, after, spec, asof, client);
     }
-    if let Some(id) = after {
-        match txid_is_known(st, &id) {
-            Ok(true) => {}
-            Ok(false) => return after_txid_not_found(),
-            Err(e) => return store_err(e),
+    let read = joined(st, ChainViewKind::ScriptHash, asof, |read| {
+        if !cursor_is_known(read, after)? {
+            return Ok(HistoryPage::CursorMissing);
         }
-    }
-    // A confirmed cursor is absent from this script's mempool index, so the
-    // chain page is read without mempool tx bodies. A cursor inside the first
-    // mempool page keeps only the rows after it. A mempool-only cursor past
-    // that page is not a chain cursor. A tx in the pool for some other script
-    // must not restart this script's first page.
-    let mempool = if asof.is_none() {
-        mempool_page(st, sh, after)
-    } else {
-        MempoolPage::Absent
-    };
-    let mut pooled = Vec::new();
-    let chain_after = match mempool {
-        MempoolPage::OnPage(rows) => {
-            pooled = rows;
-            None
-        }
-        MempoolPage::PastPage => match after {
-            Some(id) => match txid_on_chain(st, &id) {
-                Ok(true) => after,
-                Ok(false) => None,
-                Err(e) => return store_err(e),
+        // A confirmed cursor is absent from this script's mempool index, so the
+        // chain page is read without mempool tx bodies. A cursor inside the first
+        // mempool page keeps only the rows after it. A mempool-only cursor past
+        // that page is not a chain cursor. A tx in the pool for some other script
+        // must not restart this script's first page.
+        let (pooled, chain_after) = match mempool_page(read, sh, after) {
+            MempoolPage::OnPage(rows) => (rows, None),
+            MempoolPage::PastPage => match after {
+                Some(id) if txid_on_chain(&st.query, &id)? => (Vec::new(), after),
+                _ => (Vec::new(), None),
             },
-            None => None,
-        },
-        MempoolPage::Absent => after,
-    };
-    let filter = spec.filter(chain_after);
-    let (page, view) = match sh_at_view(
-        st,
-        sh,
-        asof,
-        |q, view| q.scripthash_history_filtered_in(sh, &filter, view),
-        |q, slot, view| q.scripthash_history_filtered_slot_in(sh, &filter, slot, view),
-        cursor_page(chain_after),
-        client,
-    ) {
-        Ok(x) => x,
-        Err(r) => return r,
-    };
-    let Some(items) = rows_or_cursor_missing(page) else {
-        return after_txid_not_found();
-    };
-    // Rendered on the pinned view, so a row that a block confirmed since the
-    // pool was read is only on the chain page.
-    let mut out = match mempool_rows_json(st, &pooled, view.as_ref()) {
-        Ok(rows) => rows,
-        Err(e) => return store_err(e),
-    };
-    let Some(view) = view else {
-        return json_reply_here(out);
-    };
-    match history_items_to_tx_json(&st.query, &out, &items, st.network, &view) {
-        Ok(Some(chain)) => {
-            out.extend(chain);
-            attach_chain_view(json_reply_here(out), view)
-        }
-        Ok(None) => page_too_large(),
-        Err(e) => store_err(e),
-    }
+            MempoolPage::Absent => (Vec::new(), after),
+        };
+        history_page(st, read, sh, &spec.filter(chain_after), &pooled, client)
+    });
+    history_reply(read)
 }
 
 #[doc(hidden)]
@@ -2552,18 +2440,12 @@ struct MultiMempoolPage {
 }
 
 fn collect_multi_mempool(
-    st: &AppState,
+    read: &JoinedRead<'_>,
     scripts: &[[u8; 32]],
     after: Option<[u8; 32]>,
 ) -> Result<MultiMempoolPage, rbitcoin_query::QueryError> {
-    let Some(mp) = st.mempool.as_ref() else {
-        return Ok(MultiMempoolPage {
-            entries: Vec::new(),
-            chain_after: after,
-        });
-    };
     if let Some(id) = after {
-        if !scripts.iter().any(|sh| mempool_indexes(st, sh, &id)) {
+        if !scripts.iter().any(|sh| mempool_indexes(read, sh, &id)) {
             return Ok(MultiMempoolPage {
                 entries: Vec::new(),
                 chain_after: Some(id),
@@ -2573,7 +2455,7 @@ fn collect_multi_mempool(
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
     for sh in scripts {
-        let mut rows = mp.scripthash_mempool_fees(sh);
+        let mut rows = read.pool_script_fees(sh);
         rows.truncate(MEMPOOL_TX_PAGE);
         for (txid, fee) in rows {
             if seen.insert(txid) {
@@ -2591,7 +2473,7 @@ fn collect_multi_mempool(
                 chain_after: None,
             });
         }
-        let chain_after = if txid_on_chain(st, &id)? {
+        let chain_after = if txid_on_chain(read.query(), &id)? {
             Some(id)
         } else {
             None
@@ -2740,39 +2622,38 @@ fn tx_confirmed_at_view(
 
 fn build_multi_mempool_rows(
     st: &AppState,
+    read: &JoinedRead<'_>,
     entries: &[([u8; 32], i64)],
-    view: Option<&ChainView>,
 ) -> Result<Vec<Value>, rbitcoin_query::QueryError> {
-    let mut rows = mempool_rows_json(st, entries, view)?;
+    let mut rows = mempool_rows_json(st, read, entries)?;
     sort_txs_newest_first(&mut rows);
     Ok(rows)
 }
 
 fn sh_bulk_at_view<T: serde::Serialize>(
     st: &AppState,
+    pool: Option<&MempoolHub>,
     client: Option<&str>,
-    mut body: impl FnMut(&mut JoinBag, &ChainView) -> Result<BulkPage<T>, rbitcoin_query::QueryError>,
-    on_no_view: impl FnOnce() -> Result<Option<T>, rbitcoin_query::QueryError>,
+    mut body: impl FnMut(
+        &JoinedRead<'_>,
+        &mut JoinBag,
+        Option<&ChainView>,
+    ) -> Result<BulkPage<T>, rbitcoin_query::QueryError>,
 ) -> Response {
     let mut bag = JoinBag::new();
     st.seed_bulk(client, &mut bag);
-    let mut pinned = false;
-    let ran = st.query.run_at_view(ChainViewKind::ScriptHash, |view| {
-        pinned = true;
-        body(&mut bag, view)
+    let ran = joined_read(&st.query, pool, |read| {
+        let view = read.pin(ChainViewKind::ScriptHash)?;
+        Ok((body(read, &mut bag, view.as_ref())?, view))
     });
-    match ran {
-        Ok((view, BulkPage::Rows(rows))) => {
+    match ran.and_then(|out| out) {
+        Ok((BulkPage::Rows(rows), Some(view))) => {
             st.promote_bulk(client, bag);
             attach_chain_view(json_reply_here(rows), view)
         }
-        Ok((_, BulkPage::CursorMissing)) => after_txid_not_found(),
-        Ok((_, BulkPage::Stale)) => store_err(StoreError::Stale("chain view moved")),
-        Err(StoreError::NotFound) if !pinned => match on_no_view() {
-            Ok(Some(rows)) => json_reply_here(rows),
-            Ok(None) => after_txid_not_found(),
-            Err(e) => store_err(e),
-        },
+        Ok((BulkPage::Rows(rows), None)) => json_reply_here(rows),
+        Ok((BulkPage::CursorMissing, _)) => after_txid_not_found(),
+        Ok((BulkPage::Stale, _)) => store_err(StoreError::Stale("chain view moved")),
         Err(e) => store_err(e),
     }
 }
@@ -2784,57 +2665,43 @@ pub fn multi_txs(
     after: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    if let Some(id) = after {
-        match txid_is_known(st, &id) {
-            Ok(true) => {}
-            Ok(false) => return after_txid_not_found(),
-            Err(e) => return store_err(e),
+    sh_bulk_at_view(st, st.mempool.as_deref(), client, |read, bag, view| {
+        if !cursor_is_known(read, after)? {
+            return Ok(BulkPage::CursorMissing);
         }
-    }
-    let mempool = match collect_multi_mempool(st, &scripts, after) {
-        Ok(page) => page,
-        Err(e) => return store_err(e),
-    };
-    sh_bulk_at_view(
-        st,
-        client,
-        |bag, view| {
-            let chain_after = match (mempool.chain_after, after) {
-                (Some(id), _) => Some(id),
-                (None, Some(id)) if tx_confirmed_at_view(&st.query, &id, view)? => Some(id),
-                _ => None,
+        let mempool = collect_multi_mempool(read, &scripts, after)?;
+        let Some(view) = view else {
+            return if mempool.chain_after.is_some() {
+                Ok(BulkPage::CursorMissing)
+            } else {
+                build_multi_mempool_rows(st, read, &mempool.entries).map(BulkPage::Rows)
             };
-            let filter = multi_page_filter(chain_after, scripts.len());
-            let chain_items = match collect_bulk_pages(
-                &st.query,
-                &scripts,
-                &filter,
-                bag,
-                view,
-                |q, sh, slot, v| q.scripthash_history_filtered_slot_in(sh, &filter, slot, v),
-            )? {
+        };
+        let chain_after = match (mempool.chain_after, after) {
+            (Some(id), _) => Some(id),
+            (None, Some(id)) if tx_confirmed_at_view(&st.query, &id, view)? => Some(id),
+            _ => None,
+        };
+        let filter = multi_page_filter(chain_after, scripts.len());
+        let chain_items =
+            match collect_bulk_pages(&st.query, &scripts, &filter, bag, view, |q, sh, slot, v| {
+                q.scripthash_history_filtered_slot_in(sh, &filter, slot, v)
+            })? {
                 BulkPage::Rows(items) => items,
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
                 BulkPage::Stale => return Ok(BulkPage::Stale),
             };
-            let mut rows = if chain_after.is_none() {
-                build_multi_mempool_rows(st, &mempool.entries, Some(view))?
-            } else {
-                Vec::new()
-            };
-            // At most 25 rows, which are never too large a page.
-            let chain = history_items_to_tx_json(&st.query, &rows, &chain_items, st.network, view)?
-                .unwrap_or_default();
-            rows.extend(chain);
-            Ok(BulkPage::Rows(rows))
-        },
-        || {
-            if mempool.chain_after.is_some() {
-                return Ok(None);
-            }
-            build_multi_mempool_rows(st, &mempool.entries, None).map(Some)
-        },
-    )
+        let mut rows = if chain_after.is_none() {
+            build_multi_mempool_rows(st, read, &mempool.entries)?
+        } else {
+            Vec::new()
+        };
+        // At most 25 rows, which are never too large a page.
+        let chain = history_items_to_tx_json(&st.query, &rows, &chain_items, st.network, view)?
+            .unwrap_or_default();
+        rows.extend(chain);
+        Ok(BulkPage::Rows(rows))
+    })
 }
 
 #[doc(hidden)]
@@ -2844,36 +2711,29 @@ pub fn multi_summary(
     after: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    if let Some(id) = after {
-        match txid_is_known(st, &id) {
-            Ok(true) => {}
-            Ok(false) => return after_txid_not_found(),
-            Err(e) => return store_err(e),
-        }
-    }
     let filter = multi_page_filter(after, scripts.len());
-    sh_bulk_at_view(
-        st,
-        client,
-        |bag, view| {
-            let summary_items = match collect_bulk_pages(
-                &st.query,
-                &scripts,
-                &filter,
-                bag,
-                view,
-                |q, sh, slot, v| {
-                    q.scripthash_history_summary_filtered_slot_in(sh, &filter, slot, v)
-                },
-            )? {
+    // Only a cursor can be a pooled tx.
+    let pool = after.and(st.mempool.as_deref());
+    sh_bulk_at_view(st, pool, client, |read, bag, view| {
+        if !cursor_is_known(read, after)? {
+            return Ok(BulkPage::CursorMissing);
+        }
+        let Some(view) = view else {
+            return Ok(match after {
+                Some(_) => BulkPage::CursorMissing,
+                None => BulkPage::Rows(Value::Array(Vec::new())),
+            });
+        };
+        let summary_items =
+            match collect_bulk_pages(&st.query, &scripts, &filter, bag, view, |q, sh, slot, v| {
+                q.scripthash_history_summary_filtered_slot_in(sh, &filter, slot, v)
+            })? {
                 BulkPage::Rows(items) => items,
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
                 BulkPage::Stale => return Ok(BulkPage::Stale),
             };
-            summaries_json(&st.query, &summary_items, view).map(BulkPage::Rows)
-        },
-        || Ok(after.is_none().then(|| Value::Array(Vec::new()))),
-    )
+        summaries_json(&st.query, &summary_items, view).map(BulkPage::Rows)
+    })
 }
 
 #[doc(hidden)]
@@ -3384,10 +3244,14 @@ pub fn mempool_txs_json(
     st: &AppState,
     sh: &[u8; 32],
 ) -> Result<Vec<Value>, rbitcoin_query::QueryError> {
-    match mempool_page(st, sh, None) {
-        MempoolPage::OnPage(rows) => mempool_rows_json(st, &rows, None),
-        MempoolPage::Absent | MempoolPage::PastPage => Ok(Vec::new()),
-    }
+    joined_read(
+        &st.query,
+        st.mempool.as_deref(),
+        |read| match mempool_page(read, sh, None) {
+            MempoolPage::OnPage(rows) => mempool_rows_json(st, read, &rows),
+            MempoolPage::Absent | MempoolPage::PastPage => Ok(Vec::new()),
+        },
+    )?
 }
 
 /// Where `after` sits in this script's mempool index.
@@ -3403,18 +3267,15 @@ pub enum MempoolPage {
 }
 
 #[doc(hidden)]
-pub fn mempool_indexes(st: &AppState, sh: &[u8; 32], id: &[u8; 32]) -> bool {
-    let Some(mp) = st.mempool.as_ref() else {
-        return false;
-    };
-    mp.scripthash_indexes_tx(sh, &Txid::from_byte_array(*id))
+pub fn mempool_indexes(read: &JoinedRead<'_>, sh: &[u8; 32], id: &[u8; 32]) -> bool {
+    read.pool_indexes(sh, &Txid::from_byte_array(*id))
 }
 
 /// Whether the store holds `id`. A failed lookup is an error, not `false`:
 /// a cursor read as unknown would restart a page.
 #[doc(hidden)]
-pub fn txid_on_chain(st: &AppState, id: &[u8; 32]) -> Result<bool, rbitcoin_query::QueryError> {
-    Ok(st.query.tx_fk_by_txid(id)?.is_some())
+pub fn txid_on_chain(query: &Query, id: &[u8; 32]) -> Result<bool, rbitcoin_query::QueryError> {
+    Ok(query.tx_fk_by_txid(id)?.is_some())
 }
 
 /// Mempool rows that stay on this `/txs` page.
@@ -3423,16 +3284,13 @@ pub fn txid_on_chain(st: &AppState, id: &[u8; 32]) -> Result<bool, rbitcoin_quer
 /// keeps the tail. A cursor past that page loads nothing and is [`MempoolPage::PastPage`],
 /// so a mempool-only tx is not mistaken for a chain cursor.
 #[doc(hidden)]
-pub fn mempool_page(st: &AppState, sh: &[u8; 32], after: Option<[u8; 32]>) -> MempoolPage {
-    let Some(mp) = st.mempool.as_ref() else {
-        return MempoolPage::Absent;
-    };
+pub fn mempool_page(read: &JoinedRead<'_>, sh: &[u8; 32], after: Option<[u8; 32]>) -> MempoolPage {
     if let Some(id) = after {
-        if !mempool_indexes(st, sh, &id) {
+        if !mempool_indexes(read, sh, &id) {
             return MempoolPage::Absent;
         }
     }
-    let mut rows = mp.scripthash_mempool_fees(sh);
+    let mut rows = read.pool_script_fees(sh);
     rows.truncate(MEMPOOL_TX_PAGE);
     if let Some(id) = after {
         let Some(i) = rows.iter().position(|(txid, _)| *txid == id) else {
@@ -3446,19 +3304,17 @@ pub fn mempool_page(st: &AppState, sh: &[u8; 32], after: Option<[u8; 32]>) -> Me
 /// [`push_mempool_tx_json`] for each row, in order.
 fn mempool_rows_json(
     st: &AppState,
+    read: &JoinedRead<'_>,
     rows: &[([u8; 32], i64)],
-    view: Option<&ChainView>,
 ) -> Result<Vec<Value>, rbitcoin_query::QueryError> {
     let mut out = Vec::with_capacity(rows.len());
-    if let Some(mp) = st.mempool.as_ref() {
-        for &(txid, fee) in rows {
-            push_mempool_tx_json(st, mp, txid, fee, view, &mut out)?;
-        }
+    for &(txid, fee) in rows {
+        push_mempool_tx_json(st, read, txid, fee, &mut out)?;
     }
     Ok(out)
 }
 
-/// The mempool row's JSON, staying consistent with `view` when pinned.
+/// The mempool row's JSON, staying consistent with the view `read` pinned.
 ///
 /// With a pinned `view`, a tx already confirmed at or below `view` belongs to
 /// the confirmed page and is skipped here; a tx confirmed only above `view`
@@ -3467,13 +3323,13 @@ fn mempool_rows_json(
 #[doc(hidden)]
 pub fn push_mempool_tx_json(
     st: &AppState,
-    mp: &MempoolHub,
+    read: &JoinedRead<'_>,
     txid: [u8; 32],
     fee: i64,
-    view: Option<&ChainView>,
     out: &mut Vec<Value>,
 ) -> Result<(), rbitcoin_query::QueryError> {
-    let mempool_tx = mp.get_tx(&Txid::from_byte_array(txid));
+    let view = read.view();
+    let mempool_tx = read.pool_tx(&Txid::from_byte_array(txid));
     let stored = st.query.tx_fk_by_txid(&txid)?;
     match (view, stored) {
         (Some(v), Some(fk))
@@ -3493,12 +3349,13 @@ pub fn push_mempool_tx_json(
         _ => {}
     }
     if let Some(tx) = mempool_tx {
-        if let Ok(row) = build_tx_json_from_tx(&st.query, &tx, st.network, Some(fee), Some(mp)) {
+        let mp = st.mempool.as_deref();
+        if let Ok(row) = build_tx_json_from_tx(&st.query, &tx, st.network, Some(fee), mp) {
             out.push(row);
         }
     } else if let (Some(v), Some(fk)) = (view, stored) {
         if st.query.store().is_confirmed_strong(fk)? {
-            if let Ok(row) = build_tx_json(&st.query, fk, st.network, Some(v)) {
+            if let Ok(row) = build_tx_json(&st.query, fk, st.network, Some(&v)) {
                 out.push(row);
             }
         }
@@ -3617,15 +3474,19 @@ pub fn parse_after_txid_query(q: AfterTxidQuery) -> Result<Option<[u8; 32]>, Res
     }
 }
 
-/// In the mempool or the store. A failed lookup is an error, not unknown:
-/// 422 would tell the client its cursor is gone.
+/// No cursor, or one in the store or the mempool. A failed lookup is an
+/// error, not unknown: 422 would tell the client its cursor is gone.
 #[doc(hidden)]
-pub fn txid_is_known(st: &AppState, id: &[u8; 32]) -> Result<bool, rbitcoin_query::QueryError> {
-    let tid = Txid::from_byte_array(*id);
-    if st.mempool.as_ref().is_some_and(|m| m.contains(&tid)) {
-        return Ok(true);
+pub fn cursor_is_known(
+    read: &JoinedRead<'_>,
+    after: Option<[u8; 32]>,
+) -> Result<bool, rbitcoin_query::QueryError> {
+    match after {
+        Some(id) => {
+            Ok(txid_on_chain(read.query(), &id)? || read.pool_holds(&Txid::from_byte_array(id)))
+        }
+        None => Ok(true),
     }
-    txid_on_chain(st, id)
 }
 
 #[derive(Deserialize)]

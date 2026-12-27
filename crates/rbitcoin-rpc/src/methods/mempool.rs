@@ -586,9 +586,18 @@ fn getrawtransaction_in_block(
     finish_verbose_tx(ctx, &tx, &want, fk, Some(block.header_fk), verbosity, extra)
 }
 
+/// The active block that holds a transaction, its height, and the tip.
+type ConfirmedAt = (rbitcoin_store::HeaderRecord, u32, u32);
+
 pub(crate) enum RawTxHit {
     Mempool(Transaction),
-    Chain { tx: Transaction, fk: Fk },
+    /// `at` is `None` for a stored row that no active block holds (a reorg
+    /// orphan, `invalidateblock`, a never-connected archive row).
+    Chain {
+        tx: Transaction,
+        fk: Fk,
+        at: Option<Box<ConfirmedAt>>,
+    },
 }
 
 impl RawTxHit {
@@ -599,36 +608,41 @@ impl RawTxHit {
     }
 }
 
-/// Mempool hit, otherwise the chain row. A pool that is not maintained may
-/// hold mined transactions, so there the chain answers first, with the pool's
-/// copy when the block is pruned. No `blockhash`.
+/// The confirmed row, otherwise the pool's copy, otherwise a stored row off
+/// the active chain, all from one read of both. The chain answers first: a
+/// pool that is not maintained may hold mined transactions. The pool's copy
+/// also stands in for a confirmed row whose block is pruned.
 /// The caller already refused the genesis coinbase.
 pub(crate) fn locate_raw_tx(ctx: &RpcContext, want: [u8; 32]) -> Result<Option<RawTxHit>, Value> {
     let tid = Txid::from_byte_array(want);
-    // Sampled before the pool: the purge that starts maintenance can drop a
-    // mined transaction right after it was read here.
-    let maintained = ctx.mempool.pool_maintained();
-    let pooled = ctx.mempool.get_tx(&tid).map(RawTxHit::Mempool);
-    if pooled.is_some() && maintained {
-        return Ok(pooled);
-    }
-    let Some(fk) = ctx
-        .query
-        .tx_fk_by_txid(&want)
-        .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
-    else {
-        return Ok(pooled);
-    };
-    if pooled.is_some() && confirmed_tx_header(ctx, fk)?.is_none() {
-        return Ok(pooled);
-    }
-    let tx = match (ctx.query.reconstruct_tx(fk), pooled) {
-        (Err(rbitcoin_store::StoreError::Pruned { .. }), Some(RawTxHit::Mempool(tx))) => tx,
-        (stored, _) => {
-            stored.map_err(|e| map_query(e, ERR_INVALID_ADDRESS_OR_KEY, RAW_TX_PRUNED))?
+    let store_err = |e| map_query(e, ERR_INVALID_ADDRESS_OR_KEY, RAW_TX_PRUNED);
+    rbitcoin_net::joined_read(&ctx.query, Some(&ctx.mempool), |read| {
+        // Before the header reads: a reorg between them ends the pin.
+        read.pin(rbitcoin_query::ChainViewKind::Tip)
+            .map_err(store_err)?;
+        let fk = ctx
+            .query
+            .tx_fk_by_txid(&want)
+            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
+        let at = fk.map_or(Ok(None), |fk| confirmed_tx_header(ctx, fk))?;
+        if let (Some(fk), Some(at)) = (fk, at) {
+            let tx = match ctx.query.reconstruct_tx(fk) {
+                Err(e @ rbitcoin_store::StoreError::Pruned { .. }) => {
+                    read.pool_tx(&tid).ok_or_else(|| store_err(e))?
+                }
+                tx => tx.map_err(store_err)?,
+            };
+            let at = Some(Box::new(at));
+            return Ok(Some(RawTxHit::Chain { tx, fk, at }));
         }
-    };
-    Ok(Some(RawTxHit::Chain { tx, fk }))
+        if let Some(tx) = read.pool_tx(&tid) {
+            return Ok(Some(RawTxHit::Mempool(tx)));
+        }
+        let Some(fk) = fk else { return Ok(None) };
+        let tx = ctx.query.reconstruct_tx(fk).map_err(store_err)?;
+        Ok(Some(RawTxHit::Chain { tx, fk, at: None }))
+    })
+    .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?
 }
 
 pub fn getrawtransaction(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
@@ -671,16 +685,15 @@ pub fn getrawtransaction(ctx: &RpcContext, params: &RpcParams) -> Result<Value, 
                 TxHex::Print,
             ))
         }
-        RawTxHit::Chain { tx, fk } => {
+        RawTxHit::Chain { tx, fk, at } => {
             if verbosity == 0 {
                 return Ok(json!(serialize_hex(&tx)));
             }
             let mut extra = serde_json::Map::new();
             extra.insert("in_mempool".into(), json!(false));
-            // The resolver falls back to an unconnected Class A row (reorg orphan,
-            // invalidateblock, never-connected archive). It has no active-chain block,
-            // so it gets the plain object, without confirmations or block fields.
-            if let Some((header, height, tip)) = confirmed_tx_header(ctx, fk)? {
+            // A row off the active chain gets the plain object, without
+            // confirmations or block fields.
+            if let Some((header, height, tip)) = at.map(|at| *at) {
                 extra.insert(
                     "confirmations".into(),
                     json!(tip.saturating_sub(height).saturating_add(1)),
@@ -695,10 +708,7 @@ pub fn getrawtransaction(ctx: &RpcContext, params: &RpcParams) -> Result<Value, 
 }
 
 /// Header of the active block that still holds `fk`, plus that height and the tip.
-fn confirmed_tx_header(
-    ctx: &RpcContext,
-    fk: Fk,
-) -> Result<Option<(rbitcoin_store::HeaderRecord, u32, u32)>, Value> {
+fn confirmed_tx_header(ctx: &RpcContext, fk: Fk) -> Result<Option<ConfirmedAt>, Value> {
     let store_err = |e: rbitcoin_store::StoreError| rpc_error(ERR_MISC, e.to_string());
     let Some(height) = ctx.query.store().tx_height_get(fk).map_err(store_err)? else {
         return Ok(None);
@@ -1901,7 +1911,7 @@ pub fn gettxspendingprevout(ctx: &RpcContext, params: &RpcParams) -> Result<Valu
         .get_array(0, "outputs")
         .ok_or_else(|| rpc_error(ERR_INVALID_PARAMS, "outputs array required"))?;
     refuse_catch_up_pool(ctx)?;
-    let mut out = Vec::new();
+    let mut asked = Vec::with_capacity(arr.len());
     for v in arr {
         let obj = v
             .as_object()
@@ -1934,16 +1944,19 @@ pub fn gettxspendingprevout(ctx: &RpcContext, params: &RpcParams) -> Result<Valu
             txid: Txid::from_byte_array(want),
             vout,
         };
-        let mut row = json!({
-            "txid": txid,
-            "vout": vout,
-        });
-        if let Some(sp) = ctx.mempool.spending_txid(&op) {
-            row["spendingtxid"] = json!(hash_hex_display(&sp.to_byte_array()));
-        }
-        out.push(row);
+        asked.push((txid, op));
     }
-    Ok(json!(out))
+    let rows = rbitcoin_net::joined_read(&ctx.query, Some(&ctx.mempool), |read| {
+        let row = |(txid, op): &(&str, OutPoint)| {
+            let mut row = json!({ "txid": txid, "vout": op.vout });
+            if let Some(sp) = read.pool_spender(op) {
+                row["spendingtxid"] = json!(hash_hex_display(&sp.to_byte_array()));
+            }
+            row
+        };
+        asked.iter().map(row).collect::<Value>()
+    });
+    rows.map_err(|e| rpc_error(ERR_MISC, e.to_string()))
 }
 
 pub fn getorphantxs(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {

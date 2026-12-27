@@ -3075,8 +3075,8 @@ fn block_cache_and_mempool_hub_surface() {
         use rbitcoin_store::script_hash;
         script_hash(&[0x51])
     };
-    assert!(hub.scripthash_mempool(&sh).is_empty());
-    assert_eq!(hub.scripthash_unconfirmed_delta(&sh).unwrap(), 0);
+    assert!(rbitcoin_net::testutil::script_txs(&hub, &sh).is_empty());
+    assert_eq!(rbitcoin_net::testutil::script_delta(&hub, &sh).unwrap(), 0);
 
     let spend = spend_anyone_can_spend(cb1_txid, 0, Amount::from_sat(49_0000_0000));
     let r = hub
@@ -3087,8 +3087,8 @@ fn block_cache_and_mempool_hub_surface() {
     assert_eq!(hub.live_count(), 1);
     assert!(!hub.list_live().is_empty());
     assert!(
-        !hub.scripthash_mempool(&sh).is_empty()
-            || hub.scripthash_unconfirmed_delta(&sh).unwrap() != 0
+        !rbitcoin_net::testutil::script_txs(&hub, &sh).is_empty()
+            || rbitcoin_net::testutil::script_delta(&hub, &sh).unwrap() != 0
     );
     hub.flush().unwrap();
     let _ = hub.compact();

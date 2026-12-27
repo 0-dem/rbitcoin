@@ -3477,7 +3477,7 @@ fn exclusive_sh_handoff_mempool_to_pending() {
     let spend_id = spend.compute_txid().to_byte_array();
     mp.admit(&spend).expect("accept spend");
     let in_mp = |mp: &rbitcoin_net::tx_relay::MempoolHub| {
-        mp.scripthash_mempool(&sh)
+        rbitcoin_net::testutil::script_txs(mp, &sh)
             .iter()
             .any(|r| r.txid == spend_id)
     };
@@ -3532,8 +3532,7 @@ fn exclusive_sh_handoff_mempool_to_pending() {
         .iter()
         .filter(|r| r.txid == spend_id)
         .count();
-    let mp_hits = mp
-        .scripthash_mempool(&sh)
+    let mp_hits = rbitcoin_net::testutil::script_txs(&mp, &sh)
         .iter()
         .filter(|r| r.txid == spend_id)
         .count();

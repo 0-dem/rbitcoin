@@ -23,6 +23,7 @@ mod i2p_sam;
 mod i2p_sam_control;
 mod i2p_sam_wire;
 mod inv_bucket;
+mod joined_read;
 mod log_burst;
 mod mempool_removed;
 mod mempool_reply;

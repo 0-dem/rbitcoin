@@ -1892,7 +1892,7 @@ fn confirmed_coin_at_view(
 }
 
 fn apply_mempool_overlay(
-    ctx: &RpcContext,
+    read: &rbitcoin_net::JoinedRead<'_>,
     outpoints: &[([u8; 32], u32)],
     confirmed: Vec<ConfirmedCoin>,
     include_mempool: bool,
@@ -1906,7 +1906,6 @@ fn apply_mempool_overlay(
             })
             .collect();
     }
-    let mp = &ctx.mempool;
     let ops: Vec<bitcoin::OutPoint> = outpoints
         .iter()
         .map(|&(txid, vout)| bitcoin::OutPoint {
@@ -1916,7 +1915,7 @@ fn apply_mempool_overlay(
         .collect();
     confirmed
         .into_iter()
-        .zip(mp.outpoint_overlays(&ops))
+        .zip(read.pool_overlays(&ops))
         .map(|(slot, overlay)| match (slot, overlay) {
             (ConfirmedCoin::Unavailable, _) | (_, rbitcoin_net::MempoolOutpoint::Spent) => None,
             (ConfirmedCoin::Unspent(coin), rbitcoin_net::MempoolOutpoint::Unspent(_)) => Some(coin),
@@ -1941,6 +1940,7 @@ fn retry_utxo_sample(attempt: u32, msg: &'static str, last_error: &mut &'static 
 
 fn read_utxos_at_view(
     ctx: &RpcContext,
+    read: &rbitcoin_net::JoinedRead<'_>,
     view: &rbitcoin_query::ChainView,
     outpoints: &[([u8; 32], u32)],
     include_mempool: bool,
@@ -1950,7 +1950,7 @@ fn read_utxos_at_view(
         confirmed.push(confirmed_coin_at_view(ctx, view, &txid, vout)?);
     }
     Ok(apply_mempool_overlay(
-        ctx,
+        read,
         outpoints,
         confirmed,
         include_mempool,
@@ -1970,35 +1970,43 @@ pub(crate) fn lookup_utxos_pinned(
     let mut last_error = "chain view moved";
     let since = std::time::Instant::now();
     for attempt in 0..UTXO_VIEW_SAMPLES {
-        let settle0 = rbitcoin_net::pool_settle_for_coins(&ctx.mempool, since);
-        // Odd: the wait ran out. A hold that starts after an even answer is
-        // seen by the check below, and the next sample waits for it.
-        if settle0 % 2 == 1 {
-            rbitcoin_net::SETTLE_WAITS.refused.add(1);
-            return Err(UtxoLookupError::Busy("chain view moved"));
-        }
-        let view = match ctx.query.sample_utxo_view().map_err(misc)? {
-            rbitcoin_query::UtxoViewSample::Empty => return Err(UtxoLookupError::Empty),
-            rbitcoin_query::UtxoViewSample::Ready(view) => view,
-            rbitcoin_query::UtxoViewSample::Busy => {
-                retry_utxo_sample(attempt, "chain view moved", &mut last_error);
+        let wait = rbitcoin_net::HoldWait::Coins(since);
+        let read = rbitcoin_net::joined_read_once(&ctx.query, Some(&ctx.mempool), wait, |read| {
+            let view = match ctx.query.sample_utxo_view().map_err(misc)? {
+                rbitcoin_query::UtxoViewSample::Empty => return Err(UtxoLookupError::Empty),
+                rbitcoin_query::UtxoViewSample::Ready(view) => view,
+                rbitcoin_query::UtxoViewSample::Busy => return Ok(Err("chain view moved")),
+                rbitcoin_query::UtxoViewSample::AnnotationsPending => {
+                    return Ok(Err("spend annotations pending"));
+                }
+            };
+            // Unspent is only an answer on a settled pool, also when the
+            // caller leaves the pool out.
+            read.needs_settled();
+            let coins = read_utxos_at_view(ctx, read, &view.chain, outpoints, include_mempool)
+                .map_err(UtxoLookupError::Rpc)?;
+            #[cfg(debug_assertions)]
+            hook.fire(ctx, ChainViewHookPoint::BeforeRecheck);
+            Ok(Ok(view.still_current(&ctx.query).map_err(misc)?.then_some(
+                PinnedUtxoBatch {
+                    view: view.chain,
+                    coins,
+                },
+            )))
+        });
+        match read {
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(Err(msg))) => {
+                retry_utxo_sample(attempt, msg, &mut last_error);
                 continue;
             }
-            rbitcoin_query::UtxoViewSample::AnnotationsPending => {
-                retry_utxo_sample(attempt, "spend annotations pending", &mut last_error);
-                continue;
+            Ok(Ok(Ok(Some(batch)))) => return Ok(batch),
+            Ok(Ok(Ok(None))) | Err(rbitcoin_net::ReadRefused::Moved) => {}
+            // The wait ran out.
+            Err(rbitcoin_net::ReadRefused::Held) => {
+                return Err(UtxoLookupError::Busy("chain view moved"));
             }
-        };
-        let coins = read_utxos_at_view(ctx, &view.chain, outpoints, include_mempool)
-            .map_err(UtxoLookupError::Rpc)?;
-        #[cfg(debug_assertions)]
-        hook.fire(ctx, ChainViewHookPoint::BeforeRecheck);
-        let current = view.still_current(&ctx.query).map_err(misc)?;
-        if current && rbitcoin_net::require_settled(Some(ctx.mempool.as_ref()), settle0).is_ok() {
-            return Ok(PinnedUtxoBatch {
-                view: view.chain,
-                coins,
-            });
+            Err(rbitcoin_net::ReadRefused::Store(e)) => return Err(misc(e)),
         }
         last_error = "chain view moved";
     }

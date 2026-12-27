@@ -706,6 +706,22 @@ fn assert_gettxout_orphaned_coinbase_reorg(ctx: &RpcContext) {
             got.is_null(),
             "orphaned coinbase must be null across reorg (include_mempool={include_mempool}): {got}"
         );
+        // Its stored row is off the chain. While the pool is held it could
+        // still come back, so the row is not an answer yet.
+        let raw = || dispatch(ctx, "getrawtransaction", vec![json!(cb_a), json!(1)]);
+        ctx.mempool.set_settle_wait_max(std::time::Duration::ZERO);
+        let hold = ctx.mempool.template_hold();
+        let err = raw().unwrap_err();
+        assert!(err.to_string().contains("chain view moved"), "{err}");
+        for ext in ["json", "hex", "bin"] {
+            let (st, body) = rest_text(ctx, &format!("/rest/tx/{cb_a}.{ext}"), "");
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{ext}: {body}");
+        }
+        drop(hold);
+        ctx.mempool
+            .set_settle_wait_max(rbitcoin_net::SETTLE_WAIT_MAX);
+        let row = raw().unwrap();
+        assert!(row.get("blockhash").is_none(), "{row}");
     }
 }
 
@@ -880,7 +896,7 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
     mp.set_settle_wait_max(std::time::Duration::ZERO);
     std::thread::scope(|scope| {
         let hold = mp.template_hold();
-        assert_eq!(rbitcoin_net::pool_settle(Some(mp)) % 2, 1);
+        assert_eq!(rbitcoin_net::testutil::settle_sample(mp) % 2, 1);
         let rpc = scope.spawn(|| dispatch(ctx, "gettxout", vec![json!(cb_c), json!(0)]));
         let rest = scope.spawn(|| {
             rest_text(
@@ -896,7 +912,7 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
         assert_eq!(mp.settle_waiters(), 2, "both coin reads wait");
         mp.settle_next_hold_unseen();
         // Giving up on the second hold wakes every waiting read.
-        assert_eq!(rbitcoin_net::pool_settle(Some(mp)) % 2, 1);
+        assert_eq!(rbitcoin_net::testutil::settle_sample(mp) % 2, 1);
         drop(hold);
         let coin = rpc.join().unwrap().unwrap();
         assert_eq!(coin["bestblock"], json!(hash_c), "{coin}");
@@ -904,6 +920,26 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
         assert_eq!(st, StatusCode::OK, "{body}");
     });
     mp.set_settle_wait_max(rbitcoin_net::SETTLE_WAIT_MAX);
+
+    // A reorg's dropped transaction is in neither place until it is back in
+    // the pool. Core answers from one lock; here "not found" waits for that.
+    let dropped = "ee".repeat(32);
+    let spending = json!([{ "txid": dropped, "vout": 0 }]);
+    let raw = || dispatch(ctx, "getrawtransaction", vec![json!(dropped)]);
+    let spender = || dispatch(ctx, "gettxspendingprevout", vec![spending.clone()]);
+    mp.set_settle_wait_max(std::time::Duration::ZERO);
+    {
+        let _hold = mp.template_hold();
+        for err in [raw().unwrap_err(), spender().unwrap_err()] {
+            assert!(err.to_string().contains("chain view moved"), "{err}");
+        }
+        let stored = dispatch(ctx, "getrawtransaction", vec![json!(cb_c)]);
+        assert!(stored.is_ok(), "a found transaction stands: {stored:?}");
+    }
+    mp.set_settle_wait_max(rbitcoin_net::SETTLE_WAIT_MAX);
+    let err = raw().unwrap_err();
+    assert!(err.to_string().contains("No such mempool"), "{err}");
+    assert!(spender().unwrap()[0].get("spendingtxid").is_none());
 
     mp.set_coin_settle_wait_max(std::time::Duration::ZERO);
     {
@@ -913,7 +949,7 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
         let max = std::time::Duration::from_millis(50);
         mp.set_settle_wait_max(max);
         let t0 = std::time::Instant::now();
-        assert_eq!(rbitcoin_net::pool_settle(Some(mp)) % 2, 1);
+        assert_eq!(rbitcoin_net::testutil::settle_sample(mp) % 2, 1);
         assert!(t0.elapsed() >= max, "the read waits its own bound");
         mp.set_settle_wait_max(rbitcoin_net::SETTLE_WAIT_MAX);
     }
