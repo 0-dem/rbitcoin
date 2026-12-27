@@ -9,6 +9,7 @@ use crate::broadcast_reject::BroadcastReject;
 use crate::fee_history::{FeeHistory, HistoricalFeeBlock};
 use crate::fee_history_file;
 use crate::inv_bucket::{InvBuckets, InvDirection};
+use crate::lock_order::{ConnectTurn, LockRank, Ordered, OrderedMutex, OrderedRwLock};
 use crate::perf_meter::PerfCounter;
 use arc_swap::ArcSwap;
 use bitcoin::hashes::Hash;
@@ -32,7 +33,7 @@ use std::path::{Path, PathBuf};
 #[cfg(all(debug_assertions, feature = "testutil"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
 
@@ -44,10 +45,15 @@ use tokio::sync::{broadcast, Notify};
 /// runtime, or on a one-shot OS thread when called from inside one (e.g.
 /// `spawn_blocking` or `#[tokio::test]`), so it avoids nesting runtimes and
 /// never starves a shared worker pool. Panics in `fut` propagate on both paths.
+///
+/// `fut` waits for `rbtc-off-pool`. The check is here because the bridge
+/// thread does not know what its caller holds.
+#[track_caller]
 fn run_mempool_sync<F>(fut: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    crate::reactor::reject_off_pool_deadlock();
     let run = move || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2021,7 +2027,7 @@ pub struct Unbroadcast {
 
 /// Shared mempool + relay gate used by peer sessions and tip confirm.
 pub struct MempoolHub {
-    pub inner: RwLock<ActiveMempool>,
+    pub inner: OrderedRwLock<ActiveMempool>,
     pub query: Arc<Query>,
     /// When false, peers' tx inv/tx are ignored (IBD / catch-up).
     pub relay_enabled: AtomicBool,
@@ -2170,13 +2176,13 @@ pub struct MempoolHub {
     template_watch: tokio::sync::watch::Sender<u64>,
     /// Tip whose mempool strip has finished. Block templates build on this.
     /// The query tip is visible earlier, before `remove_for_block_spent`.
-    template_prev: Mutex<Option<[u8; 32]>>,
+    template_prev: OrderedMutex<Option<[u8; 32]>>,
     /// Wakes templates waiting for `template_prev` to become readable.
     template_prev_changed: Notify,
     /// Orphans claimed during a template hold, grouped by confirmed parent;
     /// the outer hold drops and then promotes them once it no longer owns
     /// `template_prev`.
-    deferred_orphans: Mutex<Vec<ClaimedOrphans>>,
+    deferred_admits: Mutex<DeferredAdmits>,
     /// Readers waiting in [`Self::template_prev`] or its async sampler. The
     /// uncontended path does not touch it.
     #[cfg(all(debug_assertions, feature = "testutil"))]
@@ -2389,7 +2395,7 @@ impl Drop for TemplateMarkOdd<'_> {
 /// that hash, publishes when the generation moved while the hold was out,
 /// and promotes orphans claimed during the hold after releasing its locks.
 ///
-/// [`MempoolHub::template_hold`] also holds the API settle generation odd
+/// `MempoolHub::reorg_hold` also holds the API settle generation odd
 /// for its whole life (disconnect, reorg). [`MempoolHub::connect_hold`] does
 /// not: a connect opens a [`SettleWindow`] at its tip move instead.
 #[doc(hidden)]
@@ -2400,7 +2406,7 @@ pub struct TemplateHold<'a> {
     /// The API settle gate this hold keeps odd, if it is a full hold.
     reads: Option<&'a SettleGate>,
     gate: &'a SettleGate,
-    slot: Option<std::sync::MutexGuard<'a, Option<[u8; 32]>>>,
+    slot: Option<Ordered<std::sync::MutexGuard<'a, Option<[u8; 32]>>>>,
     commit: &'a std::sync::Mutex<Option<[u8; 32]>>,
     changed: &'a Notify,
     /// Set on the outer hold only, so its drop can promote deferred orphans.
@@ -2436,10 +2442,11 @@ impl Drop for TemplateHold<'_> {
     fn drop(&mut self) {
         let deferred = self
             .hub
-            .map(|hub| hub.take_deferred_orphans())
+            .map(|hub| hub.take_deferred_admits())
             .unwrap_or_default();
         if !self.nested {
-            if let Some(hash) = self.commit.lock().unwrap().take() {
+            let commit = self.commit.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(hash) = commit {
                 // Later connects move the slot only for a maintained pool.
                 // Without one, readers use the chain's own tip.
                 let maintained = self.hub.is_some_and(|hub| hub.pool_maintained());
@@ -2480,10 +2487,23 @@ impl Drop for TemplateHold<'_> {
         if !self.nested {
             self.changed.notify_waiters();
         }
-        if let Some(hub) = self.hub {
-            hub.promote_orphan_batches_blocking(deferred);
+        // Not while a panic unwinds: a second one would abort the node. The
+        // claims release their orphans when they drop.
+        if let Some(hub) = self.hub.filter(|_| !std::thread::panicking()) {
+            hub.restore_replaced_blocking(deferred.undone);
+            hub.promote_orphan_batches_blocking(deferred.orphans);
         }
     }
+}
+
+/// Admits that wait for the end of the [`TemplateHold`] they came up in.
+/// An admit waits for `rbtc-off-pool`, and a job there can be waiting for
+/// `template_prev`.
+#[derive(Default)]
+struct DeferredAdmits {
+    /// Transactions a failed commit displaced.
+    undone: Vec<Transaction>,
+    orphans: Vec<ClaimedOrphans>,
 }
 
 /// One isolated-broadcast lap the loop can name.
@@ -2829,13 +2849,13 @@ pub(crate) fn pool_settle_for_coins(mempool: &MempoolHub, since: Instant) -> u64
 
 impl MempoolHub {
     #[doc(hidden)]
-    pub fn lock_read(&self) -> std::sync::RwLockReadGuard<'_, ActiveMempool> {
+    pub fn lock_read(&self) -> Ordered<std::sync::RwLockReadGuard<'_, ActiveMempool>> {
         crate::reactor::assert_not_reactor("mempool inner read");
         self.inner.read().unwrap()
     }
 
     #[doc(hidden)]
-    pub fn lock_write(&self) -> std::sync::RwLockWriteGuard<'_, ActiveMempool> {
+    pub fn lock_write(&self) -> Ordered<std::sync::RwLockWriteGuard<'_, ActiveMempool>> {
         crate::reactor::assert_not_reactor("mempool inner write");
         self.inner.write().unwrap()
     }
@@ -2903,7 +2923,7 @@ impl MempoolHub {
         }
         let hub = Self {
             dir: dir_buf,
-            inner: RwLock::new(mp),
+            inner: OrderedRwLock::new(LockRank::Pool, mp),
             query,
             relay_enabled: AtomicBool::new(false),
             recheck_lock: Mutex::new(()),
@@ -2995,9 +3015,9 @@ impl MempoolHub {
             fee_deltas_file: Mutex::new(()),
             template_updates: AtomicU64::new(0),
             template_watch: tokio::sync::watch::channel(0).0,
-            template_prev: Mutex::new(None),
+            template_prev: OrderedMutex::new(LockRank::TemplatePrev, None),
             template_prev_changed: Notify::new(),
-            deferred_orphans: Mutex::new(Vec::new()),
+            deferred_admits: Mutex::default(),
             #[cfg(all(debug_assertions, feature = "testutil"))]
             template_prev_waiters: AtomicUsize::new(0),
             template_commit: Mutex::new(None),
@@ -4542,6 +4562,7 @@ impl MempoolHub {
     /// the wait with no lap.
     #[doc(hidden)]
     pub fn isolated_tx_to_send(&self, txid: &Txid) -> IsolatedTake {
+        self.inner.check_order();
         let tx = {
             let guard = match self.inner.try_read() {
                 Ok(guard) => guard,
@@ -5450,25 +5471,27 @@ impl MempoolHub {
         if batches.is_empty() {
             return;
         }
-        let held_here = TEMPLATE_HOLD_DEPTH.with(|depth| depth.get() > 0)
-            && TEMPLATE_HOLD_HUB.with(|hub| hub.get() == Arc::as_ptr(self) as usize);
-        if held_here {
-            self.deferred_orphans
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend(batches);
+        if self.template_held_here() {
+            self.lock_deferred_admits().orphans.extend(batches);
             return;
         }
         self.promote_orphan_batches_blocking(batches);
     }
 
-    fn take_deferred_orphans(&self) -> Vec<ClaimedOrphans> {
-        std::mem::take(
-            &mut *self
-                .deferred_orphans
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        )
+    /// This thread has a [`TemplateHold`] of this hub.
+    fn template_held_here(self: &Arc<Self>) -> bool {
+        TEMPLATE_HOLD_DEPTH.with(|depth| depth.get() > 0)
+            && TEMPLATE_HOLD_HUB.with(|hub| hub.get() == Arc::as_ptr(self) as usize)
+    }
+
+    fn lock_deferred_admits(&self) -> std::sync::MutexGuard<'_, DeferredAdmits> {
+        self.deferred_admits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn take_deferred_admits(&self) -> DeferredAdmits {
+        std::mem::take(&mut *self.lock_deferred_admits())
     }
 
     fn promote_orphan_batches_blocking(self: &Arc<Self>, batches: Vec<ClaimedOrphans>) {
@@ -5483,8 +5506,14 @@ impl MempoolHub {
         });
     }
 
+    /// Admit again what a failed commit displaced. Inside a template hold
+    /// that waits for the outer hold's drop, as an orphan promotion does.
     fn restore_replaced_blocking(self: &Arc<Self>, undone: Vec<Transaction>) {
         if undone.is_empty() {
+            return;
+        }
+        if self.template_held_here() {
+            self.lock_deferred_admits().undone.extend(undone);
             return;
         }
         let hub = Arc::clone(self);
@@ -8161,6 +8190,7 @@ impl MempoolHub {
     /// Handshake/INV/disconnect run on the reactor. Prefer `try_write`; wait only off-reactor.
     #[doc(hidden)]
     pub fn orphan_write<R>(&self, f: impl FnOnce(&mut ActiveMempool) -> R) -> Option<R> {
+        self.inner.check_order();
         match self.inner.try_write() {
             Ok(mut g) => Some(f(&mut g)),
             Err(std::sync::TryLockError::Poisoned(e)) => panic!("mempool inner poisoned: {e}"),
@@ -8173,7 +8203,8 @@ impl MempoolHub {
         }
     }
 
-    fn read_or_contended(&self) -> Option<std::sync::RwLockReadGuard<'_, ActiveMempool>> {
+    fn read_or_contended(&self) -> Option<Ordered<std::sync::RwLockReadGuard<'_, ActiveMempool>>> {
+        self.inner.check_order();
         match self.inner.try_read() {
             Ok(g) => Some(g),
             Err(std::sync::TryLockError::Poisoned(e)) => panic!("mempool inner poisoned: {e}"),
@@ -8894,12 +8925,25 @@ impl MempoolHub {
     /// has been recorded. The API settle generation stays odd for the whole
     /// hold. [`Self::note_template_prev`] takes the same mutex, so callers
     /// must record the hash through [`TemplateHold::commit`].
+    ///
+    /// The `turn` puts `connect_lock` before this one: the lock is taken
+    /// first or the call does not compile.
+    pub(crate) fn reorg_hold<'a>(
+        self: &'a Arc<Self>,
+        _turn: &'a ConnectTurn<'_>,
+    ) -> TemplateHold<'a> {
+        self.hold(true)
+    }
+
+    /// The hold of a disconnect or reorg on a pool whose chain does not move.
+    /// Tests only: the node takes one through its connect turn.
+    #[cfg(feature = "testutil")]
     #[doc(hidden)]
     pub fn template_hold<'a>(self: &'a Arc<Self>) -> TemplateHold<'a> {
         self.hold(true)
     }
 
-    /// [`Self::template_hold`] for a block connect. Templates are held for
+    /// The hold of a block connect. Templates are held for
     /// the whole connect, but API reads are not: while the block is still
     /// being checked, the store serves the old tip and the pool is not
     /// stripped, so a read joins one consistent state. The connect opens a
@@ -9053,6 +9097,7 @@ impl MempoolHub {
         if let Some(sample) = TEMPLATE_PREV_SAMPLE.with(Cell::get) {
             return sample;
         }
+        self.template_prev.check_order();
         match self.template_prev.try_lock() {
             Ok(guard) => *guard,
             Err(std::sync::TryLockError::Poisoned(poisoned)) => *poisoned.into_inner(),

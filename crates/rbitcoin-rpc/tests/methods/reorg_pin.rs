@@ -872,7 +872,11 @@ fn assert_utxo_settle_and_head_lag_guards(ctx: &RpcContext, hash_c: &str, cb_c: 
             std::thread::yield_now();
         }
         assert!(mp.settle_waiters() > 0, "gettxout must wait on pool settle");
-        dispatch(ctx, "sendrawtransaction", vec![json!(spend3_hex)]).unwrap();
+        // From another thread: the holder may not wait for an admit.
+        scope
+            .spawn(|| dispatch(ctx, "sendrawtransaction", vec![json!(spend3_hex)]).unwrap())
+            .join()
+            .unwrap();
         drop(hold);
         reader.join().unwrap()
     });

@@ -4,16 +4,16 @@
 use super::events::run_header_batch;
 use super::header_walk::{install_origin, load_origin, origin_input, send_getheaders};
 use super::path::{load_resume_entries, stage_resumed_path};
-use super::state::{HeaderCmd, IbdWorkState};
+use super::state::{HeaderCmd, IbdShared};
 use rbitcoin_net::chain::ChainHub;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use tokio::sync::mpsc::Receiver;
 
 pub const IBD_HEADER_THREAD_NAME: &str = "ibd-header";
 
 pub fn spawn_header_thread(
-    shared: Arc<Mutex<IbdWorkState>>,
+    shared: Arc<IbdShared>,
     hub: Arc<ChainHub>,
     mut rx: Receiver<HeaderCmd>,
 ) -> JoinHandle<()> {

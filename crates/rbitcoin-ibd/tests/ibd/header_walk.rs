@@ -24,7 +24,7 @@ use rbitcoin_ibd::ibd::state::MutatedCopies;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicU32, AtomicU64};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 fn mine(prev: BlockHash, n: u32) -> Header {
@@ -2427,7 +2427,7 @@ fn two_peers_reserve_the_header_walk() {
         .note_headers(&st.height_to_hash, confirmed, 2, 3, &[w3]);
     st.header_walk.tip.hash = Some(w3.block_hash());
     st.header_walk.tip.height = 3;
-    let shared = Mutex::new(st);
+    let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
     assert!(rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, &hub7).unwrap());
     let st = shared.into_inner().unwrap_or_else(|err| err.into_inner());
     assert_eq!(st.height_to_hash.get(&1), Some(&w1.block_hash()));
@@ -6564,36 +6564,35 @@ fn a_full_reply_prefix_does_not_leave_an_unproved_stall() {
 /// Core peers on `chains`, one per slot, answer every ask this node sends, and
 /// the main loop looks for a rewind, until `done`.
 fn serve_headers(
-    st: IbdWorkState,
+    mut st: IbdWorkState,
     hub: &ChainHub,
     rxs: &mut [mpsc::UnboundedReceiver<PeerCmd>],
     chains: &[Vec<Header>],
     done: impl Fn(&IbdWorkState) -> bool,
 ) -> IbdWorkState {
     let hashes: Vec<Vec<BlockHash>> = chains.iter().map(|c| chain_hashes(c)).collect();
-    let shared = Mutex::new(st);
     for _ in 0..48 {
-        let _ = send_getheaders(&mut shared.lock().unwrap(), hub).unwrap();
+        let _ = send_getheaders(&mut st, hub).unwrap();
         for (peer, rx) in rxs.iter_mut().enumerate() {
             while let Ok(cmd) = rx.try_recv() {
-                let mut st = shared.lock().unwrap();
                 if let PeerCmd::GetHeaders { locator } = cmd {
                     let window = rbitcoin_net::codec::MAX_HEADERS_RESULTS;
                     let reply = core_reply_hashed(&chains[peer], &hashes[peer], &locator, window);
                     apply(&mut st, hub, peer, reply);
                 }
                 if done(&st) {
-                    drop(st);
-                    return shared.into_inner().unwrap();
+                    return st;
                 }
             }
         }
+        let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
         rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, hub).unwrap();
-        if done(&shared.lock().unwrap()) {
+        st = shared.into_inner().unwrap();
+        if done(&st) {
             break;
         }
     }
-    shared.into_inner().unwrap()
+    st
 }
 
 /// The first header peer's chain has blocks confirmed and headers above them.
@@ -9157,7 +9156,7 @@ fn catch_up_ends_on_a_heavier_chain_that_ends_below_the_ready_bodies() {
 
     apply(&mut st, &hub, 1, headers(&heavy[2..]));
     drop(hub.query.lock_tip_commit().expect("tip flush"));
-    let shared = Mutex::new(st);
+    let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
     assert!(rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, &hub).unwrap());
     assert_eq!(hub.tip_height(), Some(1), "rewound to the fork");
     let mut st = shared.into_inner().unwrap();

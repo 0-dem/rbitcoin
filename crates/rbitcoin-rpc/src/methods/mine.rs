@@ -300,6 +300,10 @@ pub async fn generateblock_async(ctx: &RpcContext, params: &RpcParams) -> Result
     // replace the last assembly.
     chain.note_block_assembled(0, 0);
     if !submit {
+        chain
+            .ensure_genesis_async()
+            .await
+            .map_err(|e| rpc_error(ERR_MISC, e.to_string()))?;
         return rbitcoin_net::off_pool_budgeted(move || {
             let block = chain
                 .assemble_block_to_script(script, extra)

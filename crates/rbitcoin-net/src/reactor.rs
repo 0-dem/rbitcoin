@@ -64,10 +64,15 @@ fn on_off_pool_thread() -> bool {
     ON_OFF_POOL.with(|c| c.get())
 }
 
-fn reject_off_pool_reentry() {
+/// A job on that thread takes the pool locks, so a caller that holds one can
+/// wait for a job that waits for it. It takes nothing up to `connect_lock`
+/// ([`off_pool_tx`]), so a connect may wait for one.
+#[track_caller]
+pub(crate) fn reject_off_pool_deadlock() {
     if on_off_pool_thread() {
         panic!("off_pool re-entered from rbtc-off-pool");
     }
+    crate::lock_order::check_wait(OFF_POOL_THREAD, crate::lock_order::LockRank::TemplatePrev);
 }
 
 fn off_pool_tx() -> mpsc::Sender<Box<dyn FnOnce() + Send>> {
@@ -77,6 +82,7 @@ fn off_pool_tx() -> mpsc::Sender<Box<dyn FnOnce() + Send>> {
         thread::Builder::new()
             .name(OFF_POOL_THREAD.into())
             .spawn(move || {
+                let _jobs = crate::lock_order::jobs_after(crate::lock_order::LockRank::Connect);
                 while let Ok(job) = rx.recv() {
                     job();
                 }
@@ -108,7 +114,7 @@ pub(crate) fn queue_off_pool(f: impl FnOnce() + Send + 'static) {
 /// again. Dropping the awaiter does not cancel `f`. Script verify stays on
 /// the caller via `run_cpu`, outside `f`.
 pub async fn off_pool<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    reject_off_pool_reentry();
+    reject_off_pool_deadlock();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let job = Box::new(move || {
         // The flag lives on this thread. The next job sets it again, and

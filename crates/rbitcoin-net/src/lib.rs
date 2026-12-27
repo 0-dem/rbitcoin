@@ -27,6 +27,8 @@ pub mod fee_history_file;
 #[doc(hidden)]
 pub mod fee_look;
 #[doc(hidden)]
+pub mod held_bodies;
+#[doc(hidden)]
 pub mod i2p_sam;
 #[doc(hidden)]
 pub mod inv_bucket;
@@ -35,6 +37,7 @@ mod joined_read;
 pub mod json_cpu;
 #[doc(hidden)]
 pub mod listen;
+pub mod lock_order;
 #[doc(hidden)]
 pub mod mempool_reply;
 #[doc(hidden)]

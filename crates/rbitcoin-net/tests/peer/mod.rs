@@ -12270,7 +12270,8 @@ fn a_reorg_inside_a_compact_filter_request_mixes_no_chains() {
             let old = hub.tip_hash().unwrap();
             let h2 = Arc::clone(&hub);
             after_next_height_of_hash_hit(move |_| {
-                h2.disconnect_to(tip_h - 1).unwrap();
+                h2.disconnect_to(&h2.connect_lock.lock(), tip_h - 1)
+                    .unwrap();
                 h2.mine(1, ScriptBuf::from_bytes(vec![spk]), vec![])
                     .unwrap();
             });

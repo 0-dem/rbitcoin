@@ -155,7 +155,7 @@ fn assert_path_split_and_gate() {
             vec![0],
             "the foreign genesis split has left the path"
         );
-        let shared = std::sync::Mutex::new(st);
+        let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
         rbitcoin_ibd::ibd::settle_off_path_for_test(&shared, &hub);
         assert!(
             shared.lock().unwrap_or_else(|e| e.into_inner()).slots[0]
@@ -175,7 +175,7 @@ fn assert_path_split_and_gate() {
         st.header_walk.origin = true;
         st.header_walk.tip.hash = Some(second.block_hash());
         st.header_walk.tip.height = 2;
-        let shared = std::sync::Mutex::new(st);
+        let shared = rbitcoin_ibd::ibd::state::ibd_shared(st);
         let _ = rbitcoin_ibd::ibd::reorg::consider_disconnected_heavier(&shared, &hub);
         assert_eq!(
             hub.tip_height(),

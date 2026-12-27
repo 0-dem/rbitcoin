@@ -2,6 +2,7 @@
 //!
 //! See `docs/architecture.md` (most-work chain selection). Orchestration-thread only.
 
+use super::state::IbdShared;
 use bitcoin::hashes::Hash;
 use bitcoin::{Block, BlockHash, CompactTarget, Target};
 use rbitcoin_log::{info, warn};
@@ -10,6 +11,7 @@ use rbitcoin_net::error::NetError;
 use rbitcoin_net::most_work::{saturating_add_work, sum_work, work_better, InvalidHashSet};
 use rbitcoin_primitives::{Fk, Height};
 use std::collections::{HashMap, HashSet};
+#[cfg(all(debug_assertions, feature = "testutil"))]
 use std::sync::Mutex;
 
 /// Whether a confirm reject string is the soft BadPrev class.
@@ -406,10 +408,7 @@ pub fn heavier_fork_candidates(
 /// lock, then the rewind runs with the lock down. One exclusion covers the
 /// select, the disconnect, and the commit. The commit is skipped when the
 /// tip is no longer the block the prepare disconnected to.
-pub fn consider_disconnected_heavier(
-    shared: &Mutex<super::state::IbdWorkState>,
-    hub: &ChainHub,
-) -> Result<bool, NetError> {
+pub fn consider_disconnected_heavier(shared: &IbdShared, hub: &ChainHub) -> Result<bool, NetError> {
     let (cands, invalid) = {
         let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
         heavier_fork_candidates(&mut st, hub)?
@@ -991,7 +990,7 @@ pub fn arm_after_header_rewind_prepare_for_test(hook: Option<fn()>) {
 /// and plants from the LCA. No candidates is no gate and no chain-work read.
 #[doc(hidden)]
 pub fn apply_off_lock_rewind(
-    shared: &Mutex<super::state::IbdWorkState>,
+    shared: &IbdShared,
     hub: &ChainHub,
     cands: &[BlockHash],
     invalid: &HashSet<[u8; 32]>,
@@ -1062,10 +1061,7 @@ fn path_refused_at_commit(st: &super::state::IbdWorkState, path: &[BlockHash]) -
 /// the path's header fks in `header_fks`. Deferred candidates are ranked
 /// with the explore and competing ones, so this pass cannot commit a fork
 /// lighter than one still waiting for the coordinator.
-pub fn rewind_off_coord_lock(
-    shared: &Mutex<super::state::IbdWorkState>,
-    hub: &ChainHub,
-) -> Result<bool, NetError> {
+pub fn rewind_off_coord_lock(shared: &IbdShared, hub: &ChainHub) -> Result<bool, NetError> {
     let (cands, invalid) = {
         let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
         let mut cands = rewind_candidate_hashes(&st, hub)?;
