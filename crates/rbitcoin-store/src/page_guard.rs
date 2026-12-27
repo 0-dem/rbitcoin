@@ -195,8 +195,13 @@ pub fn hold_marks() -> MutexGuard<'static, ()> {
 /// Restore copies each image verbatim and does not check its kind. Pre-images
 /// make a backward mark (a crash rolls back); finished pages make a forward
 /// mark (a crash completes the write). The caller picks and documents it.
+///
+/// The mark is returned, and [`clear_page_guard_files`] takes it back.
 #[doc(hidden)]
-pub fn arm_page_guard_group(path: &Path, pages: &[(&str, u64, &[u8])]) -> Result<(), StoreError> {
+pub fn arm_page_guard_group(
+    path: &Path,
+    pages: &[(&str, u64, &[u8])],
+) -> Result<Armed, StoreError> {
     ensure_mark_parent(path)?;
     if pages.is_empty() {
         return Err(StoreError::Corrupt("page guard arm is empty"));
@@ -236,7 +241,27 @@ pub fn arm_page_guard_group(path: &Path, pages: &[(&str, u64, &[u8])]) -> Result
     // directory sync. A failed sync then leaves the check matching the mark.
     write_file_synced_tmp_rename(path, &buf)?;
     remember_group(path, pages, &leftover);
-    sync_arm_dir(mark_parent(path)?)
+    sync_arm_dir(mark_parent(path)?)?;
+    Ok(Armed {
+        mark: path.to_path_buf(),
+    })
+}
+
+/// A synced page mark that this process published. An overwrite of the pages
+/// it images takes it.
+#[derive(Debug)]
+pub struct Armed {
+    mark: PathBuf,
+}
+
+impl Armed {
+    /// A mark a test left on disk, to clear it or to clear it again.
+    #[cfg(feature = "testutil")]
+    pub fn left_at(mark: &Path) -> Self {
+        Self {
+            mark: mark.to_path_buf(),
+        }
+    }
 }
 
 /// Copies every named image onto its file under `dir`. Does not read live bytes.
@@ -295,17 +320,17 @@ fn replay_page_guard_group(mark: &Path, dir: &Path) -> Result<Option<Vec<PathBuf
     Ok(Some(opened.into_iter().map(|(_, _, path)| path).collect()))
 }
 
-/// Syncs `data`, then removes `path` and syncs its directory.
+/// Syncs `data`, then removes the mark and syncs its directory.
 ///
-/// A path that is already gone is `Ok` after the sync. A mark with no
+/// A mark that is already gone is `Ok` after the sync. A mark with no
 /// directory is an error, so a relative name cannot skip that sync.
 #[doc(hidden)]
 pub fn clear_page_guard(
-    path: &Path,
+    armed: Armed,
     data: &File,
     data_path: &Path,
 ) -> Result<MarkCleared, StoreError> {
-    clear_page_guard_files(path, &[(data, data_path)])
+    clear_page_guard_files(armed, &[(data, data_path)])
 }
 
 /// Syncs every live file, then drops those files' images.
@@ -314,9 +339,10 @@ pub fn clear_page_guard(
 /// away only when nothing remains.
 #[doc(hidden)]
 pub fn clear_page_guard_files(
-    path: &Path,
+    armed: Armed,
     files: &[(&File, &Path)],
 ) -> Result<MarkCleared, StoreError> {
+    let path = armed.mark.as_path();
     mark_parent(path)?;
     let live = files
         .iter()
@@ -412,17 +438,17 @@ pub(crate) fn clear_store_flag(dir: &Path, mark: &str) -> Result<(), StoreError>
     remove_mark(&dir.join(mark), &[]).map(drop)
 }
 
-/// Arm a store group mark. Empty is a no-op.
+/// Arm a store group mark. With no pages there is no mark to return.
 #[doc(hidden)]
 pub fn arm_store_group(
     dir: &Path,
     mark: &str,
     pages: &[(&str, u64, &[u8])],
-) -> Result<(), StoreError> {
+) -> Result<Option<Armed>, StoreError> {
     if pages.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    arm_page_guard_group(&dir.join(mark), pages)
+    arm_page_guard_group(&dir.join(mark), pages).map(Some)
 }
 
 /// Whether `guard/` under `dir` holds a published `sh-*` mark. Builds before
@@ -504,6 +530,8 @@ pub fn clear_sh_marks(dir: &Path) -> Result<(), StoreError> {
 }
 
 /// Sync every live file, then drop those files' relative names from `mark`.
+/// It takes the path and not the [`Armed`], so only tests may call it.
+#[cfg(feature = "testutil")]
 #[doc(hidden)]
 pub fn clear_page_guard_rel(
     mark: &Path,

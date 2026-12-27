@@ -8,6 +8,7 @@ use rbitcoin_query::connect::ConfirmPrepared;
 use rbitcoin_query::testutil::FixtureChain;
 use rbitcoin_query::Query;
 use rbitcoin_query::*;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::TxStatRow;
 use rbitcoin_store::{script_hash, HeaderRecord, InputRecord, OutputRecord, StoreError, TxRecord};
 

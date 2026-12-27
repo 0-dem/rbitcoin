@@ -312,9 +312,9 @@ impl BlockFilterTable {
                 body_len,
                 end
             );
-            seg.idx.set_logical_len(idx_len)?;
+            seg.idx.cut_to(idx_len)?;
             seg.idx.flush()?;
-            seg.body.set_logical_len(end)?;
+            seg.body.cut_to(end)?;
             seg.body.flush()?;
         }
         seg.n_slots = keep;
@@ -505,7 +505,7 @@ impl BlockFilterTable {
         }
         inner.segs[si]
             .body
-            .write_at_pwrite(u64::from(row.off), filter)?;
+            .write_checked(u64::from(row.off), filter)?;
         inner.segs[si].body.flush()?;
         Ok(true)
     }

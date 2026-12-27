@@ -249,11 +249,11 @@ impl OvfSlot {
 /// 16-aligned offsets, so each sits inside one 512-byte sector. A tear
 /// leaves every cell or slot old or new, and an unstamped cell reads as the
 /// fallback (crash-recovery.md, the sector rule). No mark.
-fn stamp(file: &TableFile, start: u64, bytes: &[u8]) -> Result<(), StoreError> {
+fn stamp(file: &TableFile, start: u64, bytes: &[u8], cell: u64) -> Result<(), StoreError> {
     if bytes.is_empty() {
         return Ok(());
     }
-    file.write_at_pwrite(start, bytes)?;
+    file.write_cells(start, bytes, cell)?;
     file.sync_data_only().map(drop)
 }
 
@@ -273,13 +273,13 @@ impl TxStat {
     pub fn create(dir: &Path) -> Result<Self, StoreError> {
         let body = TableFile::create(Self::body_path(dir), TableKind::TxStat)?;
         let pad = vec![0u8; (TXSTAT_BODY_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
-        body.write_at_pwrite(FILE_HEADER_LEN as u64, &pad)?;
+        body.write_unnamed(FILE_HEADER_LEN as u64, &pad)?;
         let ovf = TableFile::create(Self::ovf_path(dir), TableKind::TxStatOvf)?;
         ovf.set_grow_policy(GrowPolicy::Tight1MiB);
         let blk = TableFile::create(Self::blk_path(dir), TableKind::TxStatBlk)?;
         blk.set_grow_policy(GrowPolicy::Tight1MiB);
         let bpad = vec![0u8; (BLK_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
-        blk.write_at_pwrite(FILE_HEADER_LEN as u64, &bpad)?;
+        blk.write_unnamed(FILE_HEADER_LEN as u64, &bpad)?;
         Ok(Self {
             body,
             ovf,
@@ -310,7 +310,7 @@ impl TxStat {
         } else {
             let b = TableFile::create(&body_path, TableKind::TxStat)?;
             let pad = vec![0u8; (TXSTAT_BODY_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
-            b.write_at_pwrite(FILE_HEADER_LEN as u64, &pad)?;
+            b.write_unnamed(FILE_HEADER_LEN as u64, &pad)?;
             b
         };
         let len = body.logical_len();
@@ -338,7 +338,7 @@ impl TxStat {
             let f = TableFile::create(&blk_path, TableKind::TxStatBlk)?;
             f.set_grow_policy(GrowPolicy::Tight1MiB);
             let bpad = vec![0u8; (BLK_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
-            f.write_at_pwrite(FILE_HEADER_LEN as u64, &bpad)?;
+            f.write_unnamed(FILE_HEADER_LEN as u64, &bpad)?;
             f
         };
         Ok(Self {
@@ -377,7 +377,7 @@ impl TxStat {
             return Ok(());
         }
         let new_len = TXSTAT_BODY_HEADER + new_count * TXSTAT_ENTRY_LEN;
-        self.body.set_logical_len(new_len)?;
+        self.body.cut_to(new_len)?;
         self.count.store(new_count, Ordering::Release);
         Ok(())
     }
@@ -391,7 +391,7 @@ impl TxStat {
             return self.truncate_to_count(new_count);
         }
         let new_len = TXSTAT_BODY_HEADER + new_count * TXSTAT_ENTRY_LEN;
-        self.body.set_logical_len(new_len)?;
+        self.body.publish_len_unsynced(new_len)?;
         self.count.store(new_count, Ordering::Release);
         Ok(())
     }
@@ -500,7 +500,7 @@ impl TxStat {
             }
         }
         // Append-only: under the sector rule committed bytes land unchanged.
-        self.body.write_at_pwrite(start, &blob)?;
+        self.body.append(start, &blob)?;
         let new = base_count + rows.len() as u64;
         self.count.store(new, Ordering::Release);
         Ok(tails)
@@ -517,7 +517,7 @@ impl TxStat {
             return Err(StoreError::Corrupt("txstat overflow needs header blob"));
         }
         let off = Self::entry_offset(id)?;
-        stamp(&self.body, off, &cell)?;
+        stamp(&self.body, off, &cell, TXSTAT_ENTRY_LEN)?;
         Ok(())
     }
 
@@ -549,7 +549,7 @@ impl TxStat {
                 tails.push((idx, t));
             }
         }
-        stamp(&self.body, start, &blob)?;
+        stamp(&self.body, start, &blob, TXSTAT_ENTRY_LEN)?;
         let raw = encode_ovf_blob(&tails)?;
         self.put_header_blob(header_fk, &raw)
     }
@@ -596,7 +596,7 @@ impl TxStat {
         let blobs = blobs.sync()?;
         for (hfk, slot) in slots {
             self.blk
-                .write_at_pwrite(Self::slot_offset(hfk), &slot.naming(&blobs))?;
+                .write_cells(Self::slot_offset(hfk), &slot.naming(&blobs), BLK_SLOT)?;
         }
         Ok(())
     }
@@ -612,7 +612,7 @@ impl TxStat {
             // names go first, as in `flush`.
             slot.naming(&blobs.sync()?)
         };
-        stamp(&self.blk, Self::slot_offset(hfk), &slot)?;
+        stamp(&self.blk, Self::slot_offset(hfk), &slot, BLK_SLOT)?;
         Ok(())
     }
 
@@ -628,7 +628,7 @@ impl TxStat {
     ) -> Result<OvfSlot, StoreError> {
         let _append = self.ovf_append.lock().unwrap_or_else(|e| e.into_inner());
         let at = FILE_HEADER_LEN as u64 + self.ovf.data_len();
-        batch.write(at, blob)?;
+        batch.append_published(at, blob)?;
         let len = u32::try_from(blob.len()).map_err(|_| StoreError::Corrupt("txstat ovf len"))?;
         let n = decode_ovf_blob(blob)?.len() as u32;
         let mut slot = [0u8; 16];

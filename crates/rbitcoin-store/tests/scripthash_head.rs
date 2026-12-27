@@ -1,10 +1,12 @@
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::file::FILE_HEADER_LEN;
 use rbitcoin_store::open_address::{MAX_LOAD_DEN, MAX_LOAD_NUM};
 use rbitcoin_store::scripthash_head::*;
 use rbitcoin_store::scripthash_layout::{ShHeadValue, SH_HEAD_SLOT_SIZE};
 use rbitcoin_store::scripthash_mphf::MIX_FOOTER_LEN;
+use rbitcoin_store::testutil::sh_marked;
 use std::time::Instant;
 
 /// The ingest head reserves exactly its slot table plus the trailing SHMX footer.
@@ -63,7 +65,7 @@ fn head_insert_get_clear() {
     let mut key = [0u8; 32];
     key[0] = 7;
     let val = ShHeadValue::inline_one(Fk(42));
-    h.insert(&key, &val).unwrap();
+    h.insert(&sh_marked(), &key, &val).unwrap();
     assert_eq!(h.get(&key).unwrap().unwrap(), val);
     assert!(h.clear_key(&key).unwrap());
     assert!(h.get(&key).unwrap().is_none());
@@ -96,7 +98,8 @@ fn open_large_without_occ_skips_scan_not_empty() {
     assert!(h.is_known_empty());
     let mut key = [0u8; 32];
     key[0] = 0xab;
-    h.insert(&key, &ShHeadValue::inline_one(Fk(1))).unwrap();
+    h.insert(&sh_marked(), &key, &ShHeadValue::inline_one(Fk(1)))
+        .unwrap();
     assert_eq!(h.occupied(), 1);
     drop(h);
     // Drop sidecar only — reopen must not scan body and must not claim empty.
@@ -144,7 +147,8 @@ fn zero_occ_sidecar_does_not_bulk_fill_over_live_slots() {
     let mut key_a = [0u8; 32];
     key_a[0] = 0x11;
     let val_a = ShHeadValue::inline_one(Fk(7));
-    h.insert_many(&[(key_a, val_a.clone())]).unwrap();
+    h.insert_many(&sh_marked(), &[(key_a, val_a.clone())])
+        .unwrap();
     assert_eq!(h.get(&key_a).unwrap().unwrap(), val_a);
     drop(h);
     store_occ_sidecar(&path, 0).unwrap();
@@ -157,7 +161,8 @@ fn zero_occ_sidecar_does_not_bulk_fill_over_live_slots() {
     let mut key_b = [0u8; 32];
     key_b[0] = 0x22;
     let val_b = ShHeadValue::inline_one(Fk(9));
-    h.insert_many(&[(key_b, val_b.clone())]).unwrap();
+    h.insert_many(&sh_marked(), &[(key_b, val_b.clone())])
+        .unwrap();
     assert_eq!(
         h.get(&key_a).unwrap().map(|v| v.inline_fks()),
         Some(vec![Fk(7)]),
@@ -220,7 +225,7 @@ fn insert_many_returns_sidecar_rename_error() {
     std::fs::create_dir(&occ).unwrap();
     let mut key = [0u8; 32];
     key[0] = 1;
-    let err = h.insert_many(&[(key, ShHeadValue::inline_one(Fk(1)))]);
+    let err = h.insert_many(&sh_marked(), &[(key, ShHeadValue::inline_one(Fk(1)))]);
     assert!(err.is_err(), "a sidecar rename error must fail insert_many");
     drop(h);
     let _ = std::fs::remove_file(&path);
@@ -238,17 +243,17 @@ fn scripthash_head_insert_many_full_without_rehash() {
     ));
     let _ = std::fs::remove_file(&path);
     let h = ScriptHashHead::create_with_slots(&path, 8).unwrap();
-    h.insert_many(&[]).unwrap();
+    h.insert_many(&sh_marked(), &[]).unwrap();
     let mut k0 = [0u8; 32];
     k0[0] = 1;
-    h.insert(&k0, &ShHeadValue::Empty).unwrap();
+    h.insert(&sh_marked(), &k0, &ShHeadValue::Empty).unwrap();
     assert!(!h.clear_key(&k0).unwrap());
 
     let mut n = 0u64;
     loop {
         let mut key = [0u8; 32];
         key[0..8].copy_from_slice(&n.to_le_bytes());
-        match h.insert(&key, &ShHeadValue::inline_one(Fk(n + 1))) {
+        match h.insert(&sh_marked(), &key, &ShHeadValue::inline_one(Fk(n + 1))) {
             Ok(()) => n += 1,
             Err(StoreError::Corrupt(SH_HEAD_FULL)) => break,
             Err(e) => panic!("unexpected {e}"),
@@ -307,10 +312,13 @@ fn sh_head_one_key_roundtrip() {
     let h = ScriptHashHead::create_with_slots(&path, 64).unwrap();
     let mut key = [0u8; 32];
     key[0] = 3;
-    h.insert_many(&[
-        (key, ShHeadValue::inline_one(Fk(19))),
-        (key, ShHeadValue::inline_one(Fk(20))),
-    ])
+    h.insert_many(
+        &sh_marked(),
+        &[
+            (key, ShHeadValue::inline_one(Fk(19))),
+            (key, ShHeadValue::inline_one(Fk(20))),
+        ],
+    )
     .unwrap();
     assert_eq!(
         h.get(&key).unwrap().unwrap(),
@@ -411,12 +419,15 @@ fn torn_chunk_restores_from_ahead_image() {
             .enumerate()
             .map(|(i, k)| (*k, ShHeadValue::inline_one(Fk(i as u64 + 1))))
             .collect();
-        h.insert_many(&batch).unwrap();
+        h.insert_many(&sh_marked(), &batch).unwrap();
         h.flush().unwrap();
         fail_next_scripthash_head_flush_after_ahead(&path);
         assert!(
-            h.insert_many(&[(keys[100], ShHeadValue::inline_one(Fk(101)))])
-                .is_err(),
+            h.insert_many(
+                &sh_marked(),
+                &[(keys[100], ShHeadValue::inline_one(Fk(101)))]
+            )
+            .is_err(),
             "the failpoint must stop before the chunk pwrite"
         );
         // Zero the pages of the landing slot (which may wrap into the other chunk),
@@ -458,24 +469,30 @@ fn leftover_ahead_pages_survive_a_later_write() {
         let c = key_in_chunk(&h, 6, slots, &[a, b]);
         let a2 = key_in_chunk(&h, 0, slots, &[a, b, c]);
         let b2 = key_in_chunk(&h, 3, slots, &[a, b, c, a2]);
-        h.insert_many(&[
-            (a, ShHeadValue::inline_one(Fk(1))),
-            (b, ShHeadValue::inline_one(Fk(2))),
-        ])
+        h.insert_many(
+            &sh_marked(),
+            &[
+                (a, ShHeadValue::inline_one(Fk(1))),
+                (b, ShHeadValue::inline_one(Fk(2))),
+            ],
+        )
         .unwrap();
         h.flush().unwrap();
         fail_next_scripthash_head_flush_on_second_write(&path);
         assert!(
-            h.insert_many(&[
-                (a2, ShHeadValue::inline_one(Fk(3))),
-                (b2, ShHeadValue::inline_one(Fk(4))),
-            ])
+            h.insert_many(
+                &sh_marked(),
+                &[
+                    (a2, ShHeadValue::inline_one(Fk(3))),
+                    (b2, ShHeadValue::inline_one(Fk(4))),
+                ]
+            )
             .is_err(),
             "the failpoint must stop after the second chunk pwrite"
         );
         fail_next_scripthash_head_flush_after_ahead(&path);
         assert!(
-            h.insert_many(&[(c, ShHeadValue::inline_one(Fk(5)))])
+            h.insert_many(&sh_marked(), &[(c, ShHeadValue::inline_one(Fk(5)))])
                 .is_err(),
             "the later write must replace the sidecar"
         );
@@ -545,14 +562,14 @@ fn cache_eviction_leaves_one_wave_in_the_ahead_image() {
             .map(|(i, key)| (*key, ShHeadValue::inline_one(Fk(i as u64 + 1))))
             .collect();
         let seed = key_in_chunk(&h, CHUNK_CACHE_MAX as u64 + 2, slots, &keys);
-        h.insert_many(&[(seed, ShHeadValue::inline_one(Fk(1)))])
+        h.insert_many(&sh_marked(), &[(seed, ShHeadValue::inline_one(Fk(1)))])
             .unwrap();
         h.flush().unwrap();
         let handle = h.file.io_handle();
         let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(handle);
         rbitcoin_store::io_handle::arm_fail_sync(handle, 1);
         assert!(
-            h.insert_many(&batch).is_err(),
+            h.insert_many(&sh_marked(), &batch).is_err(),
             "the armed sync must fail the wave barrier"
         );
     }
@@ -614,7 +631,8 @@ fn bulk_fill_writes_each_run_of_adjacent_slots_once() {
         "the fixture has no adjacent slots"
     );
     arm_write_trace();
-    h.bulk_fill_empty(&entries).unwrap();
+    h.bulk_fill_empty(&rbitcoin_store::testutil::sh_marked(), &entries)
+        .unwrap();
     let mut slot_writes: Vec<(u64, u64)> = take_write_trace()
         .into_iter()
         .filter_map(|w| match w {
@@ -662,8 +680,8 @@ fn value_word_offset_and_clear_wrap_from_last_slot() {
     let b = key_at_slot(&h, last, slots, &[a]);
     let va = ShHeadValue::inline_one(Fk(11));
     let vb = ShHeadValue::inline_one(Fk(22));
-    h.insert(&a, &va).unwrap();
-    h.insert(&b, &vb).unwrap();
+    h.insert(&sh_marked(), &a, &va).unwrap();
+    h.insert(&sh_marked(), &b, &vb).unwrap();
     let off_a = h.value_word_offset(&a).unwrap().unwrap();
     let off_b = h.value_word_offset(&b).unwrap().unwrap();
     assert_ne!(
@@ -688,8 +706,12 @@ fn scan_occupied_walks_the_second_1024_slot_chunk() {
         keys.push(key_in_chunk(&h, chunk, slots, &[]));
     }
     for (i, key) in keys.iter().enumerate() {
-        h.insert(key, &ShHeadValue::inline_one(Fk(i as u64 + 1)))
-            .unwrap();
+        h.insert(
+            &sh_marked(),
+            key,
+            &ShHeadValue::inline_one(Fk(i as u64 + 1)),
+        )
+        .unwrap();
     }
     assert_eq!(scan_occupied(&h.file, slots).unwrap(), 2);
     let mut seen = 0u64;
@@ -711,7 +733,7 @@ fn for_each_occupied_sees_only_the_second_scan_window() {
     let h = ScriptHashHead::create_with_slots(&path, slots).unwrap();
     let key = key_in_chunk(&h, 8, slots, &[]);
     let val = ShHeadValue::inline_one(Fk(9));
-    h.insert(&key, &val).unwrap();
+    h.insert(&sh_marked(), &key, &val).unwrap();
     let mut seen = Vec::new();
     h.for_each_occupied(|full, got| {
         seen.push((full, got));
@@ -731,7 +753,8 @@ fn scan_occupied_remainder_stops_at_the_last_slot() {
     let path = dir.path.join("head");
     let h = ScriptHashHead::create_with_slots(&path, 2048).unwrap();
     let key = key_in_chunk(&h, 0, 2048, &[]);
-    h.insert(&key, &ShHeadValue::inline_one(Fk(1))).unwrap();
+    h.insert(&sh_marked(), &key, &ShHeadValue::inline_one(Fk(1)))
+        .unwrap();
     let keep = FILE_HEADER_LEN as u64 + 1025 * SH_HEAD_SLOT_SIZE as u64;
     h.file.set_logical_len(keep).unwrap();
     assert_eq!(scan_occupied(&h.file, 1025).unwrap(), 1);
@@ -834,7 +857,7 @@ fn keyed_slots_vary_across_heads_and_legacy_footerless_soft_opens() {
     assert_eq!(legacy.hash_slot_of(&key, slots), slot);
     assert_eq!(legacy.get(&full).unwrap(), Some(val));
     let updated = ShHeadValue::inline_one(Fk(88));
-    legacy.insert(&full, &updated).unwrap();
+    legacy.insert(&sh_marked(), &full, &updated).unwrap();
     assert_eq!(legacy.get(&full).unwrap(), Some(updated));
     assert!(legacy.clear_key(&full).unwrap());
     assert!(legacy.get(&full).unwrap().is_none());

@@ -197,7 +197,7 @@ impl CreateLoc {
             return Ok(());
         }
         let loc_end = FILE_HEADER_LEN as u64 + new_count * SLOT;
-        self.loc.set_logical_len(loc_end)?;
+        self.loc.cut_to(loc_end)?;
         self.checkpoints
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -219,10 +219,10 @@ impl CreateLoc {
             .count();
         let ovf_end = FILE_HEADER_LEN as u64 + kept as u64 * CREATE_OVF_SLOT;
         if self.off.logical_len() != off_end {
-            self.off.set_logical_len(off_end)?;
+            self.off.cut_to(off_end)?;
         }
         if self.ovf.logical_len() != ovf_end {
-            self.ovf.set_logical_len(ovf_end)?;
+            self.ovf.cut_to(ovf_end)?;
         }
         self.ovf_rows
             .write()

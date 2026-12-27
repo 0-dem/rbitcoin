@@ -453,8 +453,8 @@ impl HeaderTable {
         let new_len = FILE_HEADER_LEN as u64 + n * HEADER_RECORD_LEN as u64;
         // `header.body.grow` is not the live file. The live body stays as it
         // is until the synced temp file is renamed over it, so no mark.
-        dst.write_at(FILE_HEADER_LEN as u64, &blob)?;
-        dst.set_logical_len(new_len)?;
+        dst.write_unnamed(FILE_HEADER_LEN as u64, &blob)?;
+        dst.publish_len_unsynced(new_len)?;
         dst.flush()?;
         drop(dst);
         drop(src);

@@ -1,6 +1,6 @@
 //! Writes that one data sync has to cover.
 
-use super::{StoreError, Synced, TableFile};
+use super::{CrashMark, StoreError, Synced, TableFile};
 
 /// Writes to one file that [`Self::sync`] makes durable.
 ///
@@ -74,9 +74,43 @@ impl<'f> WriteBatch<'f> {
         Ok(())
     }
 
-    /// [`TableFile::write_at`], which publishes its own length.
-    pub fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), StoreError> {
-        self.file.write_at(at, bytes)?;
+    /// [`TableFile::overwrite`]. This and the writes below publish their own
+    /// length.
+    pub fn overwrite(
+        &mut self,
+        mark: &impl CrashMark,
+        at: u64,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        self.file.overwrite(mark, at, bytes)?;
+        self.reach(at, bytes);
+        Ok(())
+    }
+
+    /// [`TableFile::append`].
+    pub fn append_published(&mut self, at: u64, bytes: &[u8]) -> Result<(), StoreError> {
+        self.file.append(at, bytes)?;
+        self.reach(at, bytes);
+        Ok(())
+    }
+
+    /// [`TableFile::write_unnamed`].
+    pub fn write_unnamed(&mut self, at: u64, bytes: &[u8]) -> Result<(), StoreError> {
+        self.file.write_unnamed(at, bytes)?;
+        self.reach(at, bytes);
+        Ok(())
+    }
+
+    /// [`TableFile::write_sector`].
+    pub fn write_sector(&mut self, at: u64, bytes: &[u8]) -> Result<(), StoreError> {
+        self.file.write_sector(at, bytes)?;
+        self.reach(at, bytes);
+        Ok(())
+    }
+
+    /// [`TableFile::write_replayed`].
+    pub fn write_replayed(&mut self, at: u64, bytes: &[u8]) -> Result<(), StoreError> {
+        self.file.write_replayed(at, bytes)?;
         self.reach(at, bytes);
         Ok(())
     }

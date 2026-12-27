@@ -8,6 +8,7 @@ use bitcoin::{Amount, Block, BlockHash, Transaction, TxOut, Txid};
 use rbitcoin_consensus::{ChainParams, ConsensusError, Milestone};
 use rbitcoin_primitives::Height;
 use rbitcoin_query::{accept_and_connect_block, ConfirmError, Query};
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::spent_abs;
 
 use super::{mine, spend_one};
@@ -955,6 +956,7 @@ fn replay_keeps_a_full_open_directory_in_delta() {
     let last_page = 1 + (cap - 1) / 512;
     let end = (last_page + 1) * 4096;
     let count = q.store().txs.spent.count();
+    q.store().txs.spent.body.set_logical_len(end).unwrap();
     q.store().txs.spent.truncate_body_to(count, end).unwrap();
     let mut batch = Vec::with_capacity(512);
     for n in 0..cap {
@@ -1297,6 +1299,7 @@ fn checkpoint_folds_old_delta_segments_into_spent_body() {
     let pages = 8u64;
     let end = (pages + 1) * 4096;
     let count = store.txs.spent.count();
+    store.txs.spent.body.set_logical_len(end).unwrap();
     store.txs.spent.truncate_body_to(count, end).unwrap();
     let mut batch = Vec::with_capacity(512);
     for page in 1..=pages {

@@ -1,5 +1,6 @@
 use crate::testutil::tmp;
 use rbitcoin_primitives::{Fk, Height};
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::header_table::block_header_hash;
 use rbitcoin_store::header_table::HeaderRecord;
 use rbitcoin_store::integrity::*;

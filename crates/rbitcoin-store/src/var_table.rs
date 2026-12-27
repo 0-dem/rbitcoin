@@ -163,7 +163,7 @@ impl VarTable {
 
     /// Body-only truncate (`spent` has no idx).
     pub fn truncate_body_to(&self, new_count: u64, new_end: u64) -> Result<(), StoreError> {
-        self.body.set_logical_len(new_end)?;
+        self.body.cut_to(new_end)?;
         self.publish_begin();
         self.published_body_end.store(new_end, Ordering::Relaxed);
         self.count.store(new_count, Ordering::Relaxed);
@@ -296,10 +296,13 @@ impl VarTable {
         self.write_body_blob_bulk(abs_offset, data)
     }
 
-    /// Slot patch via `pwrite`. The published end grows only, so this does not
-    /// rewrite a longer file-header mark and does not store neighbor bytes.
-    pub fn write_body_pwrite(&self, abs_offset: u64, data: &[u8]) -> Result<(), StoreError> {
-        self.body.write_at_pwrite(abs_offset, data)
+    /// Slot patch of a fold. Open writes it again from the synced fold image,
+    /// or, for a first fold over zeros, nothing reads it before the fold
+    /// commits. The
+    /// published end grows only, so this does not rewrite a longer
+    /// file-header mark and does not store neighbor bytes.
+    pub fn write_body_replayed(&self, abs_offset: u64, data: &[u8]) -> Result<(), StoreError> {
+        self.body.write_replayed(abs_offset, data)
     }
 
     /// Class A body payload write via bulk `WriteOp`. Falls back to plain pwrite
@@ -324,10 +327,10 @@ impl VarTable {
             ops[0].result >= 0 && (ops[0].result as usize) == body_blob.len()
         };
         if !wrote {
-            return self.body.write_at_pwrite(start, body_blob);
+            return self.body.append(start, body_blob);
         }
         self.body
-            .set_logical_len(end.max(self.body.logical_len()))?;
+            .publish_len_unsynced(end.max(self.body.logical_len()))?;
         Ok(())
     }
 }

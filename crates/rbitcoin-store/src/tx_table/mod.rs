@@ -1545,7 +1545,7 @@ impl crate::spend_delta::SpentBody for SpentFold<'_> {
     }
 
     fn write(&mut self, abs: u64, bytes: &[u8]) -> Result<(), StoreError> {
-        self.spent.write_body_pwrite(abs, bytes)
+        self.spent.write_body_replayed(abs, bytes)
     }
 
     fn sync(&mut self) -> Result<(), StoreError> {

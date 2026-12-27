@@ -1,8 +1,8 @@
 //! Class C tip/confirmation tables and Class A header→tx ranges.
 
 use crate::array_table::{
-    copy_bit_bytes, seq_odd, seq_read, ArrayTable, ClassCWrite, FlushStep,
-    STRONG_BIT_RESERVE_BYTES, STRONG_BIT_RESERVE_BYTES_TINY,
+    copy_bit_bytes, seq_odd, seq_read, ArrayTable, ClassCWrite, STRONG_BIT_RESERVE_BYTES,
+    STRONG_BIT_RESERVE_BYTES_TINY,
 };
 use crate::error::StoreError;
 use crate::file::{Landed, TableFile, FILE_HEADER_LEN};
@@ -532,12 +532,13 @@ impl StrongTxTable {
         flush_class_c_tables(&[&self.table]).map(drop)
     }
 
-    /// Same flush as [`ArrayTable::flush_dirty_between`]. The hook sees this
+    /// Same flush as `ArrayTable::flush_dirty_between`. The hook sees this
     /// table so a test can store during admit or the write.
+    #[cfg(feature = "testutil")]
     #[doc(hidden)]
     pub fn flush_observing(
         &self,
-        mut between: impl FnMut(&Self, FlushStep),
+        mut between: impl FnMut(&Self, crate::array_table::FlushStep),
     ) -> Result<(), StoreError> {
         let this = self as *const Self;
         // SAFETY: `this` is `self`, and the hook runs before this method
@@ -929,17 +930,17 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<ClassCSynce
                 .map(move |(o, i)| (*name, *o, i.as_slice()))
         })
         .collect();
-    page_guard::arm_store_group(dir, page_guard::CLASS_C_MARK, &refs)?;
+    let mark = page_guard::arm_page_guard_group(&dir.join(page_guard::CLASS_C_MARK), &refs)?;
     let mut spans = Vec::with_capacity(dirty.len());
     for (t, _, imaged) in &dirty {
-        spans.push((*t, t.persist_dirty(imaged)?));
+        spans.push((*t, t.persist_dirty(&mark, imaged)?));
         t.file.flush()?;
     }
     let files: Vec<(&File, &Path)> = dirty
         .iter()
         .map(|(t, _, _)| (&t.file.read_file, t.file.path() as &Path))
         .collect();
-    let cleared = page_guard::clear_page_guard_files(&dir.join(page_guard::CLASS_C_MARK), &files)?;
+    let cleared = page_guard::clear_page_guard_files(mark, &files)?;
     for (t, (n, gen)) in spans {
         t.publish_clean(n, gen);
     }

@@ -46,9 +46,13 @@ use std::sync::Mutex;
 
 mod batch;
 mod synced;
+mod write;
 pub use batch::{BatchSynced, WriteBatch};
 pub(crate) use synced::DirSynced;
 pub use synced::{Landed, Synced};
+pub use write::CrashMark;
+#[cfg(feature = "testutil")]
+pub use write::RawWrites;
 
 pub const FILE_HEADER_LEN: usize = 16;
 
@@ -927,7 +931,7 @@ impl TableFile {
     }
 
     /// Shrink or set logical length (must be ≥ header/trailer size). Does not zero freed bytes.
-    pub fn set_logical_len(&self, logical: u64) -> Result<(), StoreError> {
+    fn set_logical_len(&self, logical: u64) -> Result<(), StoreError> {
         self.refuse_if_poisoned()?;
         let min = if self.trailing_header {
             TRAILING_FOOTER_LEN as u64
@@ -1329,7 +1333,7 @@ impl TableFile {
     /// `page_guard` arm or those pages are the ones it names. Bytes at or past
     /// the committed end are an append. The committed end is the durable
     /// header length, not a RAM high-water.
-    pub fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), StoreError> {
+    fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), StoreError> {
         self.write_at_pwrite(offset, bytes)
     }
 
@@ -1357,7 +1361,7 @@ impl TableFile {
     /// leaves the length unchanged. A header write that fails returns an
     /// error with the RAM length already moved, as [`Self::publish_end`]
     /// does.
-    pub fn write_at_pwrite(&self, offset: u64, bytes: &[u8]) -> Result<(), StoreError> {
+    fn write_at_pwrite(&self, offset: u64, bytes: &[u8]) -> Result<(), StoreError> {
         self.write_published(self.header_len_to_persist(), offset, bytes)
     }
 

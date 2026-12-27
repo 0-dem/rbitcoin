@@ -58,7 +58,7 @@ fn a_batch_end_is_the_end_of_its_bytes() {
     assert_eq!(file.logical_len(), at);
 
     let mut mixed = file.batch();
-    mixed.write(at, &[1; 16]).unwrap();
+    mixed.write_unnamed(at, &[1; 16]).unwrap();
     mixed.append(at, &[2; 8]).unwrap();
     mixed.sync().unwrap().publish_len().unwrap();
     assert_eq!(file.logical_len(), at + 16);

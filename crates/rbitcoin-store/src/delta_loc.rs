@@ -367,7 +367,7 @@ impl DeltaLoc {
     pub fn truncate_to_zero_header_first(&self) -> Result<(), StoreError> {
         let header = FILE_HEADER_LEN as u64;
         if self.loc.logical_len() != header {
-            self.loc.set_logical_len(header)?;
+            self.loc.cut_to(header)?;
             self.loc.flush()?;
         }
         self.checkpoints
@@ -390,8 +390,7 @@ impl DeltaLoc {
         if new_count == cur {
             return Ok(());
         }
-        self.loc
-            .set_logical_len(FILE_HEADER_LEN as u64 + new_count * 2)?;
+        self.loc.cut_to(FILE_HEADER_LEN as u64 + new_count * 2)?;
         self.checkpoints
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -413,10 +412,10 @@ impl DeltaLoc {
             .count();
         let ovf_end = FILE_HEADER_LEN as u64 + kept as u64 * 12;
         if self.off.logical_len() != off_end {
-            self.off.set_logical_len(off_end)?;
+            self.off.cut_to(off_end)?;
         }
         if self.ovf.logical_len() != ovf_end {
-            self.ovf.set_logical_len(ovf_end)?;
+            self.ovf.cut_to(ovf_end)?;
         }
         self.ovf_rows
             .write()
@@ -895,7 +894,7 @@ pub fn migrate_create_ovf_v22_if_needed(path: &Path) -> Result<(), StoreError> {
     if data == 0 || wide {
         // The rows, if any, are already 16 B. Only the header is old.
         let hdr = leading_header_bytes(TableKind::DeltaLoc, ovf.logical_len());
-        ovf.write_at(0, &hdr)?;
+        ovf.write_sector(0, &hdr)?;
         ovf.flush()?;
         return Ok(());
     }

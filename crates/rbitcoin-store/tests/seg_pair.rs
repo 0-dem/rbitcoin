@@ -1,4 +1,5 @@
 use rbitcoin_primitives::TableKind;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::file::FILE_HEADER_LEN;
 use rbitcoin_store::seg_pair::SegDirs;
 use rbitcoin_store::testutil::TempDir;

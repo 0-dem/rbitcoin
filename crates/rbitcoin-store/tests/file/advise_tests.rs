@@ -1,5 +1,6 @@
 use rbitcoin_primitives::{TableKind, SCHEMA_VERSION, STORE_MAGIC};
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::file::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 

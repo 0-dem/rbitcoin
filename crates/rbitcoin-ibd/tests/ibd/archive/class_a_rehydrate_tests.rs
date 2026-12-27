@@ -9,6 +9,7 @@ use rbitcoin_ibd::ibd::confirm::ConfirmFeed;
 use rbitcoin_ibd::ibd::progress::claim_ready;
 use rbitcoin_ibd::ibd::state::IbdWorkState;
 use rbitcoin_primitives::Fk;
+use rbitcoin_store::file::RawWrites as _;
 
 use bitcoin::script::ScriptBuf;
 use bitcoin::transaction::Version as TxVersion;

@@ -1,6 +1,7 @@
 use rbitcoin_primitives::{Fk, TableKind};
 use rbitcoin_store::delta_loc::*;
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::file::{leading_header_bytes, FILE_HEADER_LEN};
 use rbitcoin_store::testutil::TempDir;
 

@@ -164,11 +164,25 @@ proof does not say how many files the step should have synced: an empty list
 is accepted, for a commit that wrote no head file of that kind. A step with no
 sync or no mark to show uses a named constructor (`head_unchanged`,
 `nothing_pending`, `no_mark`, `all_clean`). The tests and the write probe
-below still check both. `set_logical_len`, `write_at`, `write_at_pwrite` and
-`write_alloc_header_no_links` take no proof: what they write may land before
-the bytes, under a mark, `scripthash.dirty`, or the `class_a.synced` floor, or
-it names no new bytes. Two marks have no sync to show, because they name state
-read from disk: the `tip_seal` open writes after its tip walk, and the
+below still check both.
+
+An overwrite of durable bytes takes proof that a mark is set:
+`TableFile::overwrite` takes the `Armed` that `arm_page_guard_group` returns,
+or the `ShMarked` that a commit under `scripthash.dirty` is handed. Clearing a
+page mark uses up its `Armed`. A `ShMarked` borrows the scope that keeps a
+flush or a wipe from clearing `scripthash.dirty`. The proof does not say that
+the mark covers the page: the armed-page check and the write probe still do
+that. A write with no mark says why it is safe by the function it calls
+(`file/write.rs`): `write_unnamed` (nothing durable names the bytes), `append`
+(Class A, past the durable end), `write_sector` and `write_cells` (the sector
+rule), `write_replayed` (open writes them again from a synced copy),
+`write_checked` (every read checks them), `publish_len_unsynced` (open does
+not trust the length yet) and `cut_to`. The compiler does not check those
+reasons. A debug build checks the sector, the append offset and the cut. The
+plain in-place write is private to `file`.
+
+Two marks have no sync to show, because they name state read from disk: the
+`tip_seal` open writes after its tip walk, and the
 `.packed` marks open adds for shards an older build finished.
 
 **The device the rules need.** Both rules describe an SSD that does two

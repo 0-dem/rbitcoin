@@ -2,6 +2,7 @@ use crate::testutil::tmp;
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::chain::*;
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::hashhead::HeadScale;
 
 /// Growing the bit image keeps one committed prefix. Earlier bits stay.

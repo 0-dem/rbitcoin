@@ -50,7 +50,7 @@ impl TxidBody {
         let file = TableFile::create(path, TableKind::TxidBody)?;
         // Pad header region to 32 so entries start page-friendly / plan layout.
         let pad = vec![0u8; (TXID_BODY_HEADER as usize).saturating_sub(FILE_HEADER_LEN)];
-        file.write_at_pwrite(FILE_HEADER_LEN as u64, &pad)?;
+        file.write_unnamed(FILE_HEADER_LEN as u64, &pad)?;
         Ok(Self {
             file,
             count: std::sync::atomic::AtomicU64::new(0),
@@ -102,7 +102,7 @@ impl TxidBody {
             return Ok(());
         }
         let new_len = TXID_BODY_HEADER + new_count * TXID_ENTRY_LEN;
-        self.file.set_logical_len(new_len)?;
+        self.file.cut_to(new_len)?;
         self.count
             .store(new_count, std::sync::atomic::Ordering::Release);
         Ok(())
@@ -152,7 +152,7 @@ impl TxidBody {
         for t in txids {
             blob.extend_from_slice(t);
         }
-        self.file.write_at_pwrite(start, &blob)?;
+        self.file.append(start, &blob)?;
         let new = base_count + txids.len() as u64;
         self.count.store(new, std::sync::atomic::Ordering::Release);
         Ok(())

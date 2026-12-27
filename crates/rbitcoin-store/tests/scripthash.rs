@@ -1,5 +1,6 @@
 use rbitcoin_primitives::{Fk, TableKind};
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::file::{TableFile, FILE_HEADER_LEN};
 use rbitcoin_store::fuse8_filter::SealedFuse8;
 use rbitcoin_store::hashhead::HeadScale;
@@ -1053,8 +1054,11 @@ fn leftover_oa_artifacts_discarded_and_segment_ids_preserved() {
     assert_eq!(std::fs::read(&kept).unwrap(), before);
 
     // 2. Deleting the lower hole 000000 must not make the next seal reuse 000001.
-    t.ingest_insert_many(&[([0x22u8; 32], ShHeadValue::inline_one(Fk(9)))])
-        .unwrap();
+    t.ingest_insert_many(
+        &rbitcoin_store::testutil::sh_marked(),
+        &[([0x22u8; 32], ShHeadValue::inline_one(Fk(9)))],
+    )
+    .unwrap();
     t.seal_ingest().unwrap();
     assert_eq!(
         std::fs::read(&kept).unwrap(),
@@ -1548,14 +1552,20 @@ fn pack_one_shard() {
 fn ingest_absent_at_create_seal_and_empty_shard_publish() {
     let (dir1, t1) = sh_tiny();
     assert!(!ingest_path(dir1.path()).exists());
-    t1.ingest_insert_many(&[([0x22u8; 32], ShHeadValue::inline_one(Fk(9)))])
-        .unwrap();
+    t1.ingest_insert_many(
+        &rbitcoin_store::testutil::sh_marked(),
+        &[([0x22u8; 32], ShHeadValue::inline_one(Fk(9)))],
+    )
+    .unwrap();
     assert!(ingest_path(dir1.path()).exists());
     t1.seal_ingest().unwrap();
     assert!(!ingest_path(dir1.path()).exists());
     assert_eq!(t1.entries(&[0x22u8; 32]).unwrap().len(), 1);
-    t1.ingest_insert_many(&[([0x33u8; 32], ShHeadValue::inline_one(Fk(10)))])
-        .unwrap();
+    t1.ingest_insert_many(
+        &rbitcoin_store::testutil::sh_marked(),
+        &[([0x33u8; 32], ShHeadValue::inline_one(Fk(10)))],
+    )
+    .unwrap();
     assert_eq!(t1.entries(&[0x33u8; 32]).unwrap().len(), 1);
     assert!(ingest_path(dir1.path()).exists());
 
@@ -2854,8 +2864,18 @@ fn drop_overflow_covered_by_packed_main_syncs_the_head_once() {
     {
         let g = t.ingest.lock().unwrap();
         let head = g.as_ref().unwrap();
-        head.insert(&a, &ShHeadValue::inline_one(Fk(11))).unwrap();
-        head.insert(&b, &ShHeadValue::inline_one(Fk(12))).unwrap();
+        head.insert(
+            &rbitcoin_store::testutil::sh_marked(),
+            &a,
+            &ShHeadValue::inline_one(Fk(11)),
+        )
+        .unwrap();
+        head.insert(
+            &rbitcoin_store::testutil::sh_marked(),
+            &b,
+            &ShHeadValue::inline_one(Fk(12)),
+        )
+        .unwrap();
     }
     let (handle, ahead) = ingest_handle_and_ahead(&t);
     let _disarm = rbitcoin_store::io_handle::FaultGuard::handle(handle);
@@ -4872,7 +4892,8 @@ fn scripthash_ovf_compaction_and_l1_neighborhood() {
                 )
             })
             .collect();
-        t.ingest_insert_many(&ups).unwrap();
+        t.ingest_insert_many(&rbitcoin_store::testutil::sh_marked(), &ups)
+            .unwrap();
         assert!(!t.sealed_ovf.lock().unwrap().is_empty());
         assert_eq!(t.entries(&ups[0].0).unwrap().len(), 1);
         assert_eq!(t.entries(&ups[209].0).unwrap().len(), 1);

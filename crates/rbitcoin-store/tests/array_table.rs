@@ -1,6 +1,7 @@
 use rbitcoin_primitives::TableKind;
 use rbitcoin_store::array_table::*;
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::file::FILE_HEADER_LEN;
 use std::sync::atomic::Ordering;
 

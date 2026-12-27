@@ -11,6 +11,7 @@ use super::{
     ScriptHashTable, StagedSlabs, StoreError, TableFile, SH_PAGE_SIZE, SH_PAGE_SLAB_CLASS,
 };
 use crate::file::{BatchSynced, WriteBatch, FILE_HEADER_LEN};
+use crate::scripthash_dirty::ShMarked;
 use crate::scripthash_layout::ShHeadValue;
 use crate::scripthash_pages::{
     sh_page_entries_into, sh_page_extent_creates, sh_page_set_extent_creates,
@@ -133,10 +134,10 @@ impl ScriptHashTable {
                 "scripthash unlink while an empty head is still queued",
             ));
         }
-        self.dirty_write(|| {
+        self.dirty_write(|mark| {
             let mut batch = UnlinkBatch::default();
-            let changed = self.unlink_one(scripthash, create_tx_fks, &mut batch)?;
-            self.finish_unlink_batch(batch)?;
+            let changed = self.unlink_one(mark, scripthash, create_tx_fks, &mut batch)?;
+            self.finish_unlink_batch(mark, batch)?;
             // The queue was empty on entry, so this publishes only a full drop
             // this call just deferred.
             self.commit_deferred_for(scripthash)?;
@@ -159,18 +160,19 @@ impl ScriptHashTable {
                 .or_default()
                 .extend_from_slice(fks);
         }
-        self.dirty_write(|| {
+        self.dirty_write(|mark| {
             let mut batch = UnlinkBatch::default();
             for (scripthash, fks) in &merged {
-                self.unlink_one(scripthash, fks, &mut batch)?;
+                self.unlink_one(mark, scripthash, fks, &mut batch)?;
             }
-            self.finish_unlink_batch(batch)
+            self.finish_unlink_batch(mark, batch)
         })
     }
 
     #[doc(hidden)]
     pub fn unlink_one(
         &self,
+        mark: &ShMarked<'_>,
         scripthash: &[u8; 32],
         create_tx_fks: &[Fk],
         batch: &mut UnlinkBatch,
@@ -197,7 +199,7 @@ impl ScriptHashTable {
         match plan_extent_suffix(body, last_page, &remove)? {
             SuffixPlan::Absent => Ok(false),
             SuffixPlan::NotSuffix => self.unlink_by_rewrite(scripthash, home, &val, &remove, batch),
-            plan => self.apply_suffix_plan(scripthash, home, &val, plan),
+            plan => self.apply_suffix_plan(mark, scripthash, home, &val, plan),
         }
     }
 
@@ -224,7 +226,7 @@ impl ScriptHashTable {
     }
 
     /// Leave a torn last page and an empty head word. Open restores both.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "testutil"))]
     pub fn test_tear_extent_tail(&self, scripthash: &[u8; 32]) -> Result<(), StoreError> {
         let Some((val, home)) = self.locate_head(scripthash)? else {
             return Err(StoreError::Corrupt("scripthash tear: missing key"));
@@ -240,7 +242,7 @@ impl ScriptHashTable {
         let mut torn = [0u8; SH_PAGE_SIZE];
         body.read_at(last_page, &mut torn)?;
         torn[0] = 0;
-        body.write_at(last_page, &torn)?;
+        crate::file::RawWrites::write_at(body, last_page, &torn)?;
         let _ = rec;
         self.unlink_write_home(scripthash, home, &ShHeadValue::Empty)?;
         self.sync_home(home, scripthash)?;
@@ -307,16 +309,24 @@ impl ScriptHashTable {
     }
 
     #[doc(hidden)]
-    pub fn finish_unlink_batch(&self, batch: UnlinkBatch) -> Result<(), StoreError> {
+    pub fn finish_unlink_batch(
+        &self,
+        mark: &ShMarked<'_>,
+        batch: UnlinkBatch,
+    ) -> Result<(), StoreError> {
         if batch.rewrites.is_empty() {
             return Ok(());
         }
-        self.land_unlink_rewrites(&batch)
+        self.land_unlink_rewrites(mark, &batch)
     }
 
-    fn land_unlink_rewrites(&self, batch: &UnlinkBatch) -> Result<(), StoreError> {
+    fn land_unlink_rewrites(
+        &self,
+        mark: &ShMarked<'_>,
+        batch: &UnlinkBatch,
+    ) -> Result<(), StoreError> {
         let groups = self.rewrite_body_groups(batch);
-        let slabs = self.write_rewrite_groups(batch, &groups)?;
+        let slabs = self.write_rewrite_groups(mark, batch, &groups)?;
         self.stage_unlink_heads(&slabs, batch)?;
         let ingest_synced = batch
             .rewrites
@@ -347,6 +357,7 @@ impl ScriptHashTable {
 
     fn write_rewrite_groups(
         &self,
+        mark: &ShMarked<'_>,
         batch: &UnlinkBatch,
         groups: &[(usize, Vec<usize>)],
     ) -> Result<Vec<BatchSynced<'_>>, StoreError> {
@@ -363,20 +374,20 @@ impl ScriptHashTable {
                 let alloc_mu = self.alloc_for(&first.scripthash, super::KeyHome::from(first.home));
                 let alloc = alloc_mu.lock().unwrap();
                 let mut header = body.batch();
-                header.write(FILE_HEADER_LEN as u64, &super::alloc_header_bytes(&alloc))?;
+                header.write_sector(FILE_HEADER_LEN as u64, &super::alloc_header_bytes(&alloc))?;
                 drop(alloc);
                 let header = header.sync()?;
                 let mut writes = body.batch();
                 for &i in jobs {
                     batch.rewrites[i]
                         .staged
-                        .write_popped(&mut writes, &header)?;
+                        .write_popped(mark, &mut writes, &header)?;
                 }
                 writes.sync()?
             } else {
                 let mut writes = body.batch();
                 for &i in jobs {
-                    batch.rewrites[i].staged.write_fresh(&mut writes)?;
+                    batch.rewrites[i].staged.write_slabs(mark, &mut writes)?;
                 }
                 let slabs = writes.sync()?;
                 let alloc_mu = self.alloc_for(&first.scripthash, super::KeyHome::from(first.home));
@@ -530,7 +541,7 @@ impl ScriptHashTable {
         if self.pending_empty.lock().unwrap().is_empty() {
             return Ok(());
         }
-        self.dirty_write(|| self.commit_deferred_empty_heads_marked())
+        self.dirty_write(|_| self.commit_deferred_empty_heads_marked())
     }
 
     fn commit_deferred_empty_heads_marked(&self) -> Result<(), StoreError> {
@@ -683,6 +694,7 @@ impl ScriptHashTable {
 
     fn apply_suffix_plan(
         &self,
+        mark: &ShMarked<'_>,
         scripthash: &[u8; 32],
         home: LocatedHome,
         old: &ShHeadValue,
@@ -726,17 +738,33 @@ impl ScriptHashTable {
                 };
                 super::publish_bump(body, &alloc)?;
                 if boundary != old_last {
-                    self.retire_head_page(body, &mut alloc, scripthash, home, old_last, &pack)?;
+                    let page = retired_head_page(&pack)?;
+                    self.commit_tail_page(
+                        mark,
+                        body,
+                        &mut alloc,
+                        scripthash,
+                        home,
+                        TailWrite {
+                            target: old_last,
+                            bytes: &page,
+                            new_head: None,
+                            head_page: old_last,
+                            removed: 0,
+                            _extra: None,
+                        },
+                    )?;
                 }
                 let extra = match prepared.extra {
                     Some((off, bytes)) => {
                         let mut page = body.batch();
-                        page.write(off, &bytes)?;
+                        page.overwrite(mark, off, &bytes)?;
                         Some(page.sync()?)
                     }
                     None => None,
                 };
                 let heads = self.commit_tail_page(
+                    mark,
                     body,
                     &mut alloc,
                     scripthash,
@@ -768,6 +796,7 @@ impl ScriptHashTable {
     #[doc(hidden)]
     pub fn commit_tail_page(
         &self,
+        mark: &ShMarked<'_>,
         body: &TableFile,
         alloc: &mut AllocState,
         scripthash: &[u8; 32],
@@ -775,7 +804,7 @@ impl ScriptHashTable {
         write: TailWrite<'_>,
     ) -> Result<HeadsSynced, StoreError> {
         let mut tail = body.batch();
-        tail.write(write.target, write.bytes)?;
+        tail.overwrite(mark, write.target, write.bytes)?;
         let tail = tail.sync()?;
         note_readable(body, write.head_page);
         let heads = match write.new_head {
@@ -813,41 +842,6 @@ impl ScriptHashTable {
         off: u64,
     ) -> Result<(), StoreError> {
         self.free_slab(links, alloc, class, off)
-    }
-
-    /// Publish a shorter extent on the page the head already names.
-    ///
-    /// The page stays `ver=2` and empty. Readers follow the predecessor's
-    /// `next` onto it and stop, so a later rewrite of that predecessor is
-    /// not an interior-link break.
-    #[doc(hidden)]
-    pub fn retire_head_page(
-        &self,
-        body: &TableFile,
-        alloc: &mut AllocState,
-        scripthash: &[u8; 32],
-        home: LocatedHome,
-        head_page: u64,
-        pack: &BoundaryPack,
-    ) -> Result<(), StoreError> {
-        let mut page = [0u8; SH_PAGE_SIZE];
-        sh_page_pack_extent_last_fks(&mut page, &[], pack.base, pack.extent_n, 0)?;
-        sh_page_set_extent_creates(&mut page, pack.creates);
-        self.commit_tail_page(
-            body,
-            alloc,
-            scripthash,
-            home,
-            TailWrite {
-                target: head_page,
-                bytes: &page,
-                new_head: None,
-                head_page,
-                removed: 0,
-                _extra: None,
-            },
-        )
-        .map(drop)
     }
 
     /// Returns the batch that links the image page, for the header that names
@@ -1057,6 +1051,18 @@ pub struct TailWrite<'a> {
     pub removed: u64,
     /// The page `bytes` links to, when this write adds one.
     pub _extra: Option<&'a BatchSynced<'a>>,
+}
+
+/// A shorter extent for the page the head already names.
+///
+/// The page stays `ver=2` and empty. Readers follow the predecessor's
+/// `next` onto it and stop, so a later rewrite of that predecessor is
+/// not an interior-link break.
+fn retired_head_page(pack: &BoundaryPack) -> Result<[u8; SH_PAGE_SIZE], StoreError> {
+    let mut page = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut page, &[], pack.base, pack.extent_n, 0)?;
+    sh_page_set_extent_creates(&mut page, pack.creates);
+    Ok(page)
 }
 
 #[doc(hidden)]
@@ -1307,8 +1313,9 @@ pub fn page_fks(page: &[u8; SH_PAGE_SIZE]) -> Result<Vec<Fk>, StoreError> {
     Ok(out)
 }
 
-#[doc(hidden)]
-pub fn arm_undo(
+/// Current builds only recover such a record. This plants one.
+#[cfg(all(debug_assertions, feature = "testutil"))]
+fn arm_undo(
     table: &ScriptHashTable,
     body: &TableFile,
     alloc: &mut AllocState,
@@ -1325,7 +1332,7 @@ pub fn arm_undo(
     for (class, off) in gaps {
         table.free_slab(&mut writes, alloc, class, off)?;
     }
-    writes.write(image, &old_page)?;
+    crate::file::RawWrites::write_at(body, image, &old_page)?;
     // The image and the header are different blocks. Publish SHUN only after
     // the image is durable, or recovery copies an unwritten page onto the tail.
     let image_synced = writes.sync()?;
@@ -1343,7 +1350,7 @@ pub fn arm_undo(
 pub fn restore_page<'f>(body: &'f TableFile, rec: &UndoRec) -> Result<BatchSynced<'f>, StoreError> {
     let image = read_page(body, rec.image)?;
     let mut target = body.batch();
-    target.write(rec.target, &image)?;
+    target.write_replayed(rec.target, &image)?;
     target.sync()
 }
 
@@ -1405,7 +1412,7 @@ pub fn persist_undo(
         }
         encode_undo(&mut buf[UNDO_AT..], rec)?;
     }
-    body.write_at(FILE_HEADER_LEN as u64, &buf)
+    body.write_sector(FILE_HEADER_LEN as u64, &buf)
 }
 
 #[doc(hidden)]

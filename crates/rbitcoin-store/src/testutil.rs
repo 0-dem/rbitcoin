@@ -335,3 +335,10 @@ pub fn set_before_class_a_seal(hook: Option<crate::tx_table::SealHook>) {
 pub fn latch_class_a_failure(txs: &crate::tx_table::TxTable) {
     txs.latch_class_a_failure();
 }
+
+/// A `scripthash.dirty` token with no mark behind it, for a test that calls
+/// one marked write by itself.
+#[doc(hidden)]
+pub fn sh_marked() -> crate::scripthash_dirty::ShMarked<'static> {
+    crate::scripthash_dirty::ShMarked::unmarked()
+}
