@@ -1155,8 +1155,7 @@ fn note_invalid_tip(st: &mut IbdWorkState, hash: BlockHash) {
 /// retire `peer` from the walk. The batch's last header is remembered, so
 /// the next batch of that chain is refused too.
 pub fn refuse_invalid_batch(st: &mut IbdWorkState, peer: usize, headers: &[Header]) -> bool {
-    let linked = !headers.is_empty() && pow_linked(headers);
-    refuse_invalid_linked(st, peer, headers, linked)
+    refuse_invalid_linked(st, peer, headers, &BatchHashes::of(headers))
 }
 
 #[doc(hidden)]
@@ -1164,25 +1163,25 @@ pub fn refuse_invalid_linked(
     st: &mut IbdWorkState,
     peer: usize,
     headers: &[Header],
-    linked: bool,
+    hashed: &BatchHashes,
 ) -> bool {
     let Some(first) = headers.first() else {
         return false;
     };
     // An unlinked batch does not build on what it names, so its last
     // header is not remembered. The usual checks drop it.
-    if !linked {
+    if !hashed.linked {
         return false;
     }
     let rejected = |hash: &BlockHash| {
         st.header_walk.invalid_tips.contains(hash)
             || st.reorg.invalid.contains(hash.to_byte_array())
     };
-    if !rejected(&first.prev_blockhash) && !headers.iter().any(|h| rejected(&h.block_hash())) {
+    if !rejected(&first.prev_blockhash) && !hashed.hashes.iter().any(rejected) {
         return false;
     }
-    if let Some(last) = headers.last() {
-        note_invalid_tip(st, last.block_hash());
+    if let Some(&last) = hashed.hashes.last() {
+        note_invalid_tip(st, last);
     }
     st.header_walk.walk_quiet.insert(peer);
     if st.header_walk.reserved == Some(peer) {
@@ -1707,6 +1706,11 @@ fn wide_height(wide: u64, height: u32) -> u64 {
 /// One header onto the tip. Milestone latch and the query note stay with the caller.
 #[doc(hidden)]
 pub fn push_header(tip: &mut WalkTip, hub: &ChainHub, hdr: &Header) -> bool {
+    push_hashed_header(tip, hub, hdr, hdr.block_hash())
+}
+
+/// [`push_header`] for a header whose hash is `hash`.
+fn push_hashed_header(tip: &mut WalkTip, hub: &ChainHub, hdr: &Header, hash: BlockHash) -> bool {
     let Some(cur) = tip.hash else {
         return false;
     };
@@ -1717,7 +1721,7 @@ pub fn push_header(tip: &mut WalkTip, hub: &ChainHub, hdr: &Header) -> bool {
     let next = wide_height(tip.height_wide, tip.height).saturating_add(1);
     tip.height_wide = next;
     tip.height = u32::try_from(next).unwrap_or(u32::MAX);
-    tip.hash = Some(hdr.block_hash());
+    tip.hash = Some(hash);
     push_times(&mut tip.times, *hdr);
     note_period_snap(&mut tip.diff, hub, *hdr, tip.height);
     note_full_diff_snap(&mut tip.diff, hub, hdr, tip.height);
@@ -2435,6 +2439,7 @@ pub fn absorb_lookahead(
     peer: usize,
     ask: HeaderAsk,
     headers: &[Header],
+    hashed: &BatchHashes,
 ) -> bool {
     if headers.is_empty() {
         return false;
@@ -2452,12 +2457,12 @@ pub fn absorb_lookahead(
     if ask == HeaderAsk::Unsolicited {
         return true;
     }
-    if !batch_context_ok(st, hub, headers, &st.header_walk.tip.diff) {
+    if !batch_context_ok_hashed(st, hub, headers, &hashed.hashes, &st.header_walk.tip.diff) {
         punish_header_peer(st, peer);
         clear_peer_ask(st, peer);
         return true;
     }
-    let extended = extend_tip(st, hub, headers, Some(peer));
+    let extended = extend_hashed_tip(st, hub, headers, hashed, Some(peer));
     if st.header_walk.length_exceeded {
         clear_peer_ask(st, peer);
         return true;
@@ -2920,7 +2925,13 @@ pub fn note_stored_candidate(
         return;
     }
     if reply_len >= rbitcoin_net::codec::MAX_HEADERS_RESULTS {
-        let _ = extend_connected(st, hub, headers, Some(peer));
+        let _ = extend_connected(
+            st,
+            hub,
+            headers,
+            &BatchHashes::of(headers).hashes,
+            Some(peer),
+        );
     } else {
         let _ = extend_tip(st, hub, headers, Some(peer));
     }
@@ -2978,13 +2989,24 @@ pub fn extend_tip(
     headers: &[Header],
     peer: Option<usize>,
 ) -> bool {
-    if headers.is_empty() || !pow_linked(headers) {
+    extend_hashed_tip(st, hub, headers, &BatchHashes::of(headers), peer)
+}
+
+/// [`extend_tip`] for a batch whose hashes are `hashed`.
+fn extend_hashed_tip(
+    st: &mut IbdWorkState,
+    hub: &ChainHub,
+    headers: &[Header],
+    hashed: &BatchHashes,
+    peer: Option<usize>,
+) -> bool {
+    if headers.is_empty() || !hashed.linked {
         return false;
     }
     if short_below_floor(st, hub, headers) {
         return false;
     }
-    extend_connected(st, hub, headers, peer)
+    extend_connected(st, hub, headers, &hashed.hashes, peer)
 }
 
 /// Whether any of `headers` is abandoned (`unservable`). A batch that
@@ -2996,15 +3018,21 @@ fn through_abandoned(st: &IbdWorkState, headers: &[Header]) -> bool {
         .any(|h| st.unservable.contains(&h.block_hash()))
 }
 
+/// [`through_abandoned`] for a batch whose hashes are `hashes`.
+fn hashes_through_abandoned(st: &IbdWorkState, hashes: &[BlockHash]) -> bool {
+    hashes.iter().any(|h| st.unservable.contains(h))
+}
+
 /// Record `headers` on the candidate. The caller already decided this batch
 /// is allowed to extend, including a stored prefix of a full reply.
 fn extend_connected(
     st: &mut IbdWorkState,
     hub: &ChainHub,
     headers: &[Header],
+    hashes: &[BlockHash],
     peer: Option<usize>,
 ) -> bool {
-    if through_abandoned(st, headers) {
+    if hashes_through_abandoned(st, hashes) {
         return false;
     }
     if over_length(st, headers.len()) {
@@ -3015,8 +3043,8 @@ fn extend_connected(
         return false;
     };
     let start_h = st.header_walk.tip.height;
-    for hdr in headers {
-        if !push_header(&mut st.header_walk.tip, hub, hdr) {
+    for (hdr, hash) in headers.iter().zip(hashes) {
+        if !push_hashed_header(&mut st.header_walk.tip, hub, hdr, *hash) {
             break;
         }
         remember_milestone(&mut st.header_walk.tip, hub);
@@ -3990,14 +4018,27 @@ pub fn batch_context_ok(
     headers: &[Header],
     diff: &DiffSnap,
 ) -> bool {
+    let hashes: Vec<BlockHash> = headers.iter().map(|h| h.block_hash()).collect();
+    batch_context_ok_hashed(st, hub, headers, &hashes, diff)
+}
+
+/// [`batch_context_ok`] for a batch whose hashes are `hashes`.
+fn batch_context_ok_hashed(
+    st: &IbdWorkState,
+    hub: &ChainHub,
+    headers: &[Header],
+    hashes: &[BlockHash],
+    diff: &DiffSnap,
+) -> bool {
     hub.clock
-        .with_frozen(|| batch_context_ok_now(st, hub, headers, diff))
+        .with_frozen(|| batch_context_ok_now(st, hub, headers, hashes, diff))
 }
 
 fn batch_context_ok_now(
     st: &IbdWorkState,
     hub: &ChainHub,
     headers: &[Header],
+    hashes: &[BlockHash],
     diff: &DiffSnap,
 ) -> bool {
     if headers.is_empty() {
@@ -4007,7 +4048,7 @@ fn batch_context_ok_now(
     // The recursive call already holds the cell, so it does not opt in again.
     if hub.query.trust_peer() && !rbitcoin_query::confirm_run::confirm_waive(hub.query.as_ref()) {
         return rbitcoin_query::confirm_run::waive_batch(true, || {
-            batch_context_ok_now(st, hub, headers, diff)
+            batch_context_ok_now(st, hub, headers, hashes, diff)
         });
     }
     let Some(mut parent) = parent_header(st, hub, headers[0].prev_blockhash) else {
@@ -4036,8 +4077,7 @@ fn batch_context_ok_now(
         Vec::new()
     };
     let mut accepted = true;
-    for hdr in headers {
-        let hash = hdr.block_hash();
+    for (hdr, &hash) in headers.iter().zip(hashes) {
         if hdr.prev_blockhash != parent_hash {
             stopped = Some((
                 height.saturating_add(1),
@@ -4216,6 +4256,64 @@ pub fn header_on_store(st: &IbdWorkState, hub: &ChainHub, height: u32) -> Option
         .1
         .hash;
     hub.header_of(&BlockHash::from_byte_array(hash))
+}
+
+/// A headers message hashed once. The header thread builds it before it
+/// takes the coordinator lock, and every proof, link and lookup on the batch
+/// path reads it, so the batch is not hashed again under that lock.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct BatchHashes {
+    /// `headers[i].block_hash()`.
+    pub(crate) hashes: Vec<BlockHash>,
+    /// Some header misses the target its own `bits` name.
+    pub(crate) bad_pow: bool,
+    /// [`pow_linked`]: no header misses its target and each names the one
+    /// before it.
+    pub(crate) linked: bool,
+}
+
+impl BatchHashes {
+    #[doc(hidden)]
+    pub fn of(headers: &[Header]) -> Self {
+        let mut hashes = Vec::with_capacity(headers.len());
+        let mut bad_pow = false;
+        let mut chained = true;
+        for hdr in headers {
+            // A passing proof returns the hash it checked.
+            let hash = hdr.validate_pow(hdr.target()).unwrap_or_else(|_| {
+                bad_pow = true;
+                hdr.block_hash()
+            });
+            if hashes
+                .last()
+                .is_some_and(|prev| hdr.prev_blockhash != *prev)
+            {
+                chained = false;
+            }
+            hashes.push(hash);
+        }
+        Self {
+            hashes,
+            bad_pow,
+            linked: chained && !bad_pow,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn hashes(&self) -> &[BlockHash] {
+        &self.hashes
+    }
+
+    #[doc(hidden)]
+    pub fn bad_pow(&self) -> bool {
+        self.bad_pow
+    }
+
+    #[doc(hidden)]
+    pub fn linked(&self) -> bool {
+        self.linked
+    }
 }
 
 #[doc(hidden)]
@@ -5008,14 +5106,12 @@ pub fn answer_witness_ask(
     hub: &ChainHub,
     peer: usize,
     headers: &[Header],
+    hashed: &BatchHashes,
 ) -> bool {
     if st.header_walk.witness_lead.open != Some(peer) {
         return false;
     }
-    if headers
-        .iter()
-        .any(|hdr| hdr.validate_pow(hdr.target()).is_err())
-    {
+    if hashed.bad_pow {
         return false;
     }
     let _ = take_asked_tip(st, peer);
