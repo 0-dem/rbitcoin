@@ -4,11 +4,11 @@
   "message": "94.12%",
   "color": "brightgreen",
   "pct": 94.12,
-  "lh": 154080,
-  "lf": 163709,
+  "lh": 154169,
+  "lf": 163793,
   "gate": 92,
   "scope": "production",
-  "sha": "fa6586a5a418",
+  "sha": "443453d2d2b6",
   "date": "2026-12-27",
   "crates": [
     {
@@ -19,51 +19,51 @@
     },
     {
       "name": "rbitcoin-consensus",
-      "lh": 7686,
+      "lh": 7688,
       "lf": 7832,
-      "pct": 98.14
+      "pct": 98.16
     },
     {
       "name": "rbitcoin-electrum",
-      "lh": 3965,
+      "lh": 3964,
       "lf": 4215,
-      "pct": 94.07
+      "pct": 94.05
     },
     {
       "name": "rbitcoin-esplora",
-      "lh": 5968,
+      "lh": 5974,
       "lf": 6331,
-      "pct": 94.27
+      "pct": 94.36
     },
     {
       "name": "rbitcoin-ibd",
-      "lh": 16296,
-      "lf": 17288,
-      "pct": 94.26
+      "lh": 16302,
+      "lf": 17290,
+      "pct": 94.29
     },
     {
       "name": "rbitcoin-log",
-      "lh": 530,
+      "lh": 529,
       "lf": 545,
-      "pct": 97.25
+      "pct": 97.06
     },
     {
       "name": "rbitcoin-mempool",
-      "lh": 7535,
-      "lf": 7805,
+      "lh": 7543,
+      "lf": 7813,
       "pct": 96.54
     },
     {
       "name": "rbitcoin-net",
-      "lh": 36313,
-      "lf": 38247,
-      "pct": 94.94
+      "lh": 36310,
+      "lf": 38240,
+      "pct": 94.95
     },
     {
       "name": "rbitcoin-node",
-      "lh": 6209,
-      "lf": 6933,
-      "pct": 89.56
+      "lh": 6196,
+      "lf": 6932,
+      "pct": 89.38
     },
     {
       "name": "rbitcoin-p521",
@@ -79,20 +79,20 @@
     },
     {
       "name": "rbitcoin-query",
-      "lh": 21359,
+      "lh": 21368,
       "lf": 22836,
-      "pct": 93.53
+      "pct": 93.57
     },
     {
       "name": "rbitcoin-rpc",
-      "lh": 10020,
-      "lf": 10584,
+      "lh": 10023,
+      "lf": 10587,
       "pct": 94.67
     },
     {
       "name": "rbitcoin-store",
-      "lh": 35794,
-      "lf": 38540,
+      "lh": 35867,
+      "lf": 38619,
       "pct": 92.87
     },
     {
