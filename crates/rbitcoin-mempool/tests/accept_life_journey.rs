@@ -556,15 +556,20 @@ fn sigop_rbf_package_and_cluster(life: &mut Life) {
     let min = policy::MIN_RELAY_FEE_RATE_SAT_PER_KVB;
     assert!(!life.mp.package_meets_min_relay(&pkg, &utxos, min, 20));
     assert!(life.mp.package_meets_min_relay(&pkg, &utxos, min, 0));
-    // `prioritisetransaction` counts toward the package floor, as in Core.
-    for (member, delta) in [(&parent, 1_000_000), (&child, -1_000_000)] {
+    // `prioritisetransaction` counts toward the package floor, as in Core. A
+    // parent it lifts over the floor enters alone and does not carry the
+    // child.
+    for (member, delta, bps, meets) in [
+        (&child, 1_000_000, 20, true),
+        (&parent, 1_000_000, 20, false),
+        (&child, -1_000_000, 0, false),
+    ] {
         let id = member.compute_txid();
         life.mp.graph.set_fee_delta(id, delta);
-        let bps = if delta > 0 { 20 } else { 0 };
         assert_eq!(
             life.mp.package_meets_min_relay(&pkg, &utxos, min, bps),
-            delta > 0,
-            "delta {delta}"
+            meets,
+            "delta {delta} on {id}"
         );
         life.mp.graph.set_fee_delta(id, 0);
     }

@@ -642,6 +642,68 @@ pub fn fee_and_adjusted_weight(
     ))
 }
 
+/// Whether what some members have to spare covers every member that is short,
+/// when it can only go to an ancestor. `spare[m]` is negative for a member that
+/// is short, and `ancestors[m]` holds all of its ancestors.
+///
+/// Exact: this is a maximum flow. A short member takes from a descendant with
+/// something to spare, or from one whose gift to another member can be
+/// replaced by a third.
+#[doc(hidden)]
+pub fn fees_cover_ancestors(mut spare: Vec<i128>, ancestors: &[BTreeSet<usize>]) -> bool {
+    let n = spare.len();
+    // `given[from][to]`: what `from` pays toward `to`.
+    let mut given = vec![vec![0i128; n]; n];
+    for short in 0..n {
+        while spare[short] < 0 {
+            // `payer[m]`: who pays `m` now and would stop. `next[p]`: the
+            // member `p` would pay instead, or from what it has to spare.
+            let mut payer = vec![None; n];
+            let mut reached = vec![false; n];
+            let mut next = vec![short; n];
+            let mut queue = std::collections::VecDeque::from([short]);
+            let mut found = None;
+            'search: while let Some(member) = queue.pop_front() {
+                for from in (0..n).filter(|&from| ancestors[from].contains(&member)) {
+                    if std::mem::replace(&mut reached[from], true) {
+                        continue;
+                    }
+                    next[from] = member;
+                    if spare[from] > 0 {
+                        found = Some(from);
+                        break 'search;
+                    }
+                    for to in (0..n).filter(|&to| given[from][to] > 0) {
+                        if to != short && payer[to].is_none() {
+                            payer[to] = Some(from);
+                            queue.push_back(to);
+                        }
+                    }
+                }
+            }
+            let Some(source) = found else {
+                return false;
+            };
+            let mut steps = vec![(source, next[source])];
+            let mut amount = spare[source].min(-spare[short]);
+            while let Some(from) = payer[steps[steps.len() - 1].1] {
+                let paid_before = steps[steps.len() - 1].1;
+                amount = amount.min(given[from][paid_before]);
+                steps.push((from, next[from]));
+            }
+            for (i, &(from, to)) in steps.iter().enumerate() {
+                given[from][to] += amount;
+                if i > 0 {
+                    given[from][steps[i - 1].1] -= amount;
+                }
+            }
+            spare[source] -= amount;
+            spare[short] += amount;
+        }
+    }
+    true
+}
+
 /// `txn-already-known`: the active chain holds this txid, its outputs spent
 /// or not. Only a tx the chain does not hold reads
 /// [`ChainPrevout::Unknown`], so output 0 answers for all of them. Asked
@@ -3584,9 +3646,15 @@ impl ActiveMempool {
         !ancestors.is_empty() && ancestors.len() + 1 == txs.len()
     }
 
-    /// Combined ancestor/CPFP package fee, with each member's
-    /// `prioritisetransaction` delta (Core `m_total_modified_fees`), vs total
-    /// sigop-adjusted weight against `sat_kvb`.
+    /// Whether every member of `txs`, a child and its in-package ancestors, is
+    /// paid for at `sat_kvb` by itself or by a member that spends it. Fees
+    /// carry the `prioritisetransaction` delta (Core `m_total_modified_fees`),
+    /// and sizes are sigop-adjusted and summed per member (`m_total_vsize`).
+    ///
+    /// A fee pays for ancestors only ([`fees_cover_ancestors`]), so a parent
+    /// does not carry a child that pays too little. For one child and its
+    /// parents this is the split of Core `AcceptPackage`, which gives a package
+    /// feerate only to the members that fail alone.
     pub fn package_meets_min_relay(
         &self,
         txs: &[Transaction],
@@ -3610,14 +3678,17 @@ impl ActiveMempool {
         if !Self::package_is_child_with_parents(txs) {
             return false;
         }
-        let mut created: BTreeMap<Txid, &[TxOut]> = BTreeMap::new();
-        let mut fee = 0i128;
-        let mut weight = 0u64;
-        for tx in txs {
+        let mut created: BTreeMap<Txid, (usize, &[TxOut])> = BTreeMap::new();
+        let mut spare: Vec<i128> = Vec::with_capacity(txs.len());
+        let mut ancestors: Vec<BTreeSet<usize>> = Vec::with_capacity(txs.len());
+        for (at, tx) in txs.iter().enumerate() {
+            let mut above = BTreeSet::new();
             let mut prevouts = Vec::with_capacity(tx.input.len());
             for inp in &tx.input {
                 let op = inp.previous_output;
-                let prev = if let Some(outs) = created.get(&op.txid) {
+                let prev = if let Some((parent, outs)) = created.get(&op.txid) {
+                    above.insert(*parent);
+                    above.extend(&ancestors[*parent]);
                     outs.get(op.vout as usize).cloned()
                 } else if let Some(parent) = self
                     .bodies
@@ -3639,14 +3710,13 @@ impl ActiveMempool {
                 return false;
             };
             let txid = tx.compute_txid();
-            fee += i128::from(f) + i128::from(self.graph.fee_delta(txid));
-            weight = weight.saturating_add(w);
-            created.insert(txid, &tx.output);
+            let fee = i128::from(f) + i128::from(self.graph.fee_delta(txid));
+            let owed = i128::from(policy::vbytes_ceil(w)) * i128::from(sat_kvb);
+            spare.push(fee * 1000 - owed);
+            ancestors.push(above);
+            created.insert(txid, (at, &tx.output));
         }
-        let Ok(fee) = u64::try_from(fee.min(i128::from(u64::MAX))) else {
-            return false;
-        };
-        policy::meets_min_relay_fee_at(fee, weight, sat_kvb)
+        sat_kvb == 0 || fees_cover_ancestors(spare, &ancestors)
     }
 
     /// Accept an ancestor package (CPFP): txs must be parent-before-child.
