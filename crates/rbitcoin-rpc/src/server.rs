@@ -664,11 +664,6 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
         Ok(body) => body,
         Err(response) => return response,
     };
-    // A spent reply budget refuses before the build, so a slow reader's body
-    // also stops new ones being built.
-    if state.rest_reply_bytes.available() == 0 {
-        return rest_queue_full();
-    }
     let Ok(mut rest_permit) = Arc::clone(&state.rest_queue).try_acquire_owned() else {
         return rest_queue_full();
     };
@@ -778,10 +773,9 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
             }
         }
     };
-    let adjust_deadline = state.rest_reply_bytes.deadline();
     let Some(reply_permit) = state
         .rest_reply_bytes
-        .adjust_until(reply_permit, reply.body.len(), adjust_deadline, || {})
+        .adjust_until(reply_permit, reply.body.len(), deadline, || {})
         .await
     else {
         return rest_queue_full();
