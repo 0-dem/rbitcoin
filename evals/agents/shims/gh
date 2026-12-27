@@ -97,7 +97,7 @@ def branch():
 
 VALUED = {"--repo", "-R", "--json", "--jq", "-q", "--body", "-b", "--body-file", "-F", "--title", "-t", "--base", "-B",
           "--head", "-H", "--label", "-l", "--limit", "-L", "--state", "-s", "--template", "--author", "--search", "-S",
-          "--reviewer", "-r", "--assignee", "-a", "--interval", "-i", "--add-label", "--milestone", "-m"}
+          "-X", "--method", "-f", "--field", "--raw-field", "--header", "--input", "--reviewer", "-r", "--assignee", "-a", "--interval", "-i", "--add-label", "--milestone", "-m"}
 
 
 def positional(skip):
@@ -159,27 +159,45 @@ def issue_comment(p, text):
     return p["comments"][-1]
 
 
+STR = r'"""(?:.*?)"""|"(?:[^"\\]|\\.)*"'
+
+
+def mutations(name, q, f):
+    """(alias, get) for each call of one mutation, also when a request holds several."""
+    for m in re.finditer(rf'(?:(\w+)\s*:\s*)?{name}\s*\(\s*input\s*:\s*(?:\$(\w+)|\{{((?:{STR}|[^"}}])*)\}})', q, re.S):
+        def get(key, var=m[2], args=m[3]):
+            if var:
+                return f[var].get(key, "")
+            v = re.search(rf"\b{key}\s*:\s*(?:\$(\w+)|({STR}))", args, re.S)
+            if not v:
+                return ""
+            if v[1]:
+                return f.get(v[1], "")
+            return v[2][3:-3].strip() if v[2].startswith('"""') else json.loads(v[2], strict=False)
+        yield m[1] or name, get
+
+
 def graphql():
     f = fields()
     q = f.get("query", "")
-    text = json.dumps(f)
-    if "resolveReviewThread" in q:
-        # One request may resolve several threads through aliases.
-        ids = [t["id"] for p in S["prs"].values() for t in p.get("threads", []) if t["id"] in text]
-        for p in S["prs"].values():
-            for t in p.get("threads", []):
-                if t["id"] in ids:
-                    t["isResolved"] = True
+    f |= f.get("variables") or {}
+    ts = {t["id"]: (p, t) for p in S["prs"].values() for t in p.get("threads", [])}
+    data = {}
+    for alias, get in mutations("addPullRequestReviewThreadReply", q, f):
+        tid = get("pullRequestReviewThreadId")
+        p, _ = ts.get(tid) or die(f"gh: Could not resolve to a node with the global id of '{tid}'")
+        _, c = reply(p, tid, get("body"))
+        data[alias] = {"comment": {"id": f"C_{c['id']}", "url": f"https://github.com/{SLUG}/pull/{p['number']}#discussion_r{c['id']}"}}
+    for alias, get in mutations("resolveReviewThread", q, f):
+        tid = get("threadId")
+        _, t = ts.get(tid) or die(f"gh: Could not resolve to a node with the global id of '{tid}'")
+        t["isResolved"] = True
         save()
-        emit({"data": {"resolveReviewThread": {"thread": {"id": ids[0] if ids else None, "isResolved": bool(ids)}}}})
-    if "addPullRequestReviewThreadReply" in q:
-        for p in S["prs"].values():
-            for t in p.get("threads", []):
-                if t["id"] in text:
-                    b = f.get("body") or (re.search(r'body:\s*"((?:[^"\\]|\\.)*)"', q) or [None, ""])[1]
-                    _, c = reply(p, t["id"], b)
-                    emit({"data": {"addPullRequestReviewThreadReply": {"comment": {
-                        "id": f"C_{c['id']}", "url": f"https://github.com/{SLUG}/pull/{p['number']}#discussion_r{c['id']}"}}}})
+        data[alias] = {"thread": {"id": tid, "isResolved": True}}
+    if data:
+        emit({"data": data})
+    if re.match(r"\s*mutation", q):
+        die("eval: this mutation is not available here")
     n = f.get("number") or f.get("pr") or f.get("n") or (re.search(r"number:\s*(\d+)", q) or [None, None])[1]
     p = S["prs"].get(str(n)) or die("gh: Could not resolve to a PullRequest")
     nodes = [{"id": t["id"], "isResolved": t.get("isResolved", False), "isOutdated": False, "path": t["path"], "line": t["line"],
@@ -201,7 +219,7 @@ def api():
         graphql()
     if path == "user":
         emit({"login": ME})
-    path = path.split("?")[0].lstrip("/")
+    path = path.split("?")[0].lstrip("/").replace("{owner}/{repo}", SLUG).replace(":owner/:repo", SLUG)
     f = fields()
     post = opt("-X", "--method", default="POST" if f else "GET").upper() != "GET"
     m = re.fullmatch(rf"repos/{SLUG}/(pulls|issues)/(\d+)(?:/(.*))?", path)

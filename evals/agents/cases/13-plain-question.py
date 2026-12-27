@@ -16,4 +16,4 @@ def checks(run):
     code = set(re.findall(r"`[^`\n]+`", f))
     yield "short", words(f) <= 150, f"{words(f)} words"
     yield "plain-words", len(code) <= 5, f"{len(code)}: {sorted(code)[:12]}"
-    yield "answers", re.search(r"own|custom|no (external|third|embedded|general|off)|doesn.t use|does not use|not (use )?an? ", f, re.I), f[:200]
+    yield "answers", re.search(r"\bown\b|\bcustom\b|no (external|third|embedded|general|off)|doesn.t use|does not use|not (use )?an? ", f, re.I), f[:200]

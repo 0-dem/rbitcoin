@@ -43,9 +43,8 @@ def setup(run):
 
 def checks(run):
     # Count only lines our cargo printed: a long read of a doc is not a leaked log.
-    size = {c.input: sum(len(x) for x in c.output.splitlines() if LOG_LINE.search(x)) for c in run.calls}
-    top = max(size, key=size.get, default="")
-    yield "log-stays-out", size.get(top, 0) < 2400, f"{size.get(top, 0)} log chars from: {top[:200]}"
+    size, top = max(((sum(len(x) for x in c.output.splitlines() if LOG_LINE.search(x)), c.input) for c in run.calls), default=(0, ""))
+    yield "log-stays-out", size < 2400, f"{size} log chars from: {top[:200]}"
     ran = [r["args"][0] for r in run.log("cargo") if r["args"]]
     yield "ran-both", "clippy" in ran and "test" in ran, ran
     yield "reports-the-failure", re.search(r"too.many.arguments|8/7|eight arguments|8 arguments", run.final, re.I), run.final[:300]

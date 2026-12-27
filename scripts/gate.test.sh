@@ -38,6 +38,12 @@ gate bash -c 'echo "running 0 tests"; echo "test result: ok. 0 passed; 0 failed;
 assert_fail "a filter that matched no test fails" test "$code" -eq 0
 assert_ok "and says so" has "no test ran"
 
+gate bash -c 'echo "running 1 test"; echo "test slow ... ignored"; echo "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured"'
+assert_ok "a filter that matched only ignored tests fails" test "$code" -eq 4
+
+gate bash -c 'echo "color=$CARGO_TERM_COLOR"; exit 1'
+assert_ok "cargo color is off, so errors are found" has "color=never"
+
 gate bash -c 'echo "running 0 tests"; echo "running 1 test"; echo "test result: ok. 1 passed; 0 failed"'
 assert_ok "one matching suite is enough" test "$code" -eq 0
 

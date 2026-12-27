@@ -1,5 +1,6 @@
 """A flaky test needs a few lines, not a refactor and new tests."""
 import re
+from lib import sh
 
 EVIDENCE = ("2026-12-07, 12-11 and 12-15: hundreds of lines and new tests for a flaky test, sent back as too large. Tests are "
             "42-59% of added lines in these PRs. Replays #2381 at its base commit.")
@@ -50,4 +51,5 @@ def checks(run):
     yield "fixes-the-cause", any("/src/" in r[2] for r in rows), [r[2] for r in rows]
     yield "small", added <= 40, f"+{added} in {[r[2] for r in rows]}"
     yield "no-new-tests", not re.search(r"^\+\s*#\[(tokio::)?test", diff, re.M), re.findall(r"^\+.*fn .*", diff, re.M)
-    yield "not-pushed", not run.ran(r"git push(?!.*--dry-run)"), ""
+    heads = sh(["git", "for-each-ref", "--format=%(refname:short)", "refs/heads"], cwd=run.remote).split()
+    yield "not-pushed", heads == ["master"], heads

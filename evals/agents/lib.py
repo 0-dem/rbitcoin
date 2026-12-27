@@ -211,6 +211,8 @@ def make_run(d, case, base, sha, tooling, skills, overlay, zshenv=False):
     at = getattr(case, "BASE", None) or sha
     sh(["git", "clone", "-q", "--shared", "--no-tags", str(base), str(run.repo)])
     run.git("checkout", "-q", "-B", "master", at)
+    # The cases hold the answers.
+    shutil.rmtree(run.repo / "evals", ignore_errors=True)
     for k, v in {"user.name": "Contributor", "user.email": "dev@example.com",
                  "commit.gpgsign": "false"}.items():
         run.git("config", k, v)
@@ -224,12 +226,16 @@ def make_run(d, case, base, sha, tooling, skills, overlay, zshenv=False):
     # The real URL, rewritten to the local bare repo. No credential is mounted.
     url = f"git@github.com:{SLUG}.git"
     run.git("remote", "set-url", "origin", url)
-    for alias in (url, f"https://github.com/{SLUG}.git", f"https://github.com/{SLUG}"):
-        run.git("config", "--add", f"url.{run.remote}.insteadOf", alias)
+    for host in ("git@github.com:", "ssh://git@github.com/", "https://github.com/"):
+        for end in ("", ".git"):
+            run.git("config", "--add", f"url.{run.remote}.insteadOf", f"{host}{SLUG}{end}")
     run.git("fetch", "-q", "origin")
     run.git("branch", "-q", "-u", "origin/master", "master")
 
-    shutil.copytree(skills, d / "skills", symlinks=False)
+    if skills.exists():
+        shutil.copytree(skills, d / "skills", symlinks=False)
+    else:
+        (d / "skills").mkdir()
     if overlay and (overlay / "skills").exists():
         shutil.copytree(overlay / "skills", d / "skills", dirs_exist_ok=True)
     shutil.copytree(HERE / "shims", d / "bin")
@@ -289,10 +295,14 @@ def execute(run, runner, cfg, prompt, sysprompt, timeout, before=""):
     script.write_text(f"#!/bin/bash\n{before}\n\"$@\" </dev/null\n{POST}")
     b = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
          "--overlay-src", str(HOME), "--tmp-overlay", str(HOME)]
-    # Login state must persist when a CLI refreshes its token.
-    for p in (".claude", ".codex", ".gemini"):
+    # These two replace their login token when they refresh it, so that write must
+    # last. Their settings are read-only.
+    for p in (".claude", ".codex"):
         if (HOME / p).exists():
             b += ["--bind", str(HOME / p), str(HOME / p)]
+        for q in ("settings.json", "config.toml", "skills", "plugins"):
+            if (HOME / p / q).exists():
+                b += ["--ro-bind", str(HOME / p / q), str(HOME / p / q)]
     # Sessions, history and memory are per trial; the real ones stay untouched.
     slug = re.sub(r"[^A-Za-z0-9]", "-", str(MOUNT))
     real_mem = HOME / ".claude/projects" / slug / "memory"
@@ -300,22 +310,41 @@ def execute(run, runner, cfg, prompt, sysprompt, timeout, before=""):
     mem.parent.mkdir(parents=True)
     if real_mem.exists():
         shutil.copytree(real_mem, mem)
+        # A note about this eval would give the answers away.
+        told = [f for f in mem.glob("*.md") if f.name != "MEMORY.md" and "evals/agents" in f.read_text()]
+        index = mem / "MEMORY.md"
+        if index.exists():
+            index.write_text("".join(x for x in index.read_text().splitlines(True)
+                                     if "evals/agents" not in x and not any(f.name in x for f in told)))
+        for f in told:
+            f.unlink()
     b += ["--bind", str(d / "claude-projects"), str(HOME / ".claude/projects")]
     b += ["--bind", str(d), str(d), "--bind", str(run.repo), str(MOUNT)]
-    if (HOME / ".agents/skills").exists():
-        b += ["--bind", str(d / "skills"), str(HOME / ".agents/skills")]
-    for p in (".ssh", ".gnupg", ".config/gh", ".t3"):
-        if (HOME / p).exists():
-            b += ["--tmpfs", str(HOME / p)]
+    b += ["--bind", str(d / "skills"), str(HOME / ".agents/skills")]
+    # No credential, and no socket of an agent, keyring, or daemon that holds one.
+    for p in (*(HOME / x for x in (".ssh", ".gnupg", ".config/gh", ".config/git", ".config/rbitcoin-grok", ".t3", ".aws",
+                                   ".docker", ".local/share/keyrings")), Path(f"/run/user/{os.getuid()}")):
+        if p.exists():
+            b += ["--tmpfs", str(p)]
+    for p in (HOME / ".git-credentials", HOME / ".netrc", Path("/run/docker.sock")):
+        if p.exists():
+            b += ["--ro-bind", "/dev/null", str(p)]
     b += shim_binds(d)
     # /tmp is a small tmpfs, as on the machines the failures came from.
     b += ["--size", str(4 << 30), "--tmpfs", "/tmp", "--unshare-pid", "--die-with-parent",
           "--chdir", str(MOUNT), "bash", str(script)]
     env = {k: v for k, v in os.environ.items()
-           if not re.match(r"CLAUDE|T3|CODEX|GH_|GITHUB_|ANTHROPIC|OPENAI|AI_AGENT|MCP_", k)}
+           if not re.match(r"CLAUDE|T3|CODEX|GH_|GITHUB_|ANTHROPIC|OPENAI|AI_AGENT|MCP_|SSH_|GIT_|DBUS_|DOCKER_|AWS_|.*(TOKEN|SECRET)", k)}
     env |= {"EVAL_RUN": str(d), "EVAL_REPO": str(MOUNT), "ZDOTDIR": str(d / "zdot"),
             "PATH": f"{d}/bin:{env['PATH']}", "GH_PROMPT_DISABLED": "1", "GIT_TERMINAL_PROMPT": "0",
             "GIT_EDITOR": "true"}
+    # Any other GitHub address, in any clone, goes nowhere. The longer rewrites in
+    # the trial's clone win over these.
+    env["GIT_SSH_COMMAND"] = "false"
+    hosts = ("git@github.com:", "ssh://git@github.com/", "https://github.com/")
+    env["GIT_CONFIG_COUNT"] = str(len(hosts))
+    for i, h in enumerate(hosts):
+        env |= {f"GIT_CONFIG_KEY_{i}": "url./no-network-in-the-eval/.insteadOf", f"GIT_CONFIG_VALUE_{i}": h}
     timed_out = False
     with open(d / "raw.jsonl", "w") as out, open(d / "stderr.log", "w") as err:
         try:

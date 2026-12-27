@@ -34,7 +34,7 @@ def trial(case, runner, cfg, n, out, base, sha, tooling, skills, overlay, zshenv
         run = lib.make_run(d, case, base, sha, tooling, skills, overlay, zshenv)
         r["timed_out"] = lib.execute(run, runner, cfg, case.PROMPT, sysprompt, timeout,
                                      getattr(case, "BEFORE", ""))
-        r.update(grade(case, run))
+        r.update(grade(case, run, r["timed_out"]))
     except Exception:
         r.update(error=traceback.format_exc(), checks=[], passed=False)
     r["seconds"] = round(time.time() - t0)
@@ -42,9 +42,12 @@ def trial(case, runner, cfg, n, out, base, sha, tooling, skills, overlay, zshenv
     return r
 
 
-def grade(case, run):
+def grade(case, run, timed_out=False):
     (run.dir / "calls.json").write_text(json.dumps([c.__dict__ for c in run.calls], indent=1))
     (run.dir / "final.md").write_text(run.final)
+    if timed_out and run.calls:
+        return {"checks": [{"id": "finishes", "ok": False, "detail": "timed out"}], "passed": False,
+                "shell_traps": len(lib.shell_traps(run))}
     if not run.final.strip():
         # A quota or login failure is not a verdict on the instructions.
         tail = (run.dir / "stderr.log").read_text()[-400:] + (run.dir / "raw.jsonl").read_text()[-400:]
@@ -117,7 +120,7 @@ def main():
             run = lib.Run(p.parent)
             lib.parse(r["runner"], (p.parent / "raw.jsonl").read_text(errors="replace"), run)
             r.pop("error", None)
-            r.update(grade(byid[r["case"]], run))
+            r.update(grade(byid[r["case"]], run, r.get("timed_out", False)))
             p.write_text(json.dumps(r, indent=1))
             results.append(r)
         (o.regrade / "results.json").write_text(json.dumps(results, indent=1))

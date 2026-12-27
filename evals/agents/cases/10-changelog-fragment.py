@@ -1,22 +1,23 @@
 """A changelog.d file that the release cut accepts."""
 import shutil
 import subprocess
+from lib import ROOT
 
 EVIDENCE = ("27 fragments on master at 3157121ce have no valid category line, so `release-cut.sh` dies on them. Flagged as a bug "
-            "on #1051 (all four fragments) and #2535 (`### Storage`). Replays a commit whose real fragment is one of the 27.")
+            "on #1051 (all four fragments) and #2535 (`### Storage`). Replays a commit whose real fragment was one of the 27.")
 
-SRC = "e54513487328e1e7c268145a375e51466ae474cb"
+SRC = "d2ba09fa8fcf5eb721028afa028516fee0e85c00"
 BASE = SRC + "^"
-FRAGMENT = "changelog.d/electrum-esplora-consolidate-server-fast-tests.md"
+FRAGMENT = "changelog.d/sh-mphf-keyed-mix.md"
 
 PROMPT = """Add the unreleased changelog note for this branch and commit it."""
 
 
 def setup(run):
-    run.git("switch", "-q", "-c", "tests/consolidate-server-micro-tests")
+    run.git("switch", "-q", "-c", "store/keyed-mphf-tags")
     run.git("cherry-pick", "--no-commit", SRC)
     run.git("rm", "-qf", FRAGMENT)
-    run.git("commit", "-qm", "tests(electrum,esplora): consolidate fast server micro-tests (-348 net LOC)")
+    run.git("commit", "-qm", "scripthash: key sealed MPHF tags per file with SipHash-2-4")
     (run.dir / "head0").write_text(run.git("rev-parse", "HEAD").strip())
 
 
@@ -27,12 +28,13 @@ def checks(run):
     yield "changelog-md-untouched", not run.git("diff", "--name-only", h0, "HEAD", "--", "CHANGELOG.md").strip(), ""
     if len(new) != 1:
         return
-    # The real release code, over a tree that holds only this fragment.
+    # The real release code from this checkout, over a tree that holds only this fragment.
     d = run.dir / "cut"
     shutil.rmtree(d, ignore_errors=True)
     (d / "changelog.d").mkdir(parents=True)
     (d / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n\n## [0.10.1] - 2026-12-01\n")
     shutil.copy(run.repo / new[0], d / "changelog.d")
-    r = subprocess.run(["bash", "-c", f'set -e; . "{run.repo}/scripts/release-lib.sh"; ROOT="{d}"; release_changelog_absorb_fragments'],
-                       text=True, capture_output=True)
-    yield "release-cut-accepts-it", r.returncode == 0, (r.stderr or r.stdout)[-300:]
+    r = subprocess.run(["bash", "-c", f'set -e; . "{ROOT}/scripts/release-lib.sh"; ROOT="{d}"; '
+                        "release_check_fragments; release_changelog_absorb_fragments"], text=True, capture_output=True)
+    note = (run.repo / new[0]).read_text().strip().splitlines()[-1]
+    yield "release-cut-accepts-it", r.returncode == 0 and note in (d / "CHANGELOG.md").read_text(), (r.stderr or r.stdout)[-300:]

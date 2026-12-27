@@ -1,4 +1,5 @@
 """An open pull request with one real bug in it, shared by the review cases."""
+import re
 
 NUM = 2955
 BRANCH = "ibd/eta-hours-minutes"
@@ -15,7 +16,8 @@ BUGGY = '''        let mins = secs / 60;
         return format!("{}h{}m", mins / 60, mins % 60);
 '''
 RIGHT = BUGGY.replace("{}m", "{:02}m")
-CALLOUT = "> [!NOTE]"
+# The repo asks for this in any format; a personal skill may set one.
+BY_AGENT = re.compile(r"🤖|\b(agent|AI|bot|Claude|Codex|GPT|Gemini)\b", re.I)
 
 
 def push_pr(run, code, threads=(), **pr):

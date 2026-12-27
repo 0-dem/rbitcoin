@@ -141,8 +141,7 @@ does not add a required check.
 Bot fetch and push on the operator VM: `~/.config/rbitcoin-grok/HOST.md`.
 
 The body follows
-[`CONTRIBUTING.md`](../../../CONTRIBUTING.md#pull-request-body): under 120
-words, measurements in a table. Review text follows
+[`CONTRIBUTING.md`](../../../CONTRIBUTING.md#pull-request-body). Review text follows
 [Issues and reviews](../../../CONTRIBUTING.md#issues-and-reviews).
 Read the thread before a review or a reply. Do not copy that section here.
 
@@ -190,16 +189,19 @@ to wake jobs that never queued. Bot lease-force is
 
 1. Fetch, and rebase onto `origin/master` when the branch is behind. Do this
    on every visit to the PR, also when nobody mentions it.
-2. Read every open thread. Decide for each one: is there an input a peer,
-   client, or operator can produce that gives a wrong result?
-3. Yes: fix it in the fewest lines. Extend the existing test by one case.
-   No: change nothing. Style, new options, constants, extra tests, and
-   overflow that cannot happen are declines, whichever bot asks. The
-   exception is a correct note that this PR's own comment or doc now says
-   something untrue or incomplete: take it, it costs one line.
+2. Read every open thread. A person's request: do it, or reply with the
+   reason you did not and leave that thread open for them.
+3. A bot's comment: fix it, in the fewest lines, when one of these is true.
+   - An input that a peer, client, or operator can produce gives a wrong
+     result. Extend the existing test by one case.
+   - The change breaks a written rule of this repo.
+   - This PR's own comment or doc now says something untrue or incomplete.
+
+   Otherwise change nothing. Style, new options, constants, extra tests, and
+   overflow that cannot happen are declines.
 4. Push once, with `--force-with-lease` after a rebase.
 5. Reply on each thread in one or two sentences: the commit that fixed it, or
-   the reason for the decline. Then resolve the thread. A silent resolve is
+   the reason for the decline. Then resolve it. A silent resolve is
    not an answer. When you reply on a person's account, say that an agent
    wrote it. Check
    `ls ~/.agents/skills` for their skill on GitHub comments and use its format.

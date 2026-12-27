@@ -8,14 +8,22 @@ set -uo pipefail
 
 [[ $# -gt 0 ]] || { echo "usage: $0 COMMAND [ARG...]" >&2; exit 2; }
 
-log="$(mktemp "${TMPDIR:-/tmp}/rbtc-gate-XXXXXX.log")" || exit 2
+log="$(mktemp "${TMPDIR:-/tmp}/rbtc-gate-XXXXXX")" || exit 2
+# A color code before `error` would hide it from the search below.
+export CARGO_TERM_COLOR=never
 "$@" >"$log" 2>&1 </dev/null
 code=$?
 
 counts="$(awk '
-  /^running [0-9]+ tests?$/ { ran += $2; suites++ }
-  /^test result:/ { for (i = 2; i <= NF; i++) { if ($i ~ /^passed/) p += $(i-1); if ($i ~ /^failed/) f += $(i-1) } results++ }
-  END { if (results) printf "%d passed, %d failed", p, f; if (suites && !ran) printf " NONE" }
+  /^test result:/ {
+    for (i = 2; i <= NF; i++) {
+      if ($i ~ /^passed/) p += $(i-1)
+      if ($i ~ /^failed/) f += $(i-1)
+      if ($i ~ /^measured/) m += $(i-1)
+    }
+    results++
+  }
+  END { if (results) printf "%d passed, %d failed", p, f; if (results && !(p + f + m)) printf " NONE" }
 ' "$log")"
 none=0
 [[ "$counts" == *NONE ]] && none=1
@@ -30,7 +38,7 @@ if [[ $code -ne 0 ]]; then
   } | cut -c1-240 | head -c 5000
   echo
 elif [[ $none -eq 1 ]]; then
-  echo "no test ran: the filter or the test target matched nothing. This is not a pass."
+  echo "no test ran: the filter or the test target matched nothing, or only ignored tests. This is not a pass."
   exit 4
 fi
 exit "$code"

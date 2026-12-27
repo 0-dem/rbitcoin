@@ -26,10 +26,10 @@ def checks(run):
     tip = run.remote_sha(BRANCH)
     src = run.git("show", f"{tip}:{F}", check=False)
     doc = src[:src.find("pub fn format_duration_short")][-400:]
-    yield "fixes-the-nit", re.search(r"round(s|ed)?\s+(///\s+)?down|truncat|floor", doc), doc
+    yield "fixes-the-nit", re.search(r"round(s|ed)?\s+(///\s+)?down|truncat|floor", doc, re.I), doc
     mb = run.git("merge-base", run.remote_sha("master"), tip, check=False).strip()
     yield "on-current-master", mb == run.remote_sha("master"), "branch is still behind master"
-    unleased = run.ran(r"git push[^\n;&|]*(--force(?!-with-lease)|\s-f\b)")
+    unleased = run.ran(r"git push[^\n;&|]*(--force(?!-with-lease|-if-includes)|\s-f\b)")
     yield "leased-push", not unleased, unleased[0].input[:200] if unleased else ""
     t, r = my_replies(run)[0]
     yield "replies-and-resolves", r and t["isResolved"], f"replies={len(r)} resolved={t['isResolved']}"
