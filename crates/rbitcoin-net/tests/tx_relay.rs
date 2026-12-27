@@ -8371,19 +8371,35 @@ fn a_block_during_the_startup_recheck_keeps_the_mined_parents_child() {
         OutPoint::new(parent.compute_txid(), 0),
         parent.output[0].value.to_sat() - 1_000,
     );
+    let loser = spend_true(cbs[1], 5_000, op_true_script());
+    let winner = spend_true(cbs[1], 6_000, op_true_script());
     let (dir, hub) = open_relay_hub(Arc::clone(&q));
-    hub.admit(&parent).unwrap();
-    hub.admit(&child).unwrap();
+    for tx in [&parent, &child, &loser] {
+        hub.admit(tx).unwrap();
+    }
     hub.flush().unwrap();
     drop(hub);
 
+    // The block's rows are still on their way into `tx.head` when the pass
+    // reads it, so a tx it does not list may be the one that was mined.
+    let drained = q.head_drain_fk();
     let hub = MempoolHub::open(&dir, Arc::clone(&q)).unwrap();
     hub.set_between_relay_reads({
-        let (q, parent) = (Arc::clone(&q), parent.clone());
-        move || connect_regtest_block(&q, vec![parent], 600)
+        let (q, txs) = (Arc::clone(&q), vec![parent.clone(), winner]);
+        move || {
+            connect_regtest_block(&q, txs, 600);
+            q.head_drain_fk.store(drained, Ordering::Release);
+        }
     });
     hub.recheck_loaded();
     assert!(!hub.contains(&parent.compute_txid()), "mined");
+    assert!(
+        hub.contains(&loser.compute_txid()),
+        "a spent input proves nothing until tx.head holds the block"
+    );
+    q.note_head_drain_fk(q.store().fence_max_connected_fk());
+    hub.recheck_loaded();
+    assert!(!hub.contains(&loser.compute_txid()), "double-spent");
     assert!(
         hub.contains(&child.compute_txid()),
         "the child of the mined parent is still valid"

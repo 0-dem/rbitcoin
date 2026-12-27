@@ -4510,7 +4510,8 @@ impl MempoolHub {
     }
 
     /// Runs `hook` once, after the next `mempool` reply has collected its rows
-    /// or between the two reads of the next unannounced `getdata`.
+    /// between the two reads of the next unannounced `getdata`, or before the
+    /// next startup recheck reads its inputs.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn set_between_relay_reads(&self, hook: impl FnOnce() + Send + 'static) {
@@ -10030,8 +10031,14 @@ impl MempoolHub {
         rules: TxRules,
     ) -> RecheckOutcome {
         let inputs = self.recheck_prevouts(txid, wtxid, tx);
+        if let Err(RecheckSourceError::Gone) = inputs {
+            return RecheckOutcome::Gone;
+        }
         // After the inputs: a block that mines this tx spends them, and one
         // that connects during the read must not look like a double spend.
+        // The spend shows before `tx.head` lists the block, so a miss says
+        // the tx is not mined only when this, read first, is true.
+        let head_complete = self.query.head_covers_fence();
         if let Some(outcome) = self.recheck_confirmed_entry(txid, wtxid) {
             return outcome;
         }
@@ -10043,6 +10050,7 @@ impl MempoolHub {
             Ok(prevouts) => prevouts,
             Err(RecheckSourceError::Gone) => return RecheckOutcome::Gone,
             Err(RecheckSourceError::Unread) => return RecheckOutcome::Deferred,
+            Err(RecheckSourceError::Bad(_)) if !head_complete => return RecheckOutcome::Deferred,
             Err(RecheckSourceError::Bad(reason)) => {
                 return self.drop_rechecked(txid, wtxid, reason);
             }
