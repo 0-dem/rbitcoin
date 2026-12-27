@@ -273,36 +273,51 @@ release_check_lock_versions() {
   done < <(release_lock_files)
 }
 
-# Fold changelog.d/*.md into ## [Unreleased], then delete those files.
-# README.md is the pointer, not a note. thanks.md is the one-shot thanks
-# paragraph for ### Highlights, not a category fragment. First non-empty
-# line of a fragment is the Keep a Changelog category; the rest is the
-# bullet text.
-release_changelog_absorb_fragments() {
-  local dir="$ROOT/changelog.d"
-  [[ -d "$dir" ]] || return 0
-  local files=() f base cat scratch categories
-  shopt -s nullglob
-  files=("$dir"/*.md)
-  shopt -u nullglob
-  local pending=()
-  for f in "${files[@]}"; do
-    base="$(basename "$f")"
-    [[ "$base" == "README.md" || "$base" == "thanks.md" ]] && continue
-    pending+=("$f")
+# changelog.d category fragments, one path a line. README.md is the pointer,
+# not a note. thanks.md is the one-shot thanks paragraph for ### Highlights.
+release_changelog_fragments() {
+  local f
+  for f in "$ROOT"/changelog.d/*.md; do
+    case "${f##*/}" in
+      "*.md" | README.md | thanks.md) ;;
+      *) printf '%s\n' "$f" ;;
+    esac
   done
+}
+
+# The first non-empty line of a fragment is its Keep a Changelog category and
+# the rest is bullets. The gate runs this on every pull, and a cut runs it
+# before it writes any file.
+release_check_fragments() {
+  local f cat extra
+  while IFS= read -r f; do
+    cat="$(awk 'NF { print; exit }' "$f")"
+    case "$cat" in
+      Added | Changed | Deprecated | Removed | Fixed | Security) ;;
+      *)
+        release_die "changelog.d/${f##*/} category must be Added, Changed, Deprecated, Removed, Fixed, or Security (got: ${cat:-empty})"
+        ;;
+    esac
+    extra="$(awk 'NF && !seen { seen = 1; next }
+      /^(Added|Changed|Deprecated|Removed|Fixed|Security)[[:space:]]*$/ || /^#+ / { print; exit }' "$f")"
+    [[ -z "$extra" ]] || \
+      release_die "changelog.d/${f##*/} has '$extra' after its category: one category per file, and no headings"
+  done < <(release_changelog_fragments)
+}
+
+# Fold changelog.d/*.md into ## [Unreleased], then delete those files.
+# release_check_fragments has passed.
+release_changelog_absorb_fragments() {
+  local pending=() f cat scratch categories
+  while IFS= read -r f; do
+    pending+=("$f")
+  done < <(release_changelog_fragments)
   ((${#pending[@]})) || return 0
 
   scratch="$(mktemp -d "${TMPDIR:-/tmp}/rbitcoin-clfrag.XXXXXX")"
   categories=(Added Changed Deprecated Removed Fixed Security)
   for f in "${pending[@]}"; do
     cat="$(awk 'NF { print; exit }' "$f")"
-    case "$cat" in
-      Added | Changed | Deprecated | Removed | Fixed | Security) ;;
-      *)
-        release_die "changelog.d/$(basename "$f") category must be Added, Changed, Deprecated, Removed, Fixed, or Security (got: ${cat:-empty})"
-        ;;
-    esac
     awk 'BEGIN { skipped = 0 } !skipped && NF { skipped = 1; next } { print }' "$f" >>"$scratch/$cat.md"
     printf '\n' >>"$scratch/$cat.md"
   done
