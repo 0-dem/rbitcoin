@@ -35,15 +35,16 @@ pub fn lock_busy_msg(dir: &Path) -> String {
 
 /// Exclusive-lock the datadir and, when set, `--datadir-cold`.
 pub fn lock_node_dirs(config: &NodeConfig) -> Result<DirLocks, NodeError> {
+    let cold = config.datadir.cold.as_ref();
+    if cold.is_some_and(|cold| same_dir(config.datadir.path(), cold)) {
+        return Err(NodeError::Config(
+            "datadir-cold must differ from datadir".into(),
+        ));
+    }
     let mut locks = DirLocks {
         _files: vec![lock_dir(config.datadir.path())?],
     };
-    if let Some(cold) = &config.datadir.cold {
-        if same_dir(config.datadir.path(), cold) {
-            return Err(NodeError::Config(
-                "datadir-cold must differ from datadir".into(),
-            ));
-        }
+    if let Some(cold) = cold {
         locks._files.push(lock_dir(cold)?);
     }
     Ok(locks)

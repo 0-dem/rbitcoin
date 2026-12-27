@@ -101,6 +101,7 @@ fn a_cold_dir_that_links_to_the_datadir_is_a_config_error() {
         format!("{err}"),
         "configuration error: datadir-cold must differ from datadir"
     );
+    assert!(!dir.join(".lock").exists(), "refused before any lock");
 }
 
 /// A duplicated fd shares the flock. Dropping the guard must release it,
