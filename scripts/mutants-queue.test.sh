@@ -528,8 +528,8 @@ for pat in \
 done
 assert_ok "nightly list passes EXCLUDE_ARGS" \
   grep -Fq -- '"${EXCLUDE_ARGS[@]}" --list' "$NIGHTLY"
-assert_ok "nightly phase-1 and phase-2 runs pass EXCLUDE_ARGS" \
-  test "$(grep -Fc -- '"${EXCLUDE_ARGS[@]}"' "$NIGHTLY")" -eq 3
+assert_ok "every nightly cargo mutants run passes EXCLUDE_ARGS" \
+  test "$(grep -Fc -- '"${EXCLUDE_ARGS[@]}"' "$NIGHTLY")" -eq 4
 WF="$ROOT/.github/workflows/mutants.yml"
 CI="$ROOT/.github/workflows/ci.yml"
 assert_ok "nightly cron is 00:47 UTC" \
@@ -552,9 +552,9 @@ assert_ok "nightly keeps the names of the tests that caught" \
   grep -q 'QUEUE_PY" catches' "$NIGHTLY"
 assert_ok "a batch cut by the deadline is recorded before the job stops" \
   awk '/QUEUE_PY" record/{r=NR} /budget exhausted/{t=NR} END{exit !(r && t && r<t)}' "$NIGHTLY"
-assert_ok "a batch is recorded before the catch report is read" \
+assert_ok "a batch is recorded before the dependents' catch report is read" \
   awk '/QUEUE_PY" record/{r=NR} /QUEUE_PY" catches/{c=NR} END{exit !(r && c && r<c)}' "$NIGHTLY"
-assert_ok "crate run and dependent run are separate cargo mutants commands" \
+assert_ok "crate run, pread rerun, and dependent run are separate cargo mutants commands" \
   python3 -c '
 import pathlib, sys
 text = pathlib.Path(sys.argv[1]).read_text()
@@ -567,14 +567,19 @@ for line in text.splitlines():
             cmds.append(" ".join(part.strip().strip("\\") for part in buf))
             buf = []
         continue
-    if "cargo mutants" in line and "--list" not in line:
+    if "cargo mutants" in line and "--list" not in line and not line.lstrip().startswith("#"):
         if line.rstrip().endswith("\\"):
             buf = [line]
         else:
             cmds.append(line.strip())
 runs = [c for c in cmds if "cargo mutants" in c and "--list" not in c]
-assert len(runs) == 2, runs
-phase1, phase2 = runs
+assert len(runs) == 3, runs
+phase1, pread, phase2 = runs
+assert "RBITCOIN_IO=pread" in pread, pread
+assert "--test-package \"$pkg\"" in pread and "--iterate" in pread, pread
+# Unmutated tests that fail under pread must not read as a catch.
+assert "--baseline=skip" not in pread and "--timeout" not in pread, pread
+assert "RBITCOIN_IO" not in phase1 + phase2, (phase1, phase2)
 assert "--test-package" in phase1, phase1
 assert "--baseline=skip" not in phase1, phase1
 assert "--test-workspace" not in phase1, phase1
@@ -613,8 +618,8 @@ cat >"$job/bin/cargo" <<'EOF'
 case "$1" in
   test) exit 0 ;;
   metadata)
-    echo '{"packages":[{"name":"a","manifest_path":"/w/crates/a/Cargo.toml","dependencies":[]},
-      {"name":"b","manifest_path":"/w/crates/b/Cargo.toml","dependencies":[{"name":"a","kind":null}]}]}'
+    echo '{"packages":[{"name":"rbitcoin-store","manifest_path":"/w/crates/a/Cargo.toml","dependencies":[]},
+      {"name":"b","manifest_path":"/w/crates/b/Cargo.toml","dependencies":[{"name":"rbitcoin-store","kind":null}]}]}'
     exit 0 ;;
 esac
 args=" $* "
@@ -629,7 +634,8 @@ while (($#)); do
   case "$1" in --output) out=$2 ;; --re) regexes+=("$2") ;; esac
   shift
 done
-if [[ "$args" == *" --iterate "* ]]; then phase=deps; else phase=crate; fi
+if [[ -n "${RBITCOIN_IO:-}" ]]; then phase=$RBITCOIN_IO
+elif [[ "$args" == *" --iterate "* ]]; then phase=deps; else phase=crate; fi
 mkdir -p "$out/mutants.out/log"
 : >>"$out/mutants.out/caught.txt"
 for re in "${regexes[@]}"; do
@@ -643,8 +649,8 @@ for re in "${regexes[@]}"; do
     printf '{"outcomes":[{"scenario":{"Mutant":{"name":"%s"}},"summary":"CaughtMutant","log_path":"log/y.log"}]}' \
       "$name" >"$out/mutants.out/outcomes.json"
   fi
-  if [[ "$phase $kind" == "deps caught" ]]; then
-    echo 'test b::journey ... FAILED' >"$out/mutants.out/log/x.log"
+  if [[ "$phase $kind" =~ ^(deps|pread)\ caught$ ]]; then
+    echo "test $phase::journey ... FAILED" >"$out/mutants.out/log/x.log"
     printf '{"outcomes":[{"scenario":{"Mutant":{"name":"%s"}},"summary":"CaughtMutant","log_path":"log/x.log"}]}' \
       "$name" >"$out/mutants.out/outcomes.json"
   fi
@@ -669,17 +675,19 @@ nightly() {
 statuses() { grep -v '^#' "$job/out/ledger.tsv" | cut -f2 | sort | tr '\n' ' '; }
 A=crates/a/src/lib.rs
 printf '%s\t%s\t%s\n' crate "$A:1:" caught crate "$A:2:" MISSED crate "$A:3:" MISSED \
-  crate crates/b/src/lib.rs:1: MISSED deps "$A:2:" caught deps "$A:3:" MISSED >"$job/answers"
+  crate crates/b/src/lib.rs:1: MISSED deps "$A:2:" caught deps "$A:3:" MISSED \
+  pread "$A:2:" MISSED pread "$A:3:" MISSED >"$job/answers"
 assert_ok "a whole job runs" nightly
 assert_ok "the job runs each compiled mutant once and reruns crate misses only" \
   test "$(sort "$job/runs")" = "$(printf '%s\n' \
     "crate $A:1:3: replace + with - in f" "crate $A:2:3: replace + with - in f" \
     "crate $A:3:3: replace + with - in f" "crate crates/b/src/lib.rs:1:3: replace + with - in g" \
-    "deps $A:2:3: replace + with - in f" "deps $A:3:3: replace + with - in f")"
+    "deps $A:2:3: replace + with - in f" "deps $A:3:3: replace + with - in f" \
+    "pread $A:2:3: replace + with - in f" "pread $A:3:3: replace + with - in f")"
 assert_ok "the job lists the confirmed misses" \
   test "$(cut -d' ' -f2 "$job/out/missed.txt")" = "$(printf '%s\n' "$A:3:3:" crates/b/src/lib.rs:1:3:)"
 assert_ok "the job names the test behind a dependent catch" \
-  test "$(cat "$job/out/deps-catches.txt")" = "$A:2:3: replace + with - in f"$'\t''b::journey'
+  test "$(cat "$job/out/deps-catches.txt")" = "$A:2:3: replace + with - in f"$'\t''deps::journey'
 sed -i "/^deps\t/d" "$job/answers"
 rm "$job/out/ledger.tsv"
 assert_ok "a dependent run that reports nothing does not fail the job" nightly
@@ -691,6 +699,64 @@ nightly
 assert_ok "a second job carries the known miss" nightly
 assert_ok "and does not run its dependents" bash -c '! grep -q "^deps .*:3:3:" "$1"' _ "$job/runs"
 assert_ok "and still lists it" grep -q ':3:3: .*(carried, dependents last ran ' "$job/out/missed.txt"
+
+assert_ok "or its pread rerun" bash -c '! grep -q "^pread .*:3:3:" "$1"' _ "$job/runs"
+
+# The store's suite again, on the libc backend. A catch there, or a hang, is
+# the crate's own, so the dependents do not run.
+break_queue() { # subcommand: mutants_queue.py fails when asked for it
+  printf '%s\n' 'import runpy, sys' "if sys.argv[1] == '$1': sys.exit(3)" \
+    "sys.argv[0] = '$job/queue.py'" "runpy.run_path('$job/queue.py', run_name='__main__')" \
+    >"$job/repo/scripts/mutants_queue.py"
+}
+pread_says() { # answer for line 2, answer for line 3; a new ledger
+  sed -i "/^pread\t/d" "$job/answers"
+  printf '%s\t%s\t%s\n' pread "$A:2:" "$1" pread "$A:3:" "$2" >>"$job/answers"
+  rm -f "$job/out/ledger.tsv"
+}
+cp "$job/answers" "$job/answers.keep"
+cp "$job/repo/scripts/mutants_queue.py" "$job/queue.py"
+pread_says caught TIMEOUT
+assert_ok "a job whose pread rerun catches every miss runs" nightly
+assert_ok "a pread catch and a pread hang are caught" \
+  test "$(statuses)" = "caught caught caught missed "
+assert_ok "and no dependent runs on them" bash -c '! grep -q "^deps " "$1"' _ "$job/runs"
+assert_ok "the job names the test behind a pread catch" \
+  test "$(cat "$job/out/pread-catches.txt")" = "$A:2:3: replace + with - in f"$'\t''pread::journey'
+rm "$job/out/ledger.tsv"
+break_queue catches
+assert_ok "a pread catch report that fails does not fail the job" nightly
+assert_ok "or lose the batch" test "$(statuses)" = "caught caught caught missed "
+cp "$job/queue.py" "$job/repo/scripts/mutants_queue.py"
+
+pread_says caught CUT
+assert_ok "a job the deadline cuts in the pread rerun succeeds" nightly
+assert_ok "the finished pread result is kept, the cut one is unverified, the rest wait" \
+  test "$(statuses)" = "caught caught untested unverified "
+
+# The unmutated suite fails on pread: no results. io_uring says nothing about
+# these, so they are not confirmed misses.
+pread_says "" ""
+assert_ok "a job whose pread rerun gives no results runs" nightly
+assert_ok "a miss with no pread result is unverified" \
+  test "$(statuses)" = "caught missed unverified unverified "
+assert_ok "and its dependents do not run" bash -c '! grep -q "^deps " "$1"' _ "$job/runs"
+nightly
+assert_ok "a second job like that makes it stuck, so it does not hold the queue" \
+  test "$(statuses)" = "caught missed stuck stuck "
+# A struct-field delete that --re did not filter: pread ran it, the crate run did not.
+printf 'MISSED   %s in 1s build + 1s test\n' "$two" >"$tmp/x1.log"
+printf 'MISSED   %s in 1s build + 1s test\n' "$two" "$d1" >"$tmp/x-pread.log"
+printf '%s\n' "$two" "$d1" >"$tmp/x-slice.txt"
+assert_ok "a pread result for a mutant with no crate result is not a miss" \
+  test "$(python3 "$PY" due --ledger "$tmp/l.tsv" --keys "$tmp/keys.tsv" --today 2027-01-01 \
+    --slice "$tmp/x-slice.txt" --phase1 "$tmp/x1.log" --pread "$tmp/x-pread.log")" = "$two"
+cp "$job/answers.keep" "$job/answers"
+
+break_queue due
+rm "$job/out/ledger.tsv"
+assert_fail_quiet "a job that cannot list its misses fails instead of skipping the reruns" nightly
+cp "$job/queue.py" "$job/repo/scripts/mutants_queue.py"
 
 # The deadline lands inside the dependent run.
 rm "$job/out/ledger.tsv"

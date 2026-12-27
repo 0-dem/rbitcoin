@@ -3,8 +3,9 @@
 
 The ledger has one row per listed mutant. Each job queues unfinished misses
 first, then mutants never tested, then the rest, least recently tested
-first. A file batch runs that crate's tests. A miss is run again against the
-packages that link the crate, and only that pair of results is a miss.
+first. A file batch runs that crate's tests. A store miss runs them again on
+the pread backend. A miss is then run against the packages that link the
+crate, and only a miss in every one of those runs is a miss.
 """
 
 from __future__ import annotations
@@ -91,7 +92,7 @@ class Row:
     ``caught``      a test failed or timed out in the crate, or failed in a dependent
     ``unviable``    does not build
     ``missed``      the crate and its dependents both pass
-    ``unverified``  the crate passes and the dependents did not finish
+    ``unverified``  the crate passes and a rerun it needs did not finish
     ``stuck``       ``STUCK_AFTER`` runs in a row gave no result
     """
 
@@ -360,6 +361,21 @@ def outcomes(log: str) -> dict[str, tuple[str, str]]:
     return found
 
 
+def with_pread(crate: dict, pread: dict | None) -> dict:
+    """The crate results, with the pread rerun's in place of its misses.
+
+    ``pread`` is None when no such run started. A miss that run gave no
+    result for becomes ``UNRUN``: io_uring alone does not confirm it. A pread
+    result for any other name was not asked for.
+    """
+    if pread is None:
+        return crate
+    return {
+        name: pread.get(name, ("UNRUN", found[1])) if found[0] == "MISSED" else found
+        for name, found in crate.items()
+    }
+
+
 def carried(row: Row, today: str) -> bool:
     """A known miss whose dependents ran recently enough to believe."""
     if row.status != "missed" or not row.deps_at:
@@ -430,7 +446,12 @@ def record(
                 no_result(row)
             continue
         finished += 1
-        if kind != "MISSED":
+        if kind == "UNRUN" and not carried(row, today):
+            row.status, row.last_run = "unverified", today
+            if not cut:
+                no_result(row)
+            continue
+        if kind not in ("MISSED", "UNRUN"):
             settle(row, closed[kind])
             continue
         if has_dependents and carried(row, today):
@@ -529,9 +550,11 @@ def main(argv: list[str]) -> int:
     queue_p.add_argument("--today", required=True)
 
     due_p = command("due", "--ledger", "--keys", "--slice", "--phase1")
+    due_p.add_argument("--pread", type=Path)
     due_p.add_argument("--today", required=True)
 
     rec_p = command("record", "--ledger", "--keys", "--slice", "--phase1", "--missed")
+    rec_p.add_argument("--pread", type=Path)
     rec_p.add_argument("--phase2", type=Path)
     rec_p.add_argument("--has-dependents", action="store_true")
     rec_p.add_argument("--cut", action="store_true")
@@ -559,6 +582,11 @@ def main(argv: list[str]) -> int:
     command("dependent-timeout").add_argument("--seconds", type=int, required=True)
 
     args = parser.parse_args(argv)
+
+    def crate_results() -> dict:
+        pread = outcomes(args.pread.read_text()) if args.pread else None
+        return with_pread(outcomes(args.phase1.read_text()), pread)
+
     if args.cmd == "queue":
         mutants = _names(args.list)
         if not mutants:
@@ -574,9 +602,9 @@ def main(argv: list[str]) -> int:
         args.out_keys.write_text("".join(f"{name}\t{key}\n" for name, key in keys.items()))
         print(len(fresh), len(backlog))
     elif args.cmd == "due":
-        crate = outcomes(args.phase1.read_text())
+        rows = read_ledger(args.ledger)
         for name in due_misses(
-            read_ledger(args.ledger), _read_keys(args.keys), _names(args.slice), crate, args.today
+            rows, _read_keys(args.keys), _names(args.slice), crate_results(), args.today
         ):
             print(name)
     elif args.cmd == "record":
@@ -585,7 +613,7 @@ def main(argv: list[str]) -> int:
             rows,
             _read_keys(args.keys),
             _names(args.slice),
-            outcomes(args.phase1.read_text()),
+            crate_results(),
             outcomes(args.phase2.read_text()) if args.phase2 else None,
             args.has_dependents,
             args.cut,
