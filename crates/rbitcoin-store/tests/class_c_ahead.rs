@@ -933,3 +933,39 @@ fn class_c_flush_syncs_the_final_length_under_one_barrier() {
     t.flush().unwrap();
     assert!(rbitcoin_store::file::take_sync_barrier_trace().is_empty());
 }
+
+/// Dirty Class C tables flushed together share one overlapped barrier: the
+/// flush does not sync them one after another. `HeaderTxsTable` flushes its
+/// `first` and `count` tables in one call.
+#[cfg(debug_assertions)]
+#[test]
+fn class_c_flush_syncs_several_dirty_tables_in_one_barrier() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("class-c-one-barrier").unwrap();
+    let t = rbitcoin_store::HeaderTxsTable::create(&dir.path).unwrap();
+    let write = rbitcoin_store::ClassCWrite::new();
+    for h in 1..=600u64 {
+        t.put_range(&write, Fk(h), Fk(h), 1).unwrap();
+    }
+    let first = t.first.file.path().to_path_buf();
+    let count = t.count.file.path().to_path_buf();
+    assert_ne!(first, count);
+
+    rbitcoin_store::file::arm_sync_barrier_trace(&[]);
+    t.flush().unwrap();
+    let barriers = rbitcoin_store::file::take_sync_barrier_trace();
+    assert!(!class_c_mark(&dir.path).exists(), "the mark is cleared");
+
+    let touching: Vec<_> = barriers
+        .iter()
+        .filter(|b| b.synced.contains(&first) || b.synced.contains(&count))
+        .collect();
+    assert_eq!(
+        touching.len(),
+        1,
+        "both tables sync in one barrier, not one each: {barriers:?}"
+    );
+    assert!(
+        touching[0].synced.contains(&first) && touching[0].synced.contains(&count),
+        "the barrier names both tables: {barriers:?}"
+    );
+}
