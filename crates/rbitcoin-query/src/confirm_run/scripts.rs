@@ -45,9 +45,7 @@ pub fn take_script_jobs(
         }
         p.jobs.shrink_to_fit();
     }
-    if n_skip > 0 {
-        crate::note_confirm(&stats.script_skip_mempool, n_skip);
-    }
+    crate::note_confirm(&stats.script_skip_mempool, n_skip);
     crate::note_confirm(&stats.script_jobs, jobs.len() as u64);
     (jobs, heights)
 }
@@ -65,10 +63,8 @@ pub fn outcome_from(
     let mut held = batch.trust_warns;
     held.append(&mut trust_script_warns);
     let trust_script_warns = held;
-    if idx_asm_ns > 0 {
-        crate::note_confirm(&batch.stats.idx_asm_ns, idx_asm_ns);
-        crate::note_confirm(&batch.stats.blockfilter_ns, idx_asm_ns);
-    }
+    crate::note_confirm(&batch.stats.idx_asm_ns, idx_asm_ns);
+    crate::note_confirm(&batch.stats.blockfilter_ns, idx_asm_ns);
     ConfirmScriptOutcome {
         batch: ScriptOkBatch {
             epoch: batch.epoch,

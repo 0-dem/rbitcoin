@@ -81,9 +81,7 @@ pub fn submit_queued<'a>(
     let t_head = std::time::Instant::now();
     let drain = super::head_drain::submit_head_insert(query.store(), queued);
     let head_sub_ns = t_head.elapsed().as_nanos() as u64;
-    if head_sub_ns > 0 {
-        crate::note_confirm(&query.confirm_stats().write_head_sub_ns, head_sub_ns);
-    }
+    crate::note_confirm(&query.confirm_stats().write_head_sub_ns, head_sub_ns);
     drain
 }
 
@@ -98,9 +96,7 @@ fn join_head_drain(
     let t_join = Instant::now();
     let joined = drain.join_restore();
     let drain_join_ns = t_join.elapsed().as_nanos() as u64;
-    if drain_join_ns > 0 {
-        crate::note_confirm(&query.confirm_stats().write_drain_join_ns, drain_join_ns);
-    }
+    crate::note_confirm(&query.confirm_stats().write_drain_join_ns, drain_join_ns);
     joined
 }
 
@@ -369,18 +365,10 @@ fn write_phase_inner(
         }
     };
     ensure_ns = ensure_ns.saturating_add(t_ens.elapsed().as_nanos() as u64);
-    if class_a_ns > 0 {
-        crate::note_confirm(&query.confirm_stats().class_a_ns, class_a_ns);
-    }
-    if ensure_ns > 0 {
-        crate::note_confirm(&query.confirm_stats().ensure_layout_ns, ensure_ns);
-    }
-    if plan_take_ns > 0 {
-        crate::note_confirm(&query.confirm_stats().write_plan_take_ns, plan_take_ns);
-    }
-    if create_map_ns > 0 {
-        crate::note_confirm(&query.confirm_stats().write_create_map_ns, create_map_ns);
-    }
+    crate::note_confirm(&query.confirm_stats().class_a_ns, class_a_ns);
+    crate::note_confirm(&query.confirm_stats().ensure_layout_ns, ensure_ns);
+    crate::note_confirm(&query.confirm_stats().write_plan_take_ns, plan_take_ns);
+    crate::note_confirm(&query.confirm_stats().write_create_map_ns, create_map_ns);
 
     // Flag off: tx.head insert overlaps structural, Class C, and annotate.
     // Flag on: the keys stay in this Vec until annotate returns, then insert.
@@ -441,12 +429,10 @@ fn write_phase_inner(
         let class_c_join_ns = class_c_wall_ns
             .saturating_sub(class_c_ns)
             .saturating_sub(tip_flush_wait_ns);
-        if class_c_join_ns > 0 {
-            crate::note_confirm(
-                &query.confirm_stats().write_class_c_join_ns,
-                class_c_join_ns,
-            );
-        }
+        crate::note_confirm(
+            &query.confirm_stats().write_class_c_join_ns,
+            class_c_join_ns,
+        );
 
         let seal = std::mem::take(&mut batch.index_seal);
         let idx_put_ns = super::index::seal_live_indexes(query, seal);
@@ -457,10 +443,8 @@ fn write_phase_inner(
         // The tip is already published. Prune only once the rows just sealed
         // cover the height that prune would drop.
         query.prune_seqsigwit_after_tweak_seal()?;
-        if idx_put_ns > 0 {
-            crate::note_confirm(&query.confirm_stats().idx_put_ns, idx_put_ns);
-            crate::note_confirm(&query.confirm_stats().blockfilter_ns, idx_put_ns);
-        }
+        crate::note_confirm(&query.confirm_stats().idx_put_ns, idx_put_ns);
+        crate::note_confirm(&query.confirm_stats().blockfilter_ns, idx_put_ns);
 
         // Historical slots are a directory insert. The tail page is one
         // append, not a random sweep, so this does not take the spindle.

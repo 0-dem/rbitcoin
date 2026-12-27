@@ -2314,7 +2314,7 @@ fn packed_encode_decode_flags_and_error_arms() {
         // Spender lives in spent.body — txout decode leaves fields null.
         assert!(d.spender_field.is_null());
         assert!(!d.multi_spender);
-        let _ = o.encoded_len();
+        assert!(e.len() <= OutputRecord::encoded_len_for_script(o.script.len()));
     }
     assert!(matches!(
         OutputRecord::decode_at(&[]),

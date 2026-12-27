@@ -480,14 +480,14 @@ impl OutputRecord {
         out[flags_at] = DisjointBits::place_above(u64::from(kind), u64::from(exp), 4) as u8;
     }
 
-    /// Capacity upper bound matching [`Self::encoded_len`] without an [`OutputRecord`].
+    /// Upper bound of one encoded output (not byte-exact).
     #[inline]
     pub fn encoded_len_for_script(script_len: usize) -> usize {
         1 + 10 + 9 + script_len
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + 10 + 9 + self.script.len());
+        let mut out = Vec::with_capacity(Self::encoded_len_for_script(self.script.len()));
         self.encode_into(&mut out);
         out
     }
@@ -549,11 +549,6 @@ impl OutputRecord {
             return Err(StoreError::Corrupt("output trailing bytes"));
         }
         Ok(rec)
-    }
-
-    /// Capacity upper bound for encode buffers (not byte-exact).
-    pub fn encoded_len(&self) -> usize {
-        1 + 10 + 9 + self.script.len()
     }
 
     /// Sole-spender slot length in `spent.body`.
@@ -3598,16 +3593,6 @@ impl TxTable {
         if txstat.len() != items.len() {
             return Err(StoreError::Corrupt("txstat batch length"));
         }
-        let est_out: usize = items
-            .iter()
-            .map(|(_tx, _ins, outs)| {
-                16 + TxRecord::BODY_META_LEN + outs.iter().map(|o| o.encoded_len()).sum::<usize>()
-            })
-            .sum();
-        let est_seqsigwit: usize = items
-            .iter()
-            .map(|(_tx, ins, _outs)| 16 + ins.iter().map(|i| i.encoded_len()).sum::<usize>())
-            .sum();
         let base = self.body.count();
         if (!self.prune_seqsigwit_mode() && self.seqsigwit.count() != base)
             || self.spent.count() != base
@@ -3624,8 +3609,8 @@ impl TxTable {
             let spent = self.spent.prepare_sized(&spent_lens(&n_outs))?;
             let (fks, _loc) = self.append_stems_one_wave(
                 items.len(),
-                est_out,
-                est_seqsigwit,
+                0,
+                0,
                 &n_outs,
                 |i, buf| {
                     let (tx, ins, outs) = &items[i];
@@ -3680,20 +3665,10 @@ impl TxTable {
         let pins: Vec<&P> = items.iter().map(|(pin, _)| pin).collect();
         let edges: Vec<Vec<crate::input::InputEdge>> =
             items.iter().map(|(_, ins)| input_edges(ins)).collect();
-        let est_seqsigwit: usize = items
-            .iter()
-            .map(|(_, ins)| 16 + ins.iter().map(|i| i.encoded_len()).sum::<usize>())
-            .sum();
         let secret = self.secret.clone();
-        self.put_pins_with_edges(
-            &pins,
-            index,
-            txstat,
-            header_ranges,
-            &edges,
-            est_seqsigwit,
-            |i, buf| encode_seqsigwit_with_secret(&items[i].1, buf, Some(&secret)),
-        )
+        self.put_pins_with_edges(&pins, index, txstat, header_ranges, &edges, 0, |i, buf| {
+            encode_seqsigwit_with_secret(&items[i].1, buf, Some(&secret))
+        })
     }
 
     #[allow(clippy::too_many_arguments)] // same wave as append_stems_one_wave

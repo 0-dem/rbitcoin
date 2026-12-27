@@ -319,9 +319,7 @@ pub fn wire_blocks_to_arcs(query: &Query, blocks: &[(Height, Block)]) -> Vec<Wir
         })
         .collect();
     let ns = t.elapsed().as_nanos() as u64;
-    if ns > 0 {
-        crate::note_confirm(&query.confirm_stats().phase_prep_wire_arc_ns, ns);
-    }
+    crate::note_confirm(&query.confirm_stats().phase_prep_wire_arc_ns, ns);
     arcs
 }
 

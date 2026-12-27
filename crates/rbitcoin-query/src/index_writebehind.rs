@@ -514,9 +514,7 @@ pub struct IndexStageMs {
 impl IndexStageMs {
     #[doc(hidden)]
     pub fn add_ns(slot: &AtomicU64, ns: u64) {
-        if ns > 0 {
-            slot.fetch_add(ns, Ordering::Relaxed);
-        }
+        crate::note_confirm(slot, ns);
     }
 
     #[doc(hidden)]

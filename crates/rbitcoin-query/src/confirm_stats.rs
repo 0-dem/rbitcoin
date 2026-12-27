@@ -6,6 +6,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// Callers do not check for zero. This does, so that a stage that did no work
+/// does not write to a counter other threads share.
 #[inline]
 pub fn add(a: &AtomicU64, n: u64) {
     if n > 0 {

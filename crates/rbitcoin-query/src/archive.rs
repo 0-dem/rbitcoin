@@ -16,7 +16,8 @@
 use super::*;
 use rbitcoin_store::{
     encode_seqsigwit_with_secret, encode_txout_meta_and_outs, encode_unspent_output_into_secret,
-    encode_wire_seqsigwit_input, seqsigwit_input_len_upper, InputEdge, PackedCreate,
+    encode_wire_seqsigwit_input, seqsigwit_input_len_upper, txout_len_upper, InputEdge,
+    PackedCreate,
 };
 use std::sync::{Arc, Mutex};
 
@@ -93,14 +94,9 @@ struct PackedBlockOuts {
 impl PackedBlockOuts {
     fn from_block(block: &bitcoin::Block) -> Self {
         let n = block.txdata.len();
-        let mut n_out = 0usize;
-        let mut script_len = 0usize;
-        for tx in &block.txdata {
-            n_out += tx.output.len();
-            for o in &tx.output {
-                script_len += o.script_pubkey.len();
-            }
-        }
+        let outs = || block.txdata.iter().flat_map(|tx| &tx.output);
+        let n_out = outs().count();
+        let script_len = outs().map(|o| o.script_pubkey.len()).sum();
         let mut tx_start = Vec::with_capacity(n.saturating_add(1));
         let mut values = Vec::with_capacity(n_out);
         let mut scripts = Vec::with_capacity(script_len);
@@ -492,36 +488,24 @@ impl PackedCreate for CreatePinInner {
         self.n_out() as u32
     }
     fn packed_outs_est(&self) -> usize {
-        let scripts: usize = match self {
-            Self::Records { outs, .. } => outs.iter().map(|o| o.encoded_len()).sum(),
+        match self {
+            Self::Records { outs, .. } => txout_len_upper(outs.iter().map(|o| o.script.len())),
             Self::Wire {
                 shared, tx_index, ..
             } => match shared.bytes() {
                 Some(WireBytes::Outs(blob)) => {
                     let (start, end) = blob.output_range(*tx_index).unwrap_or((0, 0));
-                    blob.script_at
-                        .get(start..end)
-                        .map(|rows| {
-                            rows.iter()
-                                .map(|(_, len)| OutputRecord::encoded_len_for_script(*len as usize))
-                                .sum()
-                        })
-                        .unwrap_or(0)
+                    let rows = blob.script_at.get(start..end).unwrap_or_default();
+                    txout_len_upper(rows.iter().map(|(_, len)| *len as usize))
                 }
-                Some(WireBytes::Block(block)) => block
-                    .txdata
-                    .get(*tx_index as usize)
-                    .map(|tx| {
-                        tx.output
-                            .iter()
-                            .map(|o| OutputRecord::encoded_len_for_script(o.script_pubkey.len()))
-                            .sum()
-                    })
-                    .unwrap_or(0),
-                None => 0,
+                Some(WireBytes::Block(block)) => {
+                    let tx = block.txdata.get(*tx_index as usize);
+                    let outs = tx.into_iter().flat_map(|tx| &tx.output);
+                    txout_len_upper(outs.map(|o| o.script_pubkey.len()))
+                }
+                None => txout_len_upper(std::iter::empty()),
             },
-        };
-        16 + TxRecord::BODY_META_LEN + scripts
+        }
     }
     fn encode_txout_body(&self, buf: &mut Vec<u8>, secret: Option<&rbitcoin_store::StoreSecret>) {
         match self {
@@ -1753,7 +1737,7 @@ impl Query {
             let ins_bytes = wire_seqsigwit_upper(tx_wire);
             let pin = CreatePinInner::wire_share(&mut block_shared, &block, tx_index, tx);
             body_est = body_est
-                .saturating_add((1 + TxRecord::ENCODED_LEN) as u64)
+                .saturating_add(TxRecord::ENCODED_LEN as u64)
                 .saturating_add(ins_bytes)
                 .saturating_add(pin.packed_outs_est() as u64);
             batch_pin.push(std::sync::Arc::clone(&pin));

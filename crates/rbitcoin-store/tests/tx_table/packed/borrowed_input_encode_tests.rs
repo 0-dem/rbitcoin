@@ -119,7 +119,7 @@ fn packed_len_pins_outs_estimate() {
         output_count: 1,
     };
     let outs = vec![OutputRecord::unspent(50_000, vec![0x51])];
-    let expect = 16 + TxRecord::BODY_META_LEN + outs[0].encoded_len();
+    let expect = 16 + TxRecord::BODY_META_LEN + OutputRecord::encoded_len_for_script(1);
     let pin = std::sync::Arc::new((tx, outs));
     assert_eq!(pin.packed_outs_est(), expect);
 }
