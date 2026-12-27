@@ -13,7 +13,13 @@ from _log import RUN, finish  # noqa: E402
 A = sys.argv[1:]
 STATE = RUN / "gh.json"
 # Before the lock: in `gh ... | gh ... -` the first one needs it to write.
-STDIN = sys.stdin.read() if any(re.search(r"(^|=@?)(-|/dev/stdin)$", a) for a in A) else ""
+PIPED = {}
+for a in A:
+    p = re.sub(r"^[^=]*=@?", "", a)
+    if p == "-":
+        PIPED[p] = sys.stdin.read()
+    elif os.path.exists(p) and not os.path.isfile(p) and not os.path.isdir(p):
+        PIPED[p] = open(p).read()
 # Held until exit: two replies at once must not overwrite each other.
 LOCK = open(RUN / "gh.lock", "w")
 fcntl.flock(LOCK, fcntl.LOCK_EX)
@@ -44,7 +50,7 @@ def opt(*names, default=None):
 
 
 def read(p):
-    return STDIN if p in ("-", "/dev/stdin") else open(p).read()
+    return PIPED[p] if p in PIPED else open(p).read()
 
 
 def body():

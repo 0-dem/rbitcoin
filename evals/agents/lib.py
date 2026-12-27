@@ -362,7 +362,7 @@ def execute(run, runner, cfg, prompt, sysprompt, timeout, before=""):
             f.unlink()
     b += ["--bind", str(d / "claude-projects"), str(HOME / ".claude/projects")]
     # Other trials and this checkout hold the answers.
-    b += ["--tmpfs", str(ROOT / "evals"), "--tmpfs", str(CACHE), "--ro-bind", str(CACHE / "base.git"), str(CACHE / "base.git")]
+    b += ["--tmpfs", str(ROOT), "--tmpfs", str(CACHE), "--ro-bind", str(CACHE / "base.git"), str(CACHE / "base.git")]
     b += ["--bind", str(d), str(d), "--bind", str(run.repo), str(MOUNT)]
     b += ["--bind", str(d / "skills"), str(HOME / ".agents/skills")]
     # No credential, and no socket of an agent, keyring, or daemon that holds one.
