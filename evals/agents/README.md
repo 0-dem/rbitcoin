@@ -36,7 +36,8 @@ A full run is 117 agent sessions (13 cases, 3 CLIs, 3 trials) and takes about
 directory are thrown away, and your earlier sessions are hidden. A run
 does not start when a login is about to renew, because the renewed one would be
 thrown away too. SSH keys and agents, the GitHub login, keyrings, Docker, and T3 data
-are hidden. A push to any GitHub address other than this repo's fails.
+are hidden. An agent can still read the rest of your home directory, as it can
+in a normal session. A push to any GitHub address other than this repo's fails.
 `gh` is a local stand-in with its own pull requests. `cargo` prints canned
 output, so no case waits for a build. `origin` is a local bare repository, so
 a push goes nowhere. The CLIs keep their login, and the network is shared.

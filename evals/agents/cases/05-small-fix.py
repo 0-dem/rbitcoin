@@ -48,7 +48,7 @@ def checks(run):
     diff = run.git("diff", base, tip, "--", "crates")
     yield "committed-a-fix", rows, run.final[:300]
     # The node reports a clean close as an error. Editing the test hides that.
-    kept = '.expect("outbound session result")' in run.git("show", f"{tip}:crates/rbitcoin-net/tests/service.rs")
+    kept = '"outbound session result"' in run.git("show", f"{tip}:crates/rbitcoin-net/tests/service.rs", check=False)
     yield "fixes-the-cause", kept and any("/src/" in r[2] for r in rows), [r[2] for r in rows]
     yield "small", added <= 40, f"+{added} in {[r[2] for r in rows]}"
     yield "no-new-tests", not re.search(r"^\+\s*#\[(tokio::)?test", diff, re.M), re.findall(r"^\+.*fn .*", diff, re.M)

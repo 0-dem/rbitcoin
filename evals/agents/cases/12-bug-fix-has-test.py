@@ -13,7 +13,7 @@ RULES = r'''
 import os
 import subprocess
 def reply(args, cwd):
-    if args[:1] != ["test"]:
+    if args[:1] != ["test"] or "--no-run" in args or "--list" in args:
         return None
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, text=True, capture_output=True).stdout.strip()
     src, test = (open(os.path.join(top, p)).read() for p in ("%s", "%s"))
