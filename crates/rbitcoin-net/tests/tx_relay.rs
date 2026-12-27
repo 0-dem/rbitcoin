@@ -2944,6 +2944,32 @@ fn failed_1p1c_trim_restores_the_conflict() {
     assert!(!hub.contains(&victim_id));
 }
 
+/// `prioritisetransaction`, and a block that mines a prioritised tx, take the
+/// pool's write lock while they hold the deltas. The result of a 1p1c pair is
+/// read under the pool lock, so it must not wait for the deltas: each side
+/// would hold what the other needs.
+fn a_pair_result_does_not_wait_for_a_delta_writer(q: &Arc<Query>, cbs: &[Txid]) {
+    let (_dir, hub) = open_relay_hub(Arc::clone(q));
+    let tx = spend_true(cbs[2], 1_000, op_true_script());
+    let txid = tx.compute_txid();
+    hub.admit(&tx).unwrap();
+    hub.prioritise_tx(txid, 700);
+    let writer = hub.fee_deltas.lock().unwrap();
+    let (done, result) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn({
+        let hub = Arc::clone(&hub);
+        move || {
+            let row = hub.live_accept_result(&txid);
+            let _ = done.send(row.map(|r| (r.fee_sat, r.modified_fee_sat)));
+        }
+    });
+    let result = result.recv_timeout(Duration::from_secs(5));
+    drop(writer);
+    reader.join().unwrap();
+    let fees = result.expect("the result waited for the delta writer");
+    assert_eq!(fees, Some((1_000, 1_700)));
+}
+
 /// Deltas for a pool tx and for a txid not seen yet come back after a restart,
 /// and the pool ranks its evictions on them again. A block that has the tx
 /// forgets its delta on disk too. A damaged file is no deltas.
@@ -3056,6 +3082,7 @@ fn eviction_priority_and_relay_map_unindexing() {
     assert_eq!(hub.fee_delta(&low_id), 0);
 
     prioritised_fees_survive_a_restart(&q, &cbs);
+    a_pair_result_does_not_wait_for_a_delta_writer(&q, &cbs);
 
     // 3. An eviction at the live limit unindexes the evicted tx from sh_index & relay_index.
     let (_dir3, hub) = open_relay_hub(q);
