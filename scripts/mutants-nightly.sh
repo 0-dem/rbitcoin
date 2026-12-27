@@ -73,6 +73,7 @@ echo "mutants-nightly: fresh=$fresh_len backlog=$backlog_len budget=${BUDGET_SEC
 
 : >"$OUT/missed.txt"
 : >"$OUT/deps-catches.txt"
+: >"$OUT/pread-catches.txt"
 completed_total=0
 batches=0
 silent=0
@@ -124,6 +125,36 @@ fi
 DEP_TIMEOUT="$(python3 "$QUEUE_PY" dependent-timeout --seconds "$measured")"
 echo "mutants-nightly: workspace tests took ${measured}s; dependent timeout ${DEP_TIMEOUT}s"
 cargo metadata --format-version 1 >"$OUT/metadata.json"
+
+# Crate misses to run again, less the known ones whose dependents ran
+# recently: $batch.misses, miss_re, remain, and their number in n_misses,
+# which is 0 when no time is left for them. Not for an `if` condition: that
+# would turn off `set -e` in here.
+prepare_rerun() {
+  python3 "$QUEUE_PY" due --ledger "$LEDGER" --keys "$OUT/keys.tsv" --today "$TODAY" \
+    --slice "$slice" --phase1 "$log" "${pread_args[@]}" >"$batch.misses"
+  n_misses="$(wc -l <"$batch.misses")"
+  remain=$((deadline - SECONDS))
+  if ((remain < 60)); then
+    n_misses=0
+  fi
+  if ((n_misses == 0)); then
+    return
+  fi
+  miss_re=(--file "$file")
+  local line
+  while IFS= read -r line; do
+    miss_re+=(--re "$(python3 "$QUEUE_PY" re "$line")")
+  done <"$batch.misses"
+  # 27.1.0 still runs `..` struct-field deletes under --file. --iterate
+  # skips names in caught.txt. Add every phase-1 name that is not in the
+  # rerun list so those deletes and the carried misses are not run again.
+  python3 "$QUEUE_PY" hide-unrequested --phase1 "$log" --rerun "$batch.misses" \
+    --caught "$cm_parent/mutants.out/caught.txt"
+  # So that a run that ends before its first result leaves no report.
+  rm -f "$cm_parent/mutants.out/outcomes.json"
+}
+
 while ((SECONDS < deadline)); do
   remain=$((deadline - SECONDS))
   if ((remain < 60)); then
@@ -173,28 +204,44 @@ while ((SECONDS < deadline)); do
   if [[ -s "$batch.deps" ]]; then
     record_args+=(--has-dependents)
   fi
-  # Crate misses, less the known ones whose dependents ran recently.
-  python3 "$QUEUE_PY" due --ledger "$LEDGER" --keys "$OUT/keys.tsv" --today "$TODAY" \
-    --slice "$slice" --phase1 "$log" >"$batch.misses"
+  # The store has a second Linux backend, and every run above used io_uring.
+  # Its misses get the store's suite again on libc pread, as `pread-release`
+  # runs it in CI. No --baseline=skip: were the unmutated suite to fail there,
+  # each miss would look caught. A miss with no result there stays unverified.
+  pread_args=()
+  n_misses=0
+  if [[ "$pkg" == rbitcoin-store ]] && ! hit_deadline "$ec"; then
+    prepare_rerun
+  fi
+  if ((n_misses > 0)); then
+    echo "mutants-nightly: pread rerun for $pkg ($n_misses misses, ${remain}s left)"
+    set +e
+    timeout --signal=TERM --kill-after=60s "$remain" \
+      env RBITCOIN_IO=pread cargo mutants --features mutants --workspace "${EXCLUDE_ARGS[@]}" \
+        --test-package "$pkg" --caught --unviable \
+        --output "$cm_parent" --iterate \
+        -j 1 \
+        "${miss_re[@]}" \
+        >"$batch-pread.log" 2>&1
+    ec=$?
+    set -e
+    pread_args=(--pread "$batch-pread.log")
+    # The dependent run replaces this report, so read it before the batch is
+    # recorded. It only explains a catch: without it, go on.
+    python3 "$QUEUE_PY" catches --dir "$cm_parent/mutants.out" >>"$OUT/pread-catches.txt" ||
+      echo "mutants-nightly: no pread catch report"
+  fi
   deps_ec=0
-  remain=$((deadline - SECONDS))
-  if ! hit_deadline "$ec" && ((remain >= 60)) && [[ -s "$batch.misses" && -s "$batch.deps" ]]; then
+  n_misses=0
+  if ! hit_deadline "$ec" && [[ -s "$batch.deps" ]]; then
+    prepare_rerun
+  fi
+  if ((n_misses > 0)); then
     dep_args=()
     while IFS= read -r dep; do
       dep_args+=(--test-package "$dep")
     done <"$batch.deps"
-    miss_re=(--file "$file")
-    while IFS= read -r line; do
-      miss_re+=(--re "$(python3 "$QUEUE_PY" re "$line")")
-    done <"$batch.misses"
-    # 27.1.0 still runs `..` struct-field deletes under --file. --iterate
-    # skips names in caught.txt. Add every phase-1 name that is not in the
-    # rerun list so those deletes and the carried misses are not run again.
-    python3 "$QUEUE_PY" hide-unrequested --phase1 "$log" --rerun "$batch.misses" \
-      --caught "$cm_parent/mutants.out/caught.txt"
-    # So that a run that ends before its first result leaves no report.
-    rm -f "$cm_parent/mutants.out/outcomes.json"
-    echo "mutants-nightly: dependents for $pkg ($(wc -l <"$batch.misses") misses, ${remain}s left)"
+    echo "mutants-nightly: dependents for $pkg ($n_misses misses, ${remain}s left)"
     set +e
     timeout --signal=TERM --kill-after=60s "$remain" \
       cargo mutants --features mutants --workspace "${EXCLUDE_ARGS[@]}" \
@@ -211,9 +258,9 @@ while ((SECONDS < deadline)); do
     record_args+=(--cut)
   fi
   finished="$(python3 "$QUEUE_PY" record --ledger "$LEDGER" --keys "$OUT/keys.tsv" --today "$TODAY" \
-    --slice "$slice" --phase1 "$log" "${record_args[@]}" --missed "$OUT/missed.txt")"
+    --slice "$slice" --phase1 "$log" "${pread_args[@]}" "${record_args[@]}" --missed "$OUT/missed.txt")"
   completed_total=$((completed_total + finished))
-  if [[ -f "$batch-deps.log" ]]; then
+  if ((n_misses > 0)); then
     # The per-mutant logs go with cm_parent. Keep which test caught it.
     python3 "$QUEUE_PY" catches --dir "$cm_parent/mutants.out" >>"$OUT/deps-catches.txt"
   fi
