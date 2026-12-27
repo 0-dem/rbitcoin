@@ -17,6 +17,7 @@
 use crate::error::StoreError;
 use crate::file::{self, TableFile, FILE_HEADER_LEN};
 use crate::page_guard::{self, PAGE};
+use crate::step_proof::ListRowsSynced;
 use rbitcoin_primitives::{bytes, le_u64, DisjointBits, Fk, TableKind};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -192,15 +193,6 @@ pub fn sh_main_shard_count(scale: HeadScale) -> usize {
     scale.sh_main_shards()
 }
 
-/// No `.mlt` row a head slot can name is still unsynced.
-struct ListRowsSynced(());
-
-impl ListRowsSynced {
-    fn new(_rows: page_guard::Appended) -> Self {
-        Self(())
-    }
-}
-
 /// Append-only multi-fk list for a single 16-byte head key (prefix / BIP30).
 #[doc(hidden)]
 pub struct MultiList {
@@ -316,7 +308,7 @@ impl MultiList {
     fn commit_pending(&self) -> Result<ListRowsSynced, StoreError> {
         let mut pending = self.pending.lock().unwrap();
         let Some((first, _)) = pending.first() else {
-            return Ok(ListRowsSynced(()));
+            return Ok(ListRowsSynced::nothing_pending());
         };
         let at = Self::offset(*first);
         let bytes: Vec<u8> = pending
@@ -953,6 +945,7 @@ impl HashHead {
             &dir.join(page_guard::HEADER_HEAD_MARK),
             &[(&self.file.read_file, self.file.path())],
         )
+        .map(drop)
     }
 
     pub fn flush(&self) -> Result<(), StoreError> {

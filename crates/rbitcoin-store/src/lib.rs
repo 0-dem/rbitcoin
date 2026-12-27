@@ -114,6 +114,7 @@ pub mod spend_durable;
 pub mod spend_pages_v29;
 #[doc(hidden)]
 pub mod spender_table;
+mod step_proof;
 #[doc(hidden)]
 pub mod store;
 #[doc(hidden)]

@@ -5,10 +5,11 @@ use crate::array_table::{
     STRONG_BIT_RESERVE_BYTES, STRONG_BIT_RESERVE_BYTES_TINY,
 };
 use crate::error::StoreError;
-use crate::file::{TableFile, FILE_HEADER_LEN};
+use crate::file::{Landed, TableFile, FILE_HEADER_LEN};
 use crate::hashhead::HeadScale;
 use crate::header_table::HeadersSynced;
 use crate::page_guard;
+use crate::step_proof::ClassCSynced;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::tx_table::ClassASynced;
 use rbitcoin_primitives::{Fk, Height, TableKind};
@@ -887,10 +888,6 @@ impl HeaderTxsTable {
     }
 }
 
-/// A Class C group is durable and its mark is gone. The tip seal takes this.
-#[derive(Debug)]
-pub(crate) struct ClassCSynced(());
-
 /// [`flush_class_c_tables`] for rows that name appended creates and headers,
 /// which must be durable first.
 pub(crate) fn flush_class_c_appended(
@@ -912,21 +909,16 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<ClassCSynce
     for t in tables {
         t.refuse_failed_class_c()?;
     }
-    let mut dirty: Vec<(&ArrayTable, &str, crate::array_table::GuardSpan<'_>)> = Vec::new();
+    let mut clean = Vec::new();
+    let mut dirty = Vec::new();
     for t in tables {
-        if !t.has_unstored() {
-            t.file.flush()?;
-            continue;
+        match class_c_table(t)? {
+            ClassCTable::Clean(landed) => clean.push(landed),
+            ClassCTable::Dirty(name, span) => dirty.push((*t, name, span)),
         }
-        let name = t.guard_name()?;
-        let Some(span) = t.guard_pages()? else {
-            t.file.flush()?;
-            continue;
-        };
-        dirty.push((*t, name, span));
     }
     if dirty.is_empty() {
-        return Ok(ClassCSynced(()));
+        return Ok(ClassCSynced::all_clean(&clean));
     }
     let dir = dirty[0].0.store_dir()?;
     let refs: Vec<(&str, u64, &[u8])> = dirty
@@ -947,9 +939,27 @@ pub(crate) fn flush_class_c_tables(tables: &[&ArrayTable]) -> Result<ClassCSynce
         .iter()
         .map(|(t, _, _)| (&t.file.read_file, t.file.path() as &Path))
         .collect();
-    page_guard::clear_page_guard_files(&dir.join(page_guard::CLASS_C_MARK), &files)?;
+    let cleared = page_guard::clear_page_guard_files(&dir.join(page_guard::CLASS_C_MARK), &files)?;
     for (t, (n, gen)) in spans {
         t.publish_clean(n, gen);
     }
-    Ok(ClassCSynced(()))
+    Ok(ClassCSynced::new(&clean, cleared))
+}
+
+/// One table of a [`flush_class_c_tables`] group.
+enum ClassCTable<'a> {
+    /// No page to image. The flush still covers a tip shrink, which moves
+    /// only the length.
+    Clean(Landed),
+    Dirty(&'a str, crate::array_table::GuardSpan<'a>),
+}
+
+fn class_c_table(t: &ArrayTable) -> Result<ClassCTable<'_>, StoreError> {
+    if t.has_unstored() {
+        let name = t.guard_name()?;
+        if let Some(span) = t.guard_pages()? {
+            return Ok(ClassCTable::Dirty(name, span));
+        }
+    }
+    Ok(ClassCTable::Clean(t.file.flush_synced()?.landed()))
 }

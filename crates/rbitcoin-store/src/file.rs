@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 mod synced;
+pub(crate) use synced::DirSynced;
 pub use synced::{Landed, Synced};
 
 pub const FILE_HEADER_LEN: usize = 16;
@@ -60,7 +61,7 @@ const PREALLOC_TRIM_BLOCK: u64 = 4096;
 pub(crate) fn sync_file_data<P: AsRef<Path>>(
     file: &File,
     path: impl FnOnce() -> P,
-) -> Result<(), StoreError> {
+) -> Result<Landed, StoreError> {
     #[cfg(debug_assertions)]
     if crate::io_handle::take_fail_sync(IoHandle::from_file(file)) {
         return Err(StoreError::io(
@@ -69,6 +70,7 @@ pub(crate) fn sync_file_data<P: AsRef<Path>>(
         ));
     }
     file.durable_sync_data()
+        .map(|()| Landed::new())
         .map_err(|e| StoreError::io(path().as_ref(), e))
 }
 
@@ -263,24 +265,24 @@ pub(crate) fn refuse_if_present(path: &Path, msg: &'static str) -> Result<(), St
 /// Windows denies a directory handle (`ERROR_ACCESS_DENIED`), including with
 /// backup semantics. The file itself was already `sync_all`'d before rename.
 pub fn fsync_parent_dir(dir: &Path) -> std::io::Result<()> {
+    fsync_dir_proved(dir).map(drop)
+}
+
+/// [`fsync_parent_dir`], for a step proof that rests on it.
+pub(crate) fn fsync_dir_proved(dir: &Path) -> std::io::Result<DirSynced> {
     #[cfg(debug_assertions)]
     if crate::io_handle::take_fail_dir_sync_on_thread() {
         return Err(std::io::Error::other("injected directory sync failure"));
     }
     #[cfg(unix)]
     {
-        let result = std::fs::File::open(dir)?.durable_sync_all();
+        std::fs::File::open(dir)?.durable_sync_all()?;
         #[cfg(debug_assertions)]
-        if result.is_ok() {
-            note_fsynced_dir(dir);
-        }
-        result
+        note_fsynced_dir(dir);
     }
     #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
+    let _ = dir;
+    Ok(DirSynced::new())
 }
 
 /// Record directories passed to [`fsync_parent_dir`] on this thread, and
