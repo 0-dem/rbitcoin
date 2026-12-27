@@ -2058,6 +2058,44 @@ fn extent_meta(t: &ScriptHashTable, sh: &[u8; 32]) -> (u64, u64, u32) {
     }
 }
 
+fn last_page_creates(t: &ScriptHashTable, sh: &[u8; 32]) -> u32 {
+    let (_, last, _) = extent_meta(t, sh);
+    let mut page = [0u8; SH_PAGE_SIZE];
+    t.body().read_at(last, &mut page).unwrap();
+    rbitcoin_store::scripthash_pages::sh_page_extent_creates(&page)
+}
+
+#[test]
+fn bulk_streamed_megakey_stamps_extent_creates() {
+    // Three pages' worth streamed through the bulk session, each FK pushed
+    // twice: the duplicates are skipped and must not count.
+    let n = 3 * SH_PAGE_STREAM_MAX as u64;
+    let (_dir, t) = sh_tiny();
+    let mut sh = [0u8; 32];
+    sh[0] = 0x42;
+    let mut session = t.pack_shard_session(0).unwrap();
+    for i in 1..=n {
+        session.push_sorted_fk(sh, Fk(i)).unwrap();
+        session.push_sorted_fk(sh, Fk(i)).unwrap();
+    }
+    session.finish_key().unwrap();
+    assert_eq!(seal_session(&t, 0, session), (n, 1));
+    let (_, _, n_pages) = extent_meta(&t, &sh);
+    assert!(n_pages >= 3, "streamed key spans pages, got {n_pages}");
+    assert_eq!(
+        u64::from(last_page_creates(&t, &sh)),
+        n,
+        "last page must carry the create count, or readers decode the chain"
+    );
+    assert_eq!(u64::from(t.create_count(&sh).unwrap()), n);
+
+    // The first append carries the stamped count forward.
+    put_create(&t, rec(sh, n + 1, 0));
+    assert_eq!(u64::from(last_page_creates(&t, &sh)), n + 1);
+    assert_eq!(u64::from(t.create_count(&sh).unwrap()), n + 1);
+    assert_eq!(t.entries(&sh).unwrap().len() as u64, n + 1);
+}
+
 #[test]
 fn extent_append_glued_linked_tail_and_tail_unlink() {
     let n = SH_PAGE_STREAM_MAX + SH_PAGE_EXTENT_STREAM_MAX - 1;
