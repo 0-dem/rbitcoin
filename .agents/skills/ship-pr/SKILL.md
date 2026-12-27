@@ -57,9 +57,8 @@ worktree. Same **commands** as the required jobs, not the GitHub Actions
 | Overlay functional CI red | [overlay-functional skill](../overlay-functional/SKILL.md) |
 | Never local | `./scripts/coverage.sh`, `nix build .#rbitcoin-musl`, host IBD |
 
-Redirect every cargo, clippy, deny, and rustc command (stdout and stderr
-to `/tmp`, print `EXIT`, search then tail on failure). Recipe:
-[`docs/how-we-plan.md`](../../../docs/how-we-plan.md#agent-ram).
+Run each of these through `./scripts/gate.sh`
+([`docs/how-we-plan.md`](../../../docs/how-we-plan.md#agent-ram)).
 
 Local CI except coverage:
 
@@ -141,8 +140,10 @@ does not add a required check.
 
 Bot fetch and push on the operator VM: `~/.config/rbitcoin-grok/HOST.md`.
 
-Pull-request and review text follows
-[`CONTRIBUTING.md`](../../../CONTRIBUTING.md#issues-and-reviews).
+The body follows
+[`CONTRIBUTING.md`](../../../CONTRIBUTING.md#pull-request-body): under 120
+words, measurements in a table. Review text follows
+[Issues and reviews](../../../CONTRIBUTING.md#issues-and-reviews).
 Read the thread before a review or a reply. Do not copy that section here.
 
 ```bash
@@ -184,6 +185,27 @@ to wake jobs that never queued. Bot lease-force is
 | Done | Required checks green and the PR is up for review. Do not merge unless asked |
 | No post-green PR-cite | Do not push a docs-only commit whose only change is this PR's number. Cite it in the PR body |
 | Do not | Force-push `master`, merge a red PR, collapse `origin` to one URL, skip polling, or invent empty commits to poke Actions |
+
+### Review comments
+
+1. Fetch, and rebase onto `origin/master` when the branch is behind. Do this
+   on every visit to the PR, also when nobody mentions it.
+2. Read every open thread. Decide for each one: is there an input a peer,
+   client, or operator can produce that gives a wrong result?
+3. Yes: fix it in the fewest lines. Extend the existing test by one case.
+   No: change nothing. Style, new options, constants, extra tests, and
+   overflow that cannot happen are declines, whichever bot asks. The
+   exception is a correct note that this PR's own comment or doc now says
+   something untrue or incomplete: take it, it costs one line.
+4. Push once, with `--force-with-lease` after a rebase.
+5. Reply on each thread in one or two sentences: the commit that fixed it, or
+   the reason for the decline. Then resolve the thread. A silent resolve is
+   not an answer. When you reply on a person's account, say that an agent
+   wrote it. Check
+   `ls ~/.agents/skills` for their skill on GitHub comments and use its format.
+
+A request to handle the comments authorizes the push, the replies, and the
+resolves.
 
 ### Retrigger CI
 

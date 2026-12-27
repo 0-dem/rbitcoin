@@ -30,13 +30,36 @@ that VM. A small machine that is not that VM follows
 | Cut a release | [`.agents/skills/release/SKILL.md`](.agents/skills/release/SKILL.md) and [`docs/releases.md`](docs/releases.md) |
 | Touch a labeled harness | The matching skill under [`.agents/skills/`](.agents/skills/) |
 
+## Every session
+
+- **Answer short.** Put the answer in the first sentence and stay under
+  150 words, also for a "how does it work" question. Use plain words, not
+  file, type, or function names. The user asks when they want more.
+- **Smallest change.** Fix the cause in as few lines as you can. No cleanup
+  on the way. When a test is flaky, first decide whether the node is wrong.
+  If the test expects the right behavior, fix the node and leave what the
+  test does alone. That test is already the failing test: add no new one.
+- **Quote globs.** The shell is often zsh, which drops the whole command on
+  an unmatched glob. Write `rg -g '*.rs'` or `grep --include='*.rs'`. To see
+  whether a file exists, use `find crates -name 'suite-*'` or `ls DIR`, not
+  `ls target/debug/deps/suite-*`. Quote a separator: `echo '---'`, never a
+  bare `===`.
+- **Check a path before you read it.** Only some crates have an `AGENTS.md`.
+- **Stop a process by the PID you looked up.** `pkill -f` and `killall` also
+  match your own shell and other sessions' nodes.
+- **Put worktrees, `target/`, and datadirs on the home disk**, for example
+  `~/.cache/rbitcoin/`. `/tmp` is often a small RAM disk; keep it for logs.
+- **"Take care of the comments" covers the whole job:** fix, push, reply on
+  each thread, and resolve it. Do not ask again before you reply.
+  [`ship-pr`](.agents/skills/ship-pr/SKILL.md) (Review comments).
+
 ## Hard stops
 
 These wreck a session if you skip them. The owner has the procedure.
 
 - No production change without a test that fails first. Docs, comments, and formatting need no tests. Do not open a mainnet datadir here. Perf A/B is operator-host only. Cycle: [`docs/how-we-plan.md`](docs/how-we-plan.md#agent-contract).
 - Do not leave a second path beside the one a change adds. Delete the old branch in the same change. [`docs/code-shape.md`](docs/code-shape.md) rule 9.
-- Do not load `cargo test`, clippy, deny, or rustc stdout into the session. Redirect to `/tmp`; read the exit code, failure names, and at most ~80 lines of tail. [`docs/how-we-plan.md`](docs/how-we-plan.md) (Agent RAM).
+- Run every cargo, clippy, and deny command as `./scripts/gate.sh cargo …`. It keeps the log out of the session, prints the exit code and errors, and fails when a filter ran no test. Do not pipe cargo to `tail` or `grep`. [`docs/how-we-plan.md`](docs/how-we-plan.md) (Agent RAM).
 - Do not run `cargo mutants`. Hand-edit the missed operator and run the journey. [`TESTING.md`](TESTING.md).
 - Do not merge unless asked. Never commit the plan onto `master`.
 - Poll with `./scripts/pr-checks-watch.sh`. Do not `gh pr checks --watch`. A conflicted or behind PR skips test CI: rebase onto `origin/master`, then `--force-with-lease` the topic branch. Do not `gh run rerun` jobs that never queued. [`.agents/skills/ship-pr/SKILL.md`](.agents/skills/ship-pr/SKILL.md).
