@@ -1301,8 +1301,8 @@ impl Mempool {
     fn sync_body(&self, body_path: &Path) -> Result<BodySynced, MempoolError> {
         self.body_file
             .durable_sync_data()
-            .map_err(|e| MempoolError::io(body_path, e))?;
-        Ok(BodySynced(()))
+            .map(BodySynced)
+            .map_err(|e| MempoolError::io(body_path, e))
     }
 
     /// Write the RAM image's length into page 0. `_records` are the bytes it

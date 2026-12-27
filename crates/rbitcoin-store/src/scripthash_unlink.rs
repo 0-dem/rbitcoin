@@ -777,15 +777,19 @@ impl ScriptHashTable {
         body.write_at(write.target, write.bytes)?;
         let tail = body.sync_data_only()?;
         note_readable(body, write.head_page);
-        if let Some(val) = write.new_head {
-            self.name_tail(&tail, scripthash, home, &val)?;
-            if let ShHeadValue::Extent { last_page } = val {
-                note_readable(body, last_page);
+        let heads = match write.new_head {
+            Some(val) => {
+                let heads = self.name_tail(&tail, scripthash, home, &val)?;
+                if let ShHeadValue::Extent { last_page } = val {
+                    note_readable(body, last_page);
+                }
+                heads
             }
-        }
+            // The durable head already names what stays.
+            None => HeadsSynced(()),
+        };
         alloc.live_count = alloc.live_count.saturating_sub(write.removed);
-        // With no new word, the durable head already names what stays.
-        Ok(HeadsSynced(()))
+        Ok(heads)
     }
 
     fn name_tail(

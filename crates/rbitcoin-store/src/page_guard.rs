@@ -821,14 +821,13 @@ fn commit_appends_once(writes: &[Append<'_>]) -> Result<(), StoreError> {
             }),
         }
     }
-    if files.is_empty() {
-        return Ok(());
-    }
-    let refs: Vec<&TableFile> = files.iter().map(|f| f.file).collect();
-    let rows: Vec<(Published<'_>, Synced<'_>)> = files
-        .into_iter()
-        .zip(TableFile::sync_data_all(&refs)?)
-        .collect();
+    let rows: Vec<(Published<'_>, Synced<'_>)> = if files.is_empty() {
+        Vec::new()
+    } else {
+        let refs: Vec<&TableFile> = files.iter().map(|f| f.file).collect();
+        let synced = TableFile::sync_data_all(&refs)?;
+        files.into_iter().zip(synced).collect()
+    };
     #[cfg(debug_assertions)]
     run_commit_hook()?;
     let mut waves: Vec<u32> = rows.iter().map(|(f, _)| f.wave).collect();

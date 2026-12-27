@@ -2,14 +2,17 @@
 
 use super::{Ordering, StoreError, TableFile};
 
-/// `file` was synced, and the sync returned `Ok`.
+/// `file` was synced and the sync returned `Ok`, or [`TableFile::flush_synced`]
+/// found no write waiting for one.
 ///
 /// Whatever names bytes in a file (a length, a marker, a commit, a slot)
 /// takes this value, so the sync cannot be left out or moved below the write
 /// that depends on it. Only the sync functions of [`TableFile`] make one.
 ///
-/// It proves order and nothing else. It does not say which offsets were
-/// written before the sync, or that they hold the right bytes.
+/// It proves that a sync came before the write that takes it, and nothing
+/// else. It does not expire: a write to the file after the sync leaves the
+/// value usable, and those bytes are not covered. So take it right after the
+/// last write it has to cover. It does not check offsets or contents.
 ///
 /// ```
 /// use rbitcoin_store::file::TableFile;

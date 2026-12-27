@@ -195,6 +195,12 @@ pub fn sh_main_shard_count(scale: HeadScale) -> usize {
 /// No `.mlt` row a head slot can name is still unsynced.
 struct ListRowsSynced(());
 
+impl ListRowsSynced {
+    fn new(_rows: page_guard::Appended) -> Self {
+        Self(())
+    }
+}
+
 /// Append-only multi-fk list for a single 16-byte head key (prefix / BIP30).
 #[doc(hidden)]
 pub struct MultiList {
@@ -317,7 +323,7 @@ impl MultiList {
             .iter()
             .flat_map(|(_, buf)| buf.iter().copied())
             .collect();
-        page_guard::commit_appends(&[page_guard::Append {
+        let rows = page_guard::commit_appends(&[page_guard::Append {
             file: &self.file,
             at,
             bytes: &bytes,
@@ -326,7 +332,7 @@ impl MultiList {
             length_order: 0,
         }])?;
         pending.clear();
-        Ok(ListRowsSynced(()))
+        Ok(ListRowsSynced::new(rows))
     }
 
     #[doc(hidden)]
