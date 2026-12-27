@@ -14,7 +14,7 @@ use crate::tx_table::{
     OutputRecord, TxRecord, TxTable,
 };
 use crate::uring_session::{self, UringSession};
-use crate::U64Map;
+use crate::{U64Map, U64Set};
 use rbitcoin_primitives::Fk;
 use std::path::Path;
 
@@ -217,7 +217,8 @@ pub fn load_tweak_wave(table: &TxTable, fks: &[Fk]) -> Result<TweakWave, StoreEr
         &mut txout_jobs,
     )?;
 
-    let mut wave_outs: U64Map<Vec<OutputRecord>> = U64Map::default();
+    // Wave txs, so their own spends are not fetched again as parents.
+    let mut wave_fks = U64Set::default();
     for (i, job) in txout_jobs.iter().enumerate() {
         if job.buf.is_empty() {
             continue;
@@ -230,7 +231,7 @@ pub fn load_tweak_wave(table: &TxTable, fks: &[Fk]) -> Result<TweakWave, StoreEr
         rec.txid = txs[i].rec.txid;
         table.overlay_stamped_n_in(txs[i].fk, &mut rec)?;
         txs[i].need_seqsigwit = outs.iter().any(|o| crate::scripthash::is_p2tr(&o.script));
-        wave_outs.insert(txs[i].fk.0, outs.clone());
+        wave_fks.insert(txs[i].fk.0);
         txs[i].outs = outs;
         txs[i].rec = rec;
     }
@@ -274,7 +275,7 @@ pub fn load_tweak_wave(table: &TxTable, fks: &[Fk]) -> Result<TweakWave, StoreEr
             if inp.is_coinbase() {
                 continue;
             }
-            if wave_outs.contains_key(&inp.create_fk().0) {
+            if wave_fks.contains(&inp.create_fk().0) {
                 continue;
             }
             missing.push(inp.create_fk());
