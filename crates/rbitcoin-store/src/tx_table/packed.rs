@@ -28,6 +28,13 @@ pub fn encode_unspent_output_into_secret(
     }
 }
 
+/// Upper bound of one `txout` row, given each output's script length.
+/// Append sizes its buffer by it, so a row never grows that buffer.
+pub fn txout_len_upper(script_lens: impl Iterator<Item = usize>) -> usize {
+    let outs: usize = script_lens.map(OutputRecord::encoded_len_for_script).sum();
+    16 + TxRecord::BODY_META_LEN + outs
+}
+
 /// Class A append pin: tx meta + outs (records or encode-from-wire).
 pub trait PackedCreate {
     fn packed_txid(&self) -> [u8; 32];
@@ -82,7 +89,7 @@ impl PackedCreate for std::sync::Arc<(TxRecord, Vec<OutputRecord>)> {
     }
     #[inline]
     fn packed_outs_est(&self) -> usize {
-        16 + TxRecord::BODY_META_LEN + self.1.iter().map(|o| o.encoded_len()).sum::<usize>()
+        txout_len_upper(self.1.iter().map(|o| o.script.len()))
     }
     fn encode_txout_body(
         &self,

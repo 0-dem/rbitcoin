@@ -597,11 +597,9 @@ pub fn finish_assign(loop_stats: &LoopStats, t0: Instant, issued: u64) {
     loop_stats
         .assign_ns
         .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    if issued > 0 {
-        loop_stats
-            .assign_issued
-            .fetch_add(issued, Ordering::Relaxed);
-    }
+    loop_stats
+        .assign_issued
+        .fetch_add(issued, Ordering::Relaxed);
 }
 
 /// Blocks one peer may pass over in a densify assign. It bounds the pass when

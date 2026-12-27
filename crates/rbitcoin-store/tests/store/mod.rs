@@ -1526,10 +1526,14 @@ fn class_c_connect_barrier_fence_and_pending_tip() {
     assert_eq!(s.fence_tip_height(), Some(0));
 }
 
+/// The probe dump is one slot per process. Tests that take it run in turn.
+static PROBE_DUMP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// TipOnly miss classification (`head` on unknown txid with no log dump,
 /// `fence` on unconnected identity) and `mix_txid` open-head page addressing.
 #[test]
 fn tiponly_miss_classification_no_dump_and_mixed_head_page() {
+    let _dump = PROBE_DUMP.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tmp();
     let s = Store::create_tiny(&dir).unwrap();
 
@@ -1590,6 +1594,7 @@ fn tiponly_miss_classification_no_dump_and_mixed_head_page() {
 /// miss path records a hop dump (A's fk, no body match, empty stop).
 #[test]
 fn tiponly_same_page_foreigner_records_probe_diag() {
+    let _dump = PROBE_DUMP.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tmp();
     let s = Store::create_tiny(&dir).unwrap();
     let a = [0xAAu8; 32];
@@ -1652,6 +1657,10 @@ fn tiponly_same_page_foreigner_records_probe_diag() {
                 && l.contains("leftover probe diag")
                 && l.contains(&b_hex)),
         "leftover caller must WARN the dump for B: {logs:?}"
+    );
+    assert!(
+        rbitcoin_store::leftover_probe_diag_ready(),
+        "the reject line says diag=1 while a dump waits"
     );
     let diag = rbitcoin_store::head_resolve_stats::take_leftover_probe_diag()
         .expect("leftover miss path must record a probe dump");

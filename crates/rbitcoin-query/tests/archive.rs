@@ -825,7 +825,7 @@ fn single_tx_wire_pin(value_sat: u64, script: Vec<u8>) -> rbitcoin_query::archiv
 fn wire_pin_release_counts_and_loc_set_once() {
     use rbitcoin_query::archive::commit_input_edge_rows;
     use rbitcoin_query::{ArchiveWritePlan, CreatePinInner, SpendEdge};
-    use rbitcoin_store::CreateLocPair;
+    use rbitcoin_store::{CreateLocPair, PackedCreate};
     use std::sync::Barrier;
     use std::thread;
 
@@ -867,6 +867,17 @@ fn wire_pin_release_counts_and_loc_set_once() {
         })
     });
     entered.wait();
+    // Append sizes its buffer by the estimate. Records, the decoded block, and
+    // the packed outputs that replace it give one estimate, and the row fits.
+    let records = CreatePinInner::records(
+        pin.packed_tx().clone(),
+        vec![OutputRecord::unspent(50_0000_0000, vec![0x51, 0xaa])],
+    );
+    let mut row = Vec::new();
+    pin.encode_txout_body(&mut row, None);
+    let est = pin.packed_outs_est();
+    assert!(row.len() <= est, "row {} over estimate {est}", row.len());
+    assert_eq!(records.packed_outs_est(), est);
     pin.release_wire_block();
     leave.wait();
     assert!(reader.join().expect("reader").expect("vout 0"));
@@ -875,6 +886,7 @@ fn wire_pin_release_counts_and_loc_set_once() {
         (50_0000_0000, &[0x51, 0xaa][..])
     );
     assert!(pin.with_wire_tx(|_| ()).is_none());
+    assert_eq!(pin.packed_outs_est(), est);
 
     // n_out and commit_input_edge_rows use stored TxRecord counts after wire release.
     let cpin = single_tx_wire_pin(1, vec![0x51]);

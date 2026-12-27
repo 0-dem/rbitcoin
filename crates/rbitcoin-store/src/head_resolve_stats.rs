@@ -136,16 +136,16 @@ pub struct LeftoverProbeDiag {
 #[doc(hidden)]
 pub static LAST_PROBE_DIAG: std::sync::Mutex<Option<LeftoverProbeDiag>> =
     std::sync::Mutex::new(None);
-#[doc(hidden)]
-pub static LAST_PROBE_DIAG_SET: AtomicU64 = AtomicU64::new(0);
 
 /// True when leftover (not lookup) recorded a probe dump (`diag=1` on the reject line).
 pub fn leftover_probe_diag_ready() -> bool {
-    LAST_PROBE_DIAG_SET.load(Ordering::Relaxed) != 0
+    LAST_PROBE_DIAG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
 }
 
 pub fn take_leftover_probe_diag() -> Option<LeftoverProbeDiag> {
-    LAST_PROBE_DIAG_SET.store(0, Ordering::Relaxed);
     LAST_PROBE_DIAG
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -153,7 +153,6 @@ pub fn take_leftover_probe_diag() -> Option<LeftoverProbeDiag> {
 }
 
 pub fn note_leftover_probe_diag(diag: LeftoverProbeDiag) {
-    LAST_PROBE_DIAG_SET.store(1, Ordering::Relaxed);
     *LAST_PROBE_DIAG.lock().unwrap_or_else(|e| e.into_inner()) = Some(diag);
 }
 
@@ -226,11 +225,8 @@ impl Sample {
         if n == 0 {
             return 0.0;
         }
-        let mut sum = 0u64;
-        let last = (k as usize).min(AGE_CAP - 1);
-        for hit in self.age_hit.iter().take(last + 1) {
-            sum = sum.saturating_add(*hit);
-        }
+        let through_k = self.age_hit.iter().zip(0..=k);
+        let sum: u64 = through_k.map(|(hit, _)| *hit).sum();
         sum as f64 / n as f64
     }
 
@@ -280,44 +276,32 @@ pub fn age_bucket(age: u32) -> usize {
 
 #[inline]
 pub fn add_probe(ns: u64) {
-    if ns > 0 {
-        PROBE_NS.fetch_add(ns, Ordering::Relaxed);
-    }
+    PROBE_NS.fetch_add(ns, Ordering::Relaxed);
 }
 
 #[inline]
 pub fn add_idx(ns: u64) {
-    if ns > 0 {
-        IDX_NS.fetch_add(ns, Ordering::Relaxed);
-    }
+    IDX_NS.fetch_add(ns, Ordering::Relaxed);
 }
 
 #[inline]
 pub fn add_body(ns: u64) {
-    if ns > 0 {
-        BODY_NS.fetch_add(ns, Ordering::Relaxed);
-    }
+    BODY_NS.fetch_add(ns, Ordering::Relaxed);
 }
 
 #[inline]
 pub fn add_keys(n: u64) {
-    if n > 0 {
-        KEYS.fetch_add(n, Ordering::Relaxed);
-    }
+    KEYS.fetch_add(n, Ordering::Relaxed);
 }
 
 #[inline]
 pub fn add_cands(n: u64) {
-    if n > 0 {
-        CANDS.fetch_add(n, Ordering::Relaxed);
-    }
+    CANDS.fetch_add(n, Ordering::Relaxed);
 }
 
 #[inline]
 pub fn add_body_lookups(n: u64) {
-    if n > 0 {
-        BODY_LOOKUPS.fetch_add(n, Ordering::Relaxed);
-    }
+    BODY_LOOKUPS.fetch_add(n, Ordering::Relaxed);
 }
 
 /// Batch-local hit-rank totals (no atomics until [`add_hit_ranks`]).
@@ -341,10 +325,8 @@ impl HitRanks {
 /// Flush batch-local hit ranks into process counters.
 #[inline]
 pub fn add_hit_ranks(local: &HitRanks) {
-    if local.n > 0 {
-        HIT_RANK_SUM.fetch_add(local.sum, Ordering::Relaxed);
-        HIT_RANK_N.fetch_add(local.n, Ordering::Relaxed);
-    }
+    HIT_RANK_SUM.fetch_add(local.sum, Ordering::Relaxed);
+    HIT_RANK_N.fetch_add(local.n, Ordering::Relaxed);
 }
 
 /// Record one winner at sealed-age `age` (tip-relative).
@@ -373,9 +355,7 @@ pub fn note_local_hit_age(local: &mut [u64; AGE_CAP], first_fks: &[u64], fk: u64
 
 #[inline]
 pub fn add_miss_peeks(n: u64) {
-    if n > 0 {
-        MISS_PEEKS.fetch_add(n, Ordering::Relaxed);
-    }
+    MISS_PEEKS.fetch_add(n, Ordering::Relaxed);
 }
 
 pub fn sample_and_reset() -> Sample {

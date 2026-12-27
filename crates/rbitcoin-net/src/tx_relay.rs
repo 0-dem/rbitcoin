@@ -3413,16 +3413,12 @@ impl MempoolHub {
 
     /// Count peer inv of txs we do not already hold (want → getdata path).
     pub fn note_inv_tx(&self, n: u64) {
-        if n > 0 {
-            self.meter_inv_tx.fetch_add(n, Ordering::Relaxed);
-        }
+        self.meter_inv_tx.fetch_add(n, Ordering::Relaxed);
     }
 
     /// Count tx getdata items we issued to peers.
     pub fn note_getdata_tx(&self, n: u64) {
-        if n > 0 {
-            self.meter_getdata_tx.fetch_add(n, Ordering::Relaxed);
-        }
+        self.meter_getdata_tx.fetch_add(n, Ordering::Relaxed);
     }
 
     #[doc(hidden)]

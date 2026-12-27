@@ -45,13 +45,7 @@ fn tx_table_lengths_and_body_ranges_follow_the_creates() {
 /// header-sized body are empty. One byte past the header is occupied.
 #[test]
 fn output_len_bound_and_body_occupied_use_the_header_floor() {
-    let script = vec![0x51];
-    let rec = OutputRecord::unspent(7, script.clone());
-    assert_eq!(rec.encoded_len(), 20 + script.len());
-    assert_eq!(
-        OutputRecord::encoded_len_for_script(script.len()),
-        20 + script.len()
-    );
+    assert_eq!(OutputRecord::encoded_len_for_script(1), 21);
 
     let dir = tempfile_dir("occupied");
     assert!(!class_a_body_occupied(&dir, "txout"));

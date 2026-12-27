@@ -3713,10 +3713,8 @@ impl Query {
 
     #[cfg(debug_assertions)]
     pub fn note_thin_tweak_body_bytes(&self, n: u64) {
-        if n > 0 {
-            self.thin_tweak_body_bytes
-                .fetch_add(n, AtomicOrdering::Relaxed);
-        }
+        self.thin_tweak_body_bytes
+            .fetch_add(n, AtomicOrdering::Relaxed);
     }
 
     pub fn confirm_parent_cache(&self) -> &confirm_parent_cache::ConfirmParentCache {

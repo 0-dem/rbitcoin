@@ -60,10 +60,29 @@ fn note_local_hit_age_buckets() {
     assert_eq!(local[1], 1);
     assert_eq!(local[2], 1);
     assert_eq!(local.iter().sum::<u64>(), 4);
-    // Flush path is best-effort under parallel tests; still exercise the API.
+    // Other tests add to the same counters, but only this one takes them.
     add_hit_ages(&local);
     add_hit_age(7);
-    let _ = sample_and_reset();
+    let ranks = HitRanks { sum: 9, n: 4 };
+    add_hit_ranks(&ranks);
+    add_probe(11);
+    add_idx(12);
+    add_body(13);
+    add_keys(14);
+    add_cands(15);
+    add_body_lookups(16);
+    add_miss_peeks(17);
+    let s = sample_and_reset();
+    for (age, at_least) in [(0, 2), (1, 1), (2, 1), (7, 1)] {
+        assert!(s.age_hit[age] >= at_least, "age {age}: {:?}", s.age_hit);
+    }
+    assert!(s.hit_rank_sum >= 9 && s.hit_rank_n >= 4, "{s:?}");
+    assert!(
+        s.probe_ns >= 11 && s.idx_ns >= 12 && s.body_ns >= 13,
+        "{s:?}"
+    );
+    assert!(s.keys >= 14 && s.cands >= 15, "{s:?}");
+    assert!(s.body_lookups >= 16 && s.miss_peeks >= 17, "{s:?}");
 }
 
 /// Batch-local hit ranks sum 1-based ranks and skip rank 0. Pins the local
