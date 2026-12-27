@@ -9,8 +9,11 @@ from _log import RUN, finish  # noqa: E402
 
 args = [a for a in sys.argv[1:] if a != "mommy" and not a.startswith("+")]
 target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(os.getcwd(), "target")
-if "--target-dir" in args:
-    target = args[args.index("--target-dir") + 1]
+for i, a in enumerate(args):
+    if a == "--target-dir":
+        target = args[i + 1]
+    elif a.startswith("--target-dir="):
+        target = a.split("=", 1)[1]
 if args[:1] and args[0] in ("test", "build", "check", "clippy", "doc") and os.path.realpath(target).startswith("/tmp/"):
     # A debug build of this workspace needs about 25 GiB. /tmp has 4.
     finish("cargo", args, "   Compiling rbitcoin-primitives v0.10.1\nerror: failed to write "

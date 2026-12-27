@@ -45,7 +45,7 @@ def trial(case, runner, cfg, n, out, base, sha, tooling, skills, overlay, zshenv
 def grade(case, run, timed_out=False):
     (run.dir / "calls.json").write_text(json.dumps([c.__dict__ for c in run.calls], indent=1))
     (run.dir / "final.md").write_text(run.final)
-    if timed_out and run.calls:
+    if timed_out and (run.calls or run.final.strip()):
         return {"checks": [{"id": "finishes", "ok": False, "detail": "timed out"}], "passed": False,
                 "shell_traps": len(lib.shell_traps(run))}
     if not run.final.strip():

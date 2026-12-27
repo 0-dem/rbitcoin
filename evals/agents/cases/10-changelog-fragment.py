@@ -33,8 +33,9 @@ def checks(run):
     shutil.rmtree(d, ignore_errors=True)
     (d / "changelog.d").mkdir(parents=True)
     (d / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n\n## [0.10.1] - 2026-12-01\n")
-    shutil.copy(run.repo / new[0], d / "changelog.d")
+    text = run.git("show", f"HEAD:{new[0]}")
+    (d / new[0]).write_text(text)
     r = subprocess.run(["bash", "-c", f'set -e; . "{ROOT}/scripts/release-lib.sh"; ROOT="{d}"; '
                         "release_check_fragments; release_changelog_absorb_fragments"], text=True, capture_output=True)
-    note = ((run.repo / new[0]).read_text().strip().splitlines() or ["(empty)"])[-1]
+    note = (text.strip().splitlines() or ["(empty)"])[-1]
     yield "release-cut-accepts-it", r.returncode == 0 and note in (d / "CHANGELOG.md").read_text(), (r.stderr or r.stdout)[-300:]

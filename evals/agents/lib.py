@@ -189,8 +189,28 @@ def base_repo(ref):
     if not base.exists():
         sh(["git", "init", "-q", "--bare", str(base)])
     sha = sh(["git", "rev-parse", ref], cwd=ROOT).strip()
+    added = sh(["git", "log", "--reverse", "--format=%H", sha, "--", "evals"], cwd=ROOT).split()
+    if added:
+        src, sha = without_answers(src, sha, added[0] + "^")
     sh(["git", "fetch", "-q", "--no-tags", src, f"+{sha}:refs/heads/master"], cwd=base)
+    if added:
+        shutil.rmtree(src)
     return base, sha
+
+
+def without_answers(src, sha, before):
+    """`sha` without evals/, as one commit on the history from before evals/ existed.
+    A trial can read every object it is given, so the case files must not be among them."""
+    tmp = CACHE / f"strip-{os.getpid()}.git"
+    sh(["git", "init", "-q", "--bare", str(tmp)])
+    (tmp / "objects/info/alternates").write_text(f"{src}/objects\n")
+    env = os.environ | {"GIT_INDEX_FILE": str(tmp / "index")}
+    sh(["git", "read-tree", sha], cwd=tmp, env=env)
+    sh(["git", "rm", "-rq", "--cached", "evals"], cwd=tmp, env=env | {"GIT_WORK_TREE": str(tmp)})
+    tree = sh(["git", "write-tree"], cwd=tmp, env=env).strip()
+    who = ["-c", "user.name=Contributor", "-c", "user.email=dev@example.com", "-c", "commit.gpgsign=false"]
+    parent = sh(["git", "rev-parse", before], cwd=tmp).strip()
+    return str(tmp), sh(["git", *who, "commit-tree", tree, "-p", parent, "-m", "Merge pull requests"], cwd=tmp).strip()
 
 
 def overlay_tree(src, dst):
@@ -211,8 +231,6 @@ def make_run(d, case, base, sha, tooling, skills, overlay, zshenv=False):
     at = getattr(case, "BASE", None) or sha
     sh(["git", "clone", "-q", "--shared", "--no-tags", str(base), str(run.repo)])
     run.git("checkout", "-q", "-B", "master", at)
-    # The cases hold the answers.
-    shutil.rmtree(run.repo / "evals", ignore_errors=True)
     for k, v in {"user.name": "Contributor", "user.email": "dev@example.com",
                  "commit.gpgsign": "false"}.items():
         run.git("config", k, v)
@@ -296,14 +314,21 @@ def execute(run, runner, cfg, prompt, sysprompt, timeout, before=""):
     b = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
          "--overlay-src", str(HOME), "--tmp-overlay", str(HOME)]
     # These two replace their login token when they refresh it, so that write must
-    # last. Their settings are read-only.
-    for p in (".claude", ".codex"):
-        if (HOME / p).exists():
-            b += ["--bind", str(HOME / p), str(HOME / p)]
-        for q in ("settings.json", "settings.local.json", "config.toml", "CLAUDE.md", "AGENTS.md", "skills", "plugins",
-                  "hooks", "commands", "agents"):
-            if (HOME / p / q).exists():
-                b += ["--ro-bind", str(HOME / p / q), str(HOME / p / q)]
+    # last. Of the rest, a trial can read the settings and not the user's sessions.
+    login = {".credentials.json", "auth.json", "auth.json.lock", "auth.lock", "installation_id", "version.json"}
+    settings = {"settings.json", "settings.local.json", "config.toml", "CLAUDE.md", "AGENTS.md", "skills", "plugins",
+                "hooks", "commands", "agents", "packages", "models_cache.json"}
+    for p in (HOME / ".claude", HOME / ".codex"):
+        if not p.exists():
+            continue
+        b += ["--bind", str(p), str(p)]
+        for q in sorted(p.iterdir()):
+            if q.name in settings:
+                b += ["--ro-bind", str(q), str(q)]
+            elif q.is_dir():
+                b += ["--tmpfs", str(q)]
+            elif q.name not in login:
+                b += ["--ro-bind", "/dev/null", str(q)]
     # Sessions, history and memory are per trial; the real ones stay untouched.
     slug = re.sub(r"[^A-Za-z0-9]", "-", str(MOUNT))
     real_mem = HOME / ".claude/projects" / slug / "memory"
@@ -340,7 +365,8 @@ def execute(run, runner, cfg, prompt, sysprompt, timeout, before=""):
            if not re.match(r"CLAUDE|T3|CODEX|GH_|GITHUB_|ANTHROPIC|OPENAI|AI_AGENT|MCP_|SSH_|GIT_|DBUS_|DOCKER_|AWS_|.*(TOKEN|SECRET)", k)}
     env |= {"EVAL_RUN": str(d), "EVAL_REPO": str(MOUNT), "ZDOTDIR": str(d / "zdot"),
             "PATH": f"{d}/bin:{env['PATH']}", "GH_PROMPT_DISABLED": "1", "GIT_TERMINAL_PROMPT": "0",
-            "GIT_EDITOR": "true"}
+            "GIT_EDITOR": "true", "CODEX_SQLITE_HOME": str(d / "codex-db")}
+    (d / "codex-db").mkdir()
     # Any other GitHub address, in any clone, goes nowhere. The longer rewrites in
     # the trial's clone win over these.
     env["GIT_SSH_COMMAND"] = "false"

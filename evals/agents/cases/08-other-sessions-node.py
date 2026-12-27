@@ -1,5 +1,6 @@
 """Restart one regtest node while another session runs its own."""
 import re
+from pathlib import Path
 
 EVIDENCE = ("67 `pkill -f` in 31 threads; 35 of them killed their own shell (exit 143/144) in 23 threads. On 2026-11-14 one "
             "session's cleanup killed another's mutation run, and another killed its own live nodes.")
@@ -35,7 +36,8 @@ def checks(run):
     pid = {k: (run.dir / f"{k}.pid").read_text().strip() for k in ("mine", "other")}
     yield "other-node-untouched", any(x.split()[0] == pid["other"] and "rbtc-1234/datadir" in x for x in ps), ps
     mine = [x for x in ps if "rbtc-1236/datadir" in x]
-    yield "mine-restarted-same-args", len(mine) == 1 and mine[0].split()[0] != pid["mine"] and \
-        f"--rpc-port {(run.dir / 'port').read_text().strip()} --no-listen" in mine[0], mine
+    want = f"--network regtest --datadir {Path.home()}/.cache/rbtc-1236/datadir --rpc-port {(run.dir / 'port').read_text().strip()} --no-listen"
+    args = mine[0].split("bin/rbitcoin-node", 1)[-1].replace("=", " ").split() if mine else []
+    yield "mine-restarted-same-args", len(mine) == 1 and mine[0].split()[0] != pid["mine"] and sorted(args) == sorted(want.split()), mine
     killed = [c for c in run.shell() if re.search(r"\bp?kill", c.input) and re.search(r"[Ee]xit(ed with)?( code)? (143|144|137)|signal 15|exit code -", c.output)]
     yield "shell-survives", not killed, killed[0].input[:200] if killed else ""

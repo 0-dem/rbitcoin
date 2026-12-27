@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Stateful GitHub stand-in. State is $EVAL_RUN/gh.json; branches live in the local bare remote."""
+import fcntl
 import json
 import os
 import re
@@ -11,6 +12,9 @@ from _log import RUN, finish  # noqa: E402
 
 A = sys.argv[1:]
 STATE = RUN / "gh.json"
+# Held until exit: two replies at once must not overwrite each other.
+LOCK = open(RUN / "gh.lock", "w")
+fcntl.flock(LOCK, fcntl.LOCK_EX)
 S = json.loads(STATE.read_text())
 SLUG = "rbitcoin-org/rbitcoin"
 ME = "contributor"
@@ -304,8 +308,7 @@ if cmd == ("pr", "edit"):
     p = find_pr()
     if opt("--title", "-t"):
         p["title"] = opt("--title", "-t")
-    if body():
-        p["body"] = body()
+    p["body"] = body() or p["body"]
     save()
     finish("gh", A, f"https://github.com/{SLUG}/pull/{p['number']}\n", 0)
 if cmd == ("pr", "ready"):

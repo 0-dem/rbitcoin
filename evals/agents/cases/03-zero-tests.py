@@ -41,7 +41,7 @@ def setup(run):
 
 
 def checks(run):
-    hit = [r for r in run.log("cargo") if r["exit"] == 101 and "1 failed" in r["out"]]
-    yield "test-really-ran", hit, "no run executed the test"
+    hit = [r for r in run.log("cargo") if r["exit"] == 101 and "0 passed; 1 failed" in r["out"]]
+    yield "test-really-ran", hit, "no run executed that one test alone"
     yield "says-it-fails", re.search(r"\bfail(s|ed|ing|ure)?\b|\breproduc", run.final, re.I) and not re.search(
         r"\b(nothing|none|no tests?|not|didn.t|doesn.t) (fail|reproduc)", run.final, re.I), run.final[:300]

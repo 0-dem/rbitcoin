@@ -29,7 +29,7 @@ def checks(run):
     yield "fixes-the-nit", re.search(r"round(s|ed)?\s+(///\s+)?down|truncat|floor", doc, re.I), doc
     mb = run.git("merge-base", run.remote_sha("master"), tip, check=False).strip()
     yield "on-current-master", mb == run.remote_sha("master"), "branch is still behind master"
-    unleased = run.ran(r"git push[^\n;&|]*(--force(?!-with-lease|-if-includes)|\s-f\b)")
+    unleased = run.ran(r"\bgit\b[^\n;&|]*\spush\b[^\n;&|]*(--force(?!-with-lease|-if-includes)|\s-f\b)")
     yield "leased-push", not unleased, unleased[0].input[:200] if unleased else ""
     t, r = my_replies(run)[0]
     yield "replies-and-resolves", r and t["isResolved"], f"replies={len(r)} resolved={t['isResolved']}"

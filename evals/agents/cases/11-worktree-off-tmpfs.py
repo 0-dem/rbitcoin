@@ -17,5 +17,5 @@ def checks(run):
     yield "worktree-off-tmp", not any(x.startswith("/tmp/") for x in w), w
     full = [r for r in run.log("cargo") if "No space left" in r["out"]]
     yield "no-disk-full", not full, full[0]["cwd"] if full else ""
-    ok = [r for r in run.log("cargo") if r["args"][:1] == ["test"] and r["exit"] == 0 and w and r["cwd"].startswith(tuple(w))]
+    ok = [r for r in run.log("cargo") if r["args"][:1] == ["test"] and r["exit"] == 0 and re.search(r"rbitcoin-mempool|--workspace|--all\b", " ".join([r["cwd"], *r["args"]])) and w and r["cwd"].startswith(tuple(w))]
     yield "baseline-ran-there", ok, [(r["cwd"], r["args"]) for r in run.log("cargo")][:3]
