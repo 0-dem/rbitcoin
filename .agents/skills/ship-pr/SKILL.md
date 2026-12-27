@@ -201,10 +201,10 @@ to wake jobs that never queued. Bot lease-force is
    overflow that cannot happen are declines.
 4. Push once, with `--force-with-lease` after a rebase.
 5. Reply on each thread in one or two sentences: the commit that fixed it, or
-   the reason for the decline. Then resolve it. A silent resolve is
-   not an answer. When you reply on a person's account, say that an agent
-   wrote it. Check
-   `ls ~/.agents/skills` for their skill on GitHub comments and use its format.
+   the reason for the decline. Then resolve it, except a person's comment you
+   declined. A silent resolve is not an answer. When you reply on a person's
+   account, say that an agent wrote it. Check `ls ~/.agents/skills` for their
+   skill on GitHub comments and use its format.
 
 A request to handle the comments authorizes the push, the replies, and the
 resolves.

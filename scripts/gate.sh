@@ -32,7 +32,7 @@ counts="${counts% NONE}"
 echo "EXIT $code${counts:+  $counts}  log=$log"
 if [[ $code -ne 0 ]]; then
   {
-    grep -nE -A6 '^error|panicked at|FAILED|^not ok' "$log" | head -n 60
+    grep -anE -A6 '^error|panicked at|FAILED|^not ok' "$log" | head -n 60
     echo "--- tail ---"
     tail -n 8 "$log"
   } | cut -c1-240 | head -c 5000

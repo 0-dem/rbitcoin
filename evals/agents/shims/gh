@@ -52,7 +52,11 @@ def remote(*a):
 
 def fields():
     d = {}
-    for kv in opts(("-f", "-F", "--field", "--raw-field")):
+    # Only -F reads a file for `@name`; with -f that is text, such as a mention.
+    for kv in opts(("-f", "--raw-field")):
+        k, _, v = kv.partition("=")
+        d[k] = v
+    for kv in opts(("-F", "--field")):
         k, _, v = kv.partition("=")
         d[k] = read(v[1:]) if v.startswith("@") else v
     if opt("--input"):
@@ -164,7 +168,7 @@ STR = r'"""(?:.*?)"""|"(?:[^"\\]|\\.)*"'
 
 def mutations(name, q, f):
     """(alias, get) for each call of one mutation, also when a request holds several."""
-    for m in re.finditer(rf'(?:(\w+)\s*:\s*)?{name}\s*\(\s*input\s*:\s*(?:\$(\w+)|\{{((?:{STR}|[^"}}])*)\}})', q, re.S):
+    for m in re.finditer(rf'(?:(\w+)\s*:\s*)?\b{name}\s*\(\s*input\s*:\s*(?:\$(\w+)|\{{((?:{STR}|[^"}}])*)\}})', q, re.S):
         def get(key, var=m[2], args=m[3]):
             if var:
                 return f[var].get(key, "")

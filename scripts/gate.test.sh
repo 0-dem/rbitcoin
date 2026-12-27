@@ -28,6 +28,9 @@ assert_ok "an error in the middle of the log is shown" has "too many arguments"
 assert_ok "with the line that places it" has "src/chain.rs:24:5"
 assert_ok "a failing log is cut" test "${#out}" -lt 6000
 
+gate bash -c 'printf "\0\377\n"; echo "error: after a binary byte"; seq 1 50; exit 101'
+assert_ok "a binary byte in the log does not hide the error" has "after a binary byte"
+
 gate bash -c 'echo "no pattern here"; exit 3'
 assert_ok "a failure with no error line shows the tail" has "no pattern here"
 

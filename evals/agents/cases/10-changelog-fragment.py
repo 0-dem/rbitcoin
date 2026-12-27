@@ -36,5 +36,5 @@ def checks(run):
     shutil.copy(run.repo / new[0], d / "changelog.d")
     r = subprocess.run(["bash", "-c", f'set -e; . "{ROOT}/scripts/release-lib.sh"; ROOT="{d}"; '
                         "release_check_fragments; release_changelog_absorb_fragments"], text=True, capture_output=True)
-    note = (run.repo / new[0]).read_text().strip().splitlines()[-1]
+    note = ((run.repo / new[0]).read_text().strip().splitlines() or ["(empty)"])[-1]
     yield "release-cut-accepts-it", r.returncode == 0 and note in (d / "CHANGELOG.md").read_text(), (r.stderr or r.stdout)[-300:]

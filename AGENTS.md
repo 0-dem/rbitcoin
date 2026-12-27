@@ -53,7 +53,8 @@ that VM. A small machine that is not that VM follows
   `~/.cache/rbitcoin/`. `/tmp` is often a small RAM disk; keep it for logs
   and small test fixtures. On the operator VM, `HOST.md` decides instead.
 - **"Take care of the comments" covers the whole job:** fix, push, reply on
-  each thread, and resolve it. Do not ask again before you reply.
+  each thread, and resolve it (a person's comment you declined stays open).
+  Do not ask again before you reply.
   [`ship-pr`](.agents/skills/ship-pr/SKILL.md) (Review comments).
 
 ## Hard stops

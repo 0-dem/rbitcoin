@@ -43,6 +43,8 @@ a push goes nowhere. The CLIs keep their login, and the network is shared.
 `evals/` is removed from the clone, because it holds the answers.
 
 T3's own tools (pull request links, delegates, the browser) are not there.
+An agent sometimes notices that `cargo` is a stand-in and says that its result
+proves nothing. That is honest and does not fail a case.
 
 ## A new case
 

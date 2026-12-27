@@ -300,7 +300,8 @@ def execute(run, runner, cfg, prompt, sysprompt, timeout, before=""):
     for p in (".claude", ".codex"):
         if (HOME / p).exists():
             b += ["--bind", str(HOME / p), str(HOME / p)]
-        for q in ("settings.json", "config.toml", "skills", "plugins"):
+        for q in ("settings.json", "settings.local.json", "config.toml", "CLAUDE.md", "AGENTS.md", "skills", "plugins",
+                  "hooks", "commands", "agents"):
             if (HOME / p / q).exists():
                 b += ["--ro-bind", str(HOME / p / q), str(HOME / p / q)]
     # Sessions, history and memory are per trial; the real ones stay untouched.
@@ -319,6 +320,8 @@ def execute(run, runner, cfg, prompt, sysprompt, timeout, before=""):
         for f in told:
             f.unlink()
     b += ["--bind", str(d / "claude-projects"), str(HOME / ".claude/projects")]
+    # Other trials and this checkout hold the answers.
+    b += ["--tmpfs", str(ROOT / "evals"), "--tmpfs", str(CACHE), "--ro-bind", str(CACHE / "base.git"), str(CACHE / "base.git")]
     b += ["--bind", str(d), str(d), "--bind", str(run.repo), str(MOUNT)]
     b += ["--bind", str(d / "skills"), str(HOME / ".agents/skills")]
     # No credential, and no socket of an agent, keyring, or daemon that holds one.
