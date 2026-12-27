@@ -1,6 +1,7 @@
 use crate::testutil::tmp;
 use rbitcoin_primitives::{Fk, TableKind};
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::file::{TableFile, FILE_HEADER_LEN};
 use rbitcoin_store::hashhead::{initial_slots_for, HashHead, HeadScale};
 use rbitcoin_store::header_table::*;

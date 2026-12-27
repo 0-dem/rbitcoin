@@ -148,6 +148,7 @@ fn var_table_meta_is_one_generation() {
         );
         let start = table.published_meta();
         let next = (7, start.1 + 700);
+        rbitcoin_store::file::RawWrites::set_logical_len(&table.body, next.1).unwrap();
         let table_w = std::sync::Arc::clone(&table);
         let writer = loom::thread::spawn(move || {
             table_w.truncate_body_to(next.0, next.1).unwrap();

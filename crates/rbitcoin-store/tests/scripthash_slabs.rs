@@ -1,5 +1,6 @@
 use rbitcoin_primitives::{Fk, TableKind};
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::file::TableFile;
 use rbitcoin_store::scripthash::{
     pop_free_head, read_alloc_header, write_alloc_header, AllocState,

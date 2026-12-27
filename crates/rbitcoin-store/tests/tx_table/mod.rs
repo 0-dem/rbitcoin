@@ -13,6 +13,7 @@ use rbitcoin_store::compact::{
     decode_script_kind_v17, encode_script_kind_v17, input_flags, output_flags,
 };
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::hashhead::HeadOpenOpts;
 use rbitcoin_store::tx_table::packed::*;
 use std::path::Path;

@@ -148,7 +148,8 @@ whole new file or a temp, or replay a synced ahead image at open. `write_at`,
 `write_at_pwrite`, `write_uncommitted`, `pwrite_all`, `persist_hwm`,
 `persist_logical_len`, and `write_trailer` are the `TableFile` write
 door: they go through the armed-page check and are not
-counted. `handle_pwrite_all` does not match inside `pwrite_all`.
+counted. Outside `file` the first two have one function for each reason
+the write is safe (`file/write.rs`). `handle_pwrite_all` does not match inside `pwrite_all`.
 The scan is `crates/rbitcoin-store/src` and `crates/rbitcoin-mempool/src`,
 with the same `#[cfg(test)]` skip as the unwrap ratchet. A new write of
 a live page that already holds committed bytes goes through `page_guard`.

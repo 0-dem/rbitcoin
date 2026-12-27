@@ -8,6 +8,7 @@
 
 use rbitcoin_primitives::TableKind;
 use rbitcoin_store::array_table::ArrayTable;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::file::TableFile;
 use rbitcoin_store::ClassCWrite;
 use std::path::Path;

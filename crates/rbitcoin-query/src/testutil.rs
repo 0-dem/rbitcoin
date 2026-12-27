@@ -12,6 +12,7 @@ use bitcoin::hashes::Hash;
 use rbitcoin_consensus::block::{validate_block_structure_hashed, ValidationContext};
 use rbitcoin_consensus::ChainParams;
 use rbitcoin_primitives::{Fk, Height};
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::HeaderRecord;
 use std::sync::Arc;
 

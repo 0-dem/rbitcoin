@@ -176,7 +176,7 @@ impl Input {
         } else {
             let need = FILE_HEADER_LEN as u64 + n_win * OFF_SLOT;
             if opened.off.logical_len() > need {
-                opened.off.set_logical_len(need)?;
+                opened.off.cut_to(need)?;
             }
             opened.shrink_body_to(opened.body_end_for_count(count)?)?;
         }
@@ -320,7 +320,7 @@ impl Input {
     fn write_rows(&self, txs: &[Vec<InputEdge>], publish: bool) -> Result<(), StoreError> {
         let put = |file: &TableFile, at: u64, bytes: &[u8]| -> Result<(), StoreError> {
             if publish {
-                return file.write_at(at, bytes);
+                return file.append(at, bytes);
             }
             file.write_uncommitted(at, bytes)?;
             // RAM only: the header keeps the durable length.
@@ -397,10 +397,9 @@ impl Input {
         // already short of this count is not durable.
         let new_body = self.body_end_if_durable(new_count)?;
         let n_win = new_count / LOC_WINDOW;
-        self.off
-            .set_logical_len(FILE_HEADER_LEN as u64 + n_win * OFF_SLOT)?;
+        self.off.cut_to(FILE_HEADER_LEN as u64 + n_win * OFF_SLOT)?;
         self.loc
-            .set_logical_len(FILE_HEADER_LEN as u64 + new_count * LOC_SLOT)?;
+            .cut_to(FILE_HEADER_LEN as u64 + new_count * LOC_SLOT)?;
         self.shrink_body_to(new_body)?;
         {
             let mut cps = self.checkpoints.write().unwrap_or_else(|e| e.into_inner());
@@ -450,7 +449,7 @@ impl Input {
     /// Cut a body that still holds inputs past `new_body`.
     fn shrink_body_to(&self, new_body: u64) -> Result<(), StoreError> {
         if new_body < self.body.logical_len() {
-            self.body.set_logical_len(new_body)?;
+            self.body.cut_to(new_body)?;
         }
         self.body_end.store(new_body, Ordering::Release);
         Ok(())

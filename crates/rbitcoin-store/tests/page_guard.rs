@@ -1,8 +1,9 @@
 //! A mark of whole 4 KiB images.
 use rbitcoin_primitives::{SCHEMA_VERSION, STORE_MAGIC};
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::page_guard::{
     arm_page_guard_group, clear_page_guard, clear_page_guard_rel, clear_sh_marks, guard_rel_name,
-    restore_page_guard_group,
+    restore_page_guard_group, Armed,
 };
 use rbitcoin_store::testutil::TempDir;
 use rbitcoin_store::StoreError;
@@ -89,7 +90,7 @@ fn arm_restore_merge_and_selective_clear() {
     write_bytes(&live, 0, &mixed);
     assert!(!restore_page_guard_group(&mark, dir.path()).unwrap());
     let file = open_rw(&live);
-    clear_page_guard(&mark, &file, &live).unwrap();
+    clear_page_guard(Armed::left_at(&mark), &file, &live).unwrap();
     drop(file);
     assert_eq!(read_bytes(&live, 0, PAGE), mixed);
     assert!(!mark.exists());
@@ -159,7 +160,7 @@ fn arm_restore_merge_and_selective_clear() {
     write_bytes(&head, 0, &head_written);
     write_bytes(&mlt, 0, &fill(0x00));
     let head_file = open_rw(&head);
-    clear_page_guard(&mark, &head_file, &head).unwrap();
+    clear_page_guard(Armed::left_at(&mark), &head_file, &head).unwrap();
     drop(head_file);
     assert!(restore_page_guard_group(&mark, dir.path()).unwrap());
     assert_eq!(read_bytes(&head, 0, PAGE), head_written);
@@ -202,7 +203,7 @@ fn corrupt_and_unknown_marks_are_refused_without_deleting() {
         assert!(mark.exists());
         if at == 6 {
             assert!(matches!(
-                clear_page_guard(&mark, &live_file, &live),
+                clear_page_guard(Armed::left_at(&mark), &live_file, &live),
                 Err(StoreError::Corrupt(_))
             ));
             assert_eq!(std::fs::read(&mark).unwrap(), raw);
@@ -252,7 +253,7 @@ fn arm_and_clear_refuse_invalid_paths_and_pages() {
     ));
     let file = open_rw(&live);
     assert!(matches!(
-        clear_page_guard(bare, &file, &live),
+        clear_page_guard(Armed::left_at(bare), &file, &live),
         Err(StoreError::Rejected(_))
     ));
     assert!(matches!(
@@ -355,11 +356,11 @@ fn arm_and_clear_missing_mark_dir_sync_order() {
     #[cfg(all(unix, debug_assertions))]
     {
         rbitcoin_store::file::arm_fsync_dir_trace();
-        clear_page_guard(&mark, &file, &live).unwrap();
+        clear_page_guard(Armed::left_at(&mark), &file, &live).unwrap();
         assert!(rbitcoin_store::file::take_fsynced_dirs().is_empty());
     }
     #[cfg(not(all(unix, debug_assertions)))]
-    clear_page_guard(&mark, &file, &live).unwrap();
+    clear_page_guard(Armed::left_at(&mark), &file, &live).unwrap();
 
     // 2. Arm syncs the store directory whether `guard/` is new or pre-existing.
     let page = fill(0x01);
@@ -659,11 +660,11 @@ fn dir_sync_failure_on_clear_rewrite_and_arm_latch_and_register() {
     assert!(check(PAGE as u64 + 256).is_err());
     rbitcoin_store::page_guard::fail_next_mark_dir_sync(&dir.path().join("guard"));
     let file = open_rw(&live);
-    assert!(clear_page_guard(&mark, &file, &live).is_err());
+    assert!(clear_page_guard(Armed::left_at(&mark), &file, &live).is_err());
     assert!(!mark.exists());
     assert!(check(256).is_err() && check(PAGE as u64 + 256).is_err());
     check(committed).expect("append stays allowed");
-    clear_page_guard(&mark, &file, &live).unwrap();
+    clear_page_guard(Armed::left_at(&mark), &file, &live).unwrap();
     assert_latched(check(256), "clear retry p0");
     assert_latched(check(PAGE as u64 + 256), "clear retry p1");
     assert_latched(
@@ -690,11 +691,11 @@ fn dir_sync_failure_on_clear_rewrite_and_arm_latch_and_register() {
     let check = |p: &Path| rbitcoin_store::page_guard::check_armed_write(p, committed, 256, 512);
     rbitcoin_store::page_guard::fail_next_mark_dir_sync(&dir.path().join("guard"));
     let file = open_rw(&a);
-    assert!(clear_page_guard(&mark, &file, &a).is_err());
+    assert!(clear_page_guard(Armed::left_at(&mark), &file, &a).is_err());
     assert!(mark.exists());
     assert!(check(&a).is_err());
     check(&b).expect("b is still armed");
-    clear_page_guard(&mark, &file, &a).unwrap();
+    clear_page_guard(Armed::left_at(&mark), &file, &a).unwrap();
     assert_latched(check(&a), "drop retry");
 
     // 3. clear_page_guard_rel rewrite sync failure latches dropped file and blocks new arm.

@@ -79,6 +79,7 @@ pub mod point_table;
 pub mod readonly_map;
 #[doc(hidden)]
 pub mod scripthash;
+mod scripthash_dirty;
 #[doc(hidden)]
 pub mod scripthash_head;
 #[doc(hidden)]

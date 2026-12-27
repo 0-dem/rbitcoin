@@ -12,14 +12,14 @@
 
 use crate::error::StoreError;
 use crate::file::{self, TableFile, FILE_HEADER_LEN};
-use crate::page_guard::{self, PAGE};
+use crate::page_guard::{self, Armed, PAGE};
 use crate::sync::atomic::{self, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use rbitcoin_primitives::{le_u64, TableKind};
 #[cfg(debug_assertions)]
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(debug_assertions)]
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -1008,12 +1008,13 @@ impl ArrayTable {
         self.refuse_armed_class_c()?;
         let pages = self.fd_guard_pages(pairs, max_idx, zero_gap)?;
         let armed = (|| {
-            let mark = self.arm_class_c(&pages)?;
-            self.write_fd_live(pairs, max_idx, zero_gap)?;
-            if let Some(mark) = mark {
-                page_guard::clear_page_guard(&mark, &self.file.read_file, self.file.path())?;
-            }
-            Ok(())
+            // Every written slot and a new length have a page, so no page
+            // means there is nothing to write.
+            let Some(mark) = self.arm_class_c(&pages)? else {
+                return Ok(());
+            };
+            self.write_fd_live(&mark, pairs, max_idx, zero_gap)?;
+            page_guard::clear_page_guard(mark, &self.file.read_file, self.file.path()).map(drop)
         })();
         if armed.is_err() {
             self.class_c_failed.store(true, Ordering::Release);
@@ -1060,21 +1061,18 @@ impl ArrayTable {
             )
             .collect();
         let armed = (|| {
-            if !refs.is_empty() {
-                page_guard::arm_store_group(dir, page_guard::CLASS_C_MARK, &refs)?;
-            }
-            a.write_fd_live(a_pairs, a_max, zero_gap)?;
-            b.write_fd_live(b_pairs, b_max, zero_gap)?;
-            if !refs.is_empty() {
-                page_guard::clear_page_guard_files(
-                    &dir.join(page_guard::CLASS_C_MARK),
-                    &[
-                        (&a.file.read_file, a.file.path()),
-                        (&b.file.read_file, b.file.path()),
-                    ],
-                )?;
-            }
-            Ok(())
+            let mark =
+                page_guard::arm_page_guard_group(&dir.join(page_guard::CLASS_C_MARK), &refs)?;
+            a.write_fd_live(&mark, a_pairs, a_max, zero_gap)?;
+            b.write_fd_live(&mark, b_pairs, b_max, zero_gap)?;
+            page_guard::clear_page_guard_files(
+                mark,
+                &[
+                    (&a.file.read_file, a.file.path()),
+                    (&b.file.read_file, b.file.path()),
+                ],
+            )
+            .map(drop)
         })();
         if armed.is_err() {
             a.class_c_failed.store(true, Ordering::Release);
@@ -1113,9 +1111,10 @@ impl ArrayTable {
         Ok(())
     }
 
-    /// The live bytes of one fd write, under a mark the caller armed.
+    /// The live bytes of one fd write.
     fn write_fd_live(
         &self,
+        mark: &Armed,
         pairs: &[(u64, u64)],
         max_idx: u64,
         zero_gap: bool,
@@ -1124,13 +1123,13 @@ impl ArrayTable {
         for &(index, value) in pairs {
             if index < len {
                 self.file
-                    .write_at(Self::offset(index), &value.to_le_bytes())?;
+                    .overwrite(mark, Self::offset(index), &value.to_le_bytes())?;
             }
         }
         if max_idx < len {
             return Ok(());
         }
-        self.append_fd(len, max_idx, pairs, zero_gap)
+        self.append_fd(mark, len, max_idx, pairs, zero_gap)
     }
 
     /// Bytes, then the file length, then `len`. `write_at` would publish the
@@ -1138,6 +1137,7 @@ impl ArrayTable {
     /// named slots then overwrite their places in that span.
     fn append_fd(
         &self,
+        mark: &Armed,
         len: u64,
         max_idx: u64,
         pairs: &[(u64, u64)],
@@ -1155,7 +1155,7 @@ impl ArrayTable {
                     .pwrite_all(Self::offset(index), &value.to_le_bytes())?;
             }
         }
-        self.file.set_logical_len(end)?;
+        self.file.overwrite_len(mark, end)?;
         self.len.store(new_len, Ordering::Release);
         // Loom branches before the store. The pwrite is not a loom access,
         // so the model yields once `len` covers the new slots.
@@ -1240,7 +1240,7 @@ impl ArrayTable {
             let _hold = page_guard::hold_marks();
             self.refuse_armed_class_c()?;
             let logical = FILE_HEADER_LEN as u64 + new_len * ELEM;
-            let cut = self.file.set_logical_len(logical);
+            let cut = self.file.cut_to(logical);
             // A refused cut leaves the file's length, and one whose header
             // write failed keeps the shorter end. Take the file's.
             let kept = self.file.data_len() / ELEM;
@@ -1423,10 +1423,7 @@ impl ArrayTable {
     fn arm_class_c(
         &self,
         pages: &[(u64, [u8; PAGE as usize])],
-    ) -> Result<Option<PathBuf>, StoreError> {
-        if pages.is_empty() {
-            return Ok(None);
-        }
+    ) -> Result<Option<Armed>, StoreError> {
         let Some(dir) = self.file.path().parent() else {
             return Err(StoreError::Rejected("page guard mark has no directory"));
         };
@@ -1435,8 +1432,7 @@ impl ArrayTable {
             .iter()
             .map(|(off, image)| (name, *off, image.as_slice()))
             .collect();
-        page_guard::arm_store_group(dir, page_guard::CLASS_C_MARK, &refs)?;
-        Ok(Some(dir.join(page_guard::CLASS_C_MARK)))
+        page_guard::arm_store_group(dir, page_guard::CLASS_C_MARK, &refs)
     }
 
     /// Write the images of `span` from its start to its length, then that
@@ -1447,7 +1443,11 @@ impl ArrayTable {
     /// state on disk RAM never held. `(len, gen)` is the length written and
     /// the generation sampled with the images. [`Self::publish_clean`]
     /// consumes it after the mark is cleared.
-    pub(crate) fn persist_dirty(&self, span: &GuardSpan<'_>) -> Result<(u64, u64), StoreError> {
+    pub(crate) fn persist_dirty(
+        &self,
+        mark: &Armed,
+        span: &GuardSpan<'_>,
+    ) -> Result<(u64, u64), StoreError> {
         let stride = if self.byte_body { 1 } else { ELEM };
         let lo = FILE_HEADER_LEN as u64 + span.start * stride;
         let logical = FILE_HEADER_LEN as u64 + span.n * stride;
@@ -1457,10 +1457,10 @@ impl ArrayTable {
             if from < to {
                 let at = (from - *page) as usize;
                 self.file
-                    .write_at(from, &image[at..at + (to - from) as usize])?;
+                    .overwrite(mark, from, &image[at..at + (to - from) as usize])?;
             }
         }
-        self.file.set_logical_len(logical)?;
+        self.file.overwrite_len(mark, logical)?;
         Ok((span.n, span.gen))
     }
 
@@ -1494,15 +1494,20 @@ impl ArrayTable {
         page_guard::guard_file_name(self.file.path())
     }
 
+    /// Write the dirty span in place with no mark, for a test that pauses or
+    /// fails a flush. Production flushes through `flush_class_c_tables`.
+    #[cfg(feature = "testutil")]
     pub fn flush_dirty(&self) -> Result<(), StoreError> {
         self.flush_dirty_between(|_, _| {})
     }
 
+    #[cfg(feature = "testutil")]
     #[doc(hidden)]
     pub fn flush_dirty_between(
         &self,
         mut between: impl FnMut(&Self, FlushStep),
     ) -> Result<(), StoreError> {
+        use crate::file::RawWrites as _;
         // One flusher, including the strong-bit image.
         let _one = self.flush_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.in_ram {
@@ -1559,11 +1564,13 @@ impl ArrayTable {
         self.unstored_from.load(Ordering::Acquire) != CLEAN
     }
 
+    #[cfg(feature = "testutil")]
     pub fn flush(&self) -> Result<(), StoreError> {
         self.flush_dirty()?;
         self.file.flush()
     }
 
+    #[cfg(feature = "testutil")]
     pub fn flush_async(&self) -> Result<(), StoreError> {
         self.flush_dirty()?;
         self.file.flush_async()

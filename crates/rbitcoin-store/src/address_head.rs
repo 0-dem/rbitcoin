@@ -691,7 +691,7 @@ impl AddressHead {
         let need = body + TRAILING_FOOTER_LEN as u64;
         file.ensure_capacity(need)?;
         file.set_trailing_ext(encode_layout_ext(self.layout, 0))?;
-        file.set_logical_len(need)?;
+        file.publish_len_unsynced(need)?;
         let mut buf = vec![0u8; 1024 * 1024];
         let mut off = 0u64;
         while off < body {
@@ -702,7 +702,7 @@ impl AddressHead {
                 let w = self.slots[start + i].load(Ordering::Relaxed);
                 buf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
             }
-            file.write_at(off, &buf[..n])?;
+            file.write_unnamed(off, &buf[..n])?;
             off += n as u64;
         }
         file.flush()?;

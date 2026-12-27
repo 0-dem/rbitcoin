@@ -20,6 +20,7 @@ use crate::durability::Durable as _;
 use crate::error::StoreError;
 use crate::file::{self, Landed, Synced, TableFile, FILE_HEADER_LEN};
 use crate::open_address::{MAX_LOAD_DEN, MAX_LOAD_NUM};
+use crate::scripthash_dirty::ShMarked;
 use crate::scripthash_layout::{
     head_key_from_full, pack8_bytes, unpack8_bytes, ShHeadKey, ShHeadValue, SH_HEAD_KEY_LEN,
     SH_HEAD_SLOT_SIZE, SH_HEAD_VALUE_LEN,
@@ -547,8 +548,13 @@ impl ScriptHashHead {
         Ok((None, cache.chunk_loads))
     }
 
-    pub fn insert(&self, full: &[u8; 32], value: &ShHeadValue) -> Result<(), StoreError> {
-        self.insert_many(&[(*full, value.clone())]).map(drop)
+    pub fn insert(
+        &self,
+        mark: &ShMarked<'_>,
+        full: &[u8; 32],
+        value: &ShHeadValue,
+    ) -> Result<(), StoreError> {
+        self.insert_many(mark, &[(*full, value.clone())]).map(drop)
     }
 
     /// Byte offset of the pack8 word for an occupied key.
@@ -581,7 +587,7 @@ impl ScriptHashHead {
     }
 
     pub fn write_value_word(&self, off: u64, bytes: &[u8; 8]) -> Result<(), StoreError> {
-        self.file.write_at(off, bytes)
+        self.file.write_sector(off, bytes)
     }
 
     /// Soft-clear value; keeps probe chain.
@@ -608,6 +614,7 @@ impl ScriptHashHead {
     /// Returns the sync that covers the rows, or `None` when no row was set.
     pub fn insert_many(
         &self,
+        mark: &ShMarked<'_>,
         entries: &[([u8; 32], ShHeadValue)],
     ) -> Result<Option<Landed>, StoreError> {
         if entries.is_empty() {
@@ -634,7 +641,7 @@ impl ScriptHashHead {
                     .iter()
                     .map(|(full, v)| (Self::to_key(full), v.clone()))
                     .collect();
-                return self.bulk_fill_empty(&keyed).map(Some);
+                return self.bulk_fill_empty(mark, &keyed).map(Some);
             }
         }
         self.stage_rewrites(&upserts)?;
@@ -795,6 +802,7 @@ impl ScriptHashHead {
     #[doc(hidden)]
     pub fn bulk_fill_empty(
         &self,
+        mark: &ShMarked<'_>,
         entries: &[(ShHeadKey, ShHeadValue)],
     ) -> Result<Landed, StoreError> {
         debug_assert!(self.is_known_empty());
@@ -816,7 +824,7 @@ impl ScriptHashHead {
         for (slot, rec) in &final_slot {
             let off = Self::slot_file_off(*slot);
             if !run.is_empty() && off != run_off + run.len() as u64 {
-                self.file.write_at(run_off, &run)?;
+                self.file.overwrite(mark, run_off, &run)?;
                 run.clear();
             }
             if run.is_empty() {
@@ -825,7 +833,7 @@ impl ScriptHashHead {
             run.extend_from_slice(rec);
         }
         if !run.is_empty() {
-            self.file.write_at(run_off, &run)?;
+            self.file.overwrite(mark, run_off, &run)?;
         }
         self.set_occupied_known(final_slot.len() as u64)?;
         // No `.ahead` image on this path. The caller drops `scripthash.dirty`
@@ -1117,7 +1125,7 @@ impl<'a> SlotPageCache<'a> {
         for chunk in self.chunks.values_mut() {
             if chunk.dirty {
                 let off = ScriptHashHead::slot_file_off(chunk.base_slot);
-                self.head.file.write_at(off, &chunk.data)?;
+                self.head.file.write_replayed(off, &chunk.data)?;
                 writes = writes.saturating_add(1);
                 #[cfg(all(debug_assertions, feature = "testutil"))]
                 if writes >= 2 && take_fail_second_write(self.head.file.path()) {

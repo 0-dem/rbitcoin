@@ -67,9 +67,9 @@ impl SegPair {
     ) -> Result<(), StoreError> {
         let cut = self
             .idx
-            .set_logical_len(FILE_HEADER_LEN as u64 + n_slots * slot_len)
+            .cut_to(FILE_HEADER_LEN as u64 + n_slots * slot_len)
             .and_then(|()| self.idx.flush())
-            .and_then(|()| self.body.set_logical_len(body_end))
+            .and_then(|()| self.body.cut_to(body_end))
             .and_then(|()| self.body.flush());
         if cut.is_err() {
             self.idx.poison();

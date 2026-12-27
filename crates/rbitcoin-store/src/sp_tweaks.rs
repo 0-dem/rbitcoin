@@ -796,7 +796,7 @@ impl SpTweaksTable {
         match used {
             Some(n) if off + n as u64 == body_len => Ok(TrimLast::Clean),
             Some(n) => {
-                seg.body.set_logical_len(off + n as u64)?;
+                seg.body.cut_to(off + n as u64)?;
                 seg.body.flush()?;
                 Ok(TrimLast::Cut)
             }

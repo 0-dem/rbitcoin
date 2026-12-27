@@ -1,5 +1,6 @@
 use rbitcoin_primitives::{Fk, Height, SCHEMA_VERSION, STORE_MAGIC};
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::hashhead::HeadScale;
 use rbitcoin_store::head_resolve_pick::LeftoverMissOn;
 use rbitcoin_store::header_table::HeaderRecord;

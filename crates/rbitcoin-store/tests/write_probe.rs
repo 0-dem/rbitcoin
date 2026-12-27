@@ -2,7 +2,7 @@
 //! length on a live mark that misses it is not safe.
 use rbitcoin_primitives::TableKind;
 use rbitcoin_store::file::{TableFile, TRAILING_FOOTER_LEN};
-use rbitcoin_store::page_guard::{arm_page_guard_group, clear_page_guard, PAGE};
+use rbitcoin_store::page_guard::{arm_page_guard_group, clear_page_guard, Armed, PAGE};
 use rbitcoin_store::testutil::TempDir;
 use rbitcoin_store::write_probe::{
     classify, opened_trailing, sync_begin, synced, Landing, WriteKind,
@@ -170,7 +170,7 @@ fn a_synced_length_on_a_mark_that_misses_the_publish_is_not_safe() {
     // A cleared mark images nothing, and the bytes are synced.
     store.arm("on-mark", &[2 * page]);
     let data = std::fs::File::create(&path).unwrap();
-    clear_page_guard(&mark, &data, &path).unwrap();
+    clear_page_guard(Armed::left_at(&mark), &data, &path).unwrap();
     assert_eq!(
         publish(&path, 2 * page, 2 * page + 100),
         Some("LEN_AFTER_SYNC")

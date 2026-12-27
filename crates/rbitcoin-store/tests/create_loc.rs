@@ -2,6 +2,7 @@ use rbitcoin_primitives::Fk;
 use rbitcoin_store::create_loc::*;
 use rbitcoin_store::delta_loc::{encode_create_ovf_row, IDX_STRIDE};
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::file::FILE_HEADER_LEN;
 use rbitcoin_store::io_handle::FaultGuard;
 use rbitcoin_store::testutil::TempDir;

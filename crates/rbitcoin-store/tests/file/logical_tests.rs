@@ -1,5 +1,6 @@
 use rbitcoin_primitives::{TableKind, SCHEMA_VERSION, STORE_MAGIC};
 use rbitcoin_store::error::StoreError;
+use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::file::{
     encode_leading_header, handle_pwrite_all, TableFile, FILE_HEADER_LEN, TRAILING_FOOTER_LEN,
 };

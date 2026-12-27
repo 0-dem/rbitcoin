@@ -16,7 +16,7 @@
 
 use crate::error::StoreError;
 use crate::file::{self, TableFile, FILE_HEADER_LEN};
-use crate::page_guard::{self, PAGE};
+use crate::page_guard::{self, Armed, PAGE};
 use crate::step_proof::ListRowsSynced;
 use rbitcoin_primitives::{bytes, le_u64, DisjointBits, Fk, TableKind};
 use std::collections::BTreeMap;
@@ -460,7 +460,7 @@ impl HashHead {
         let body_bytes = SLOT_SIZE as u64 * slots;
         let need = FILE_HEADER_LEN as u64 + body_bytes;
         file.ensure_capacity(need)?;
-        file.set_logical_len(need)?;
+        file.publish_len_unsynced(need)?;
         // Each header is two pwrites, unordered without a sync. The first
         // insert keeps the length, so its mark need not image page 0, and
         // `.mlt` gets no sync until a row lands. Sync both, then their names,
@@ -818,15 +818,18 @@ impl HashHead {
             images.push((page, image));
         }
         let rows = self.multi.commit_pending()?;
+        if images.is_empty() {
+            return Ok(());
+        }
         let _hold = page_guard::hold_marks();
-        self.arm_head_pages(&rows, &images)?;
+        let mark = self.arm_head_pages(&rows, &images)?;
         for &page in &pages {
             let (at, part) = span(page);
             if !part.is_empty() {
-                self.file.write_at(at, part)?;
+                self.file.overwrite(&mark, at, part)?;
             }
         }
-        self.clear_head_mark()
+        self.clear_head_mark(mark)
     }
 
     /// Create a new OA file at `path`, reopening an existing `.mlt` if present.
@@ -838,7 +841,7 @@ impl HashHead {
         let body_bytes = SLOT_SIZE as u64 * slots;
         let need = FILE_HEADER_LEN as u64 + body_bytes;
         file.ensure_capacity(need)?;
-        file.set_logical_len(need)?;
+        file.publish_len_unsynced(need)?;
         Ok(Self {
             file,
             multi,
@@ -925,26 +928,19 @@ impl HashHead {
         &self,
         _rows: &ListRowsSynced,
         head: &[(u64, [u8; PAGE as usize])],
-    ) -> Result<(), StoreError> {
-        if head.is_empty() {
-            return Ok(());
-        }
+    ) -> Result<Armed, StoreError> {
         let dir = head_dir(self.file.path())?;
         let head_name = page_guard::guard_file_name(self.file.path())?;
         let refs: Vec<(&str, u64, &[u8])> = head
             .iter()
             .map(|(off, image)| (head_name, *off, image.as_slice()))
             .collect();
-        page_guard::arm_store_group(dir, page_guard::HEADER_HEAD_MARK, &refs)
+        page_guard::arm_page_guard_group(&dir.join(page_guard::HEADER_HEAD_MARK), &refs)
     }
 
-    fn clear_head_mark(&self) -> Result<(), StoreError> {
-        let dir = head_dir(self.file.path())?;
-        page_guard::clear_page_guard_files(
-            &dir.join(page_guard::HEADER_HEAD_MARK),
-            &[(&self.file.read_file, self.file.path())],
-        )
-        .map(drop)
+    fn clear_head_mark(&self, mark: Armed) -> Result<(), StoreError> {
+        page_guard::clear_page_guard_files(mark, &[(&self.file.read_file, self.file.path())])
+            .map(drop)
     }
 
     pub fn flush(&self) -> Result<(), StoreError> {
@@ -1118,7 +1114,7 @@ impl<'a> SlotPageCache<'a> {
         let head_pages: Vec<(u64, [u8; PAGE as usize])> = blocks.into_iter().collect();
         if !head_pages.is_empty() {
             let _hold = page_guard::hold_marks();
-            self.head.arm_head_pages(&rows, &head_pages)?;
+            let mark = self.head.arm_head_pages(&rows, &head_pages)?;
             #[cfg(all(debug_assertions, feature = "testutil"))]
             if take_fail_ahead(self.head.file.path()) {
                 return Err(StoreError::io(
@@ -1130,7 +1126,7 @@ impl<'a> SlotPageCache<'a> {
             for chunk in self.chunks.values_mut() {
                 if chunk.dirty {
                     let off = HashHead::slot_file_off(chunk.base_slot);
-                    self.head.file.write_at(off, &chunk.data)?;
+                    self.head.file.overwrite(&mark, off, &chunk.data)?;
                     writes = writes.saturating_add(1);
                     #[cfg(all(debug_assertions, feature = "testutil"))]
                     if writes >= 2 && take_fail_second_write(self.head.file.path()) {
@@ -1141,7 +1137,7 @@ impl<'a> SlotPageCache<'a> {
                     }
                 }
             }
-            self.head.clear_head_mark()?;
+            self.head.clear_head_mark(mark)?;
         }
         self.chunks.clear();
         Ok(())

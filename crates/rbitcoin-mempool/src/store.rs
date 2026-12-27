@@ -38,6 +38,7 @@ use bitcoin::{Transaction, Txid, Wtxid};
 use rbitcoin_primitives::{bytes, le_u16, le_u32, le_u64};
 use rbitcoin_store::durability::Durable as _;
 use rbitcoin_store::io_handle::IoHandle;
+use rbitcoin_store::page_guard::Armed;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1426,21 +1427,20 @@ impl Mempool {
             .map(|(name, off, image)| (name.as_str(), *off, image.as_slice()))
             .collect();
         let mark = self.dir.join("guard/flush");
-        let armed =
-            rbitcoin_store::page_guard::arm_page_guard_group(&mark, &refs).map_err(map_store);
-        if let Err(e) = armed {
-            // The rename can land before the directory sync fails. A mark
-            // that may be visible stays armed until a commit clears it.
-            if mark.try_exists().unwrap_or(true) {
-                self.flush_mark_armed = true;
-            }
-            return Err(e);
-        }
+        let armed = rbitcoin_store::page_guard::arm_page_guard_group(&mark, &refs)
+            .map_err(map_store)
+            .inspect_err(|_| {
+                // The rename can land before the directory sync fails. A mark
+                // that may be visible stays armed until a commit clears it.
+                if mark.try_exists().unwrap_or(true) {
+                    self.flush_mark_armed = true;
+                }
+            })?;
         self.flush_mark_armed = true;
         for (name, off, image) in &images {
             match name.as_str() {
-                "meta" => pwrite_at(&mut self.meta_file, meta_path, *off, image)?,
-                _ => pwrite_at(&mut self.slots_file, slots_path, *off, image)?,
+                "meta" => pwrite_at(&armed, &mut self.meta_file, meta_path, *off, image)?,
+                _ => pwrite_at(&armed, &mut self.slots_file, slots_path, *off, image)?,
             }
         }
         let mut live: Vec<(&File, &Path)> = Vec::new();
@@ -1458,7 +1458,7 @@ impl Mempool {
         if saw_meta {
             live.push((&self.meta_file, meta_path));
         }
-        rbitcoin_store::page_guard::clear_page_guard_files(&mark, &live).map_err(map_store)?;
+        rbitcoin_store::page_guard::clear_page_guard_files(armed, &live).map_err(map_store)?;
         self.flush_mark_armed = mark.exists();
         if retire_deaths {
             self.retire_deaths();
@@ -1721,7 +1721,13 @@ fn read_page(file: &mut File, path: &Path, off: u64) -> Result<[u8; 4096], Mempo
 
 /// Write a page the current mark names. The whole file length counts as
 /// committed.
-fn pwrite_at(file: &mut File, path: &Path, off: u64, bytes: &[u8]) -> Result<(), MempoolError> {
+fn pwrite_at(
+    _mark: &Armed,
+    file: &mut File,
+    path: &Path,
+    off: u64,
+    bytes: &[u8],
+) -> Result<(), MempoolError> {
     let committed = file
         .metadata()
         .map_err(|e| MempoolError::io(path, e))?
