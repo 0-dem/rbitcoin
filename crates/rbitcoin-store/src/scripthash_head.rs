@@ -18,7 +18,7 @@
 
 use crate::durability::Durable as _;
 use crate::error::StoreError;
-use crate::file::{self, TableFile, FILE_HEADER_LEN};
+use crate::file::{self, Landed, Synced, TableFile, FILE_HEADER_LEN};
 use crate::open_address::{MAX_LOAD_DEN, MAX_LOAD_NUM};
 use crate::scripthash_layout::{
     head_key_from_full, pack8_bytes, unpack8_bytes, ShHeadKey, ShHeadValue, SH_HEAD_KEY_LEN,
@@ -549,7 +549,7 @@ impl ScriptHashHead {
     }
 
     pub fn insert(&self, full: &[u8; 32], value: &ShHeadValue) -> Result<(), StoreError> {
-        self.insert_many(&[(*full, value.clone())])
+        self.insert_many(&[(*full, value.clone())]).map(drop)
     }
 
     /// Byte offset of the pack8 word for an occupied key.
@@ -606,9 +606,13 @@ impl ScriptHashHead {
         Ok(false)
     }
 
-    pub fn insert_many(&self, entries: &[([u8; 32], ShHeadValue)]) -> Result<(), StoreError> {
+    /// Returns the sync that covers the rows, or `None` when no row was set.
+    pub fn insert_many(
+        &self,
+        entries: &[([u8; 32], ShHeadValue)],
+    ) -> Result<Option<Landed>, StoreError> {
         if entries.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let mut upserts = Vec::with_capacity(entries.len());
         for (full, v) in entries {
@@ -619,7 +623,7 @@ impl ScriptHashHead {
             }
         }
         if upserts.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // Bulk-fill only when occupancy is known empty — never when open skipped
         // the scan (would overwrite a live multi‑GiB table). Does not grow.
@@ -631,7 +635,7 @@ impl ScriptHashHead {
                     .iter()
                     .map(|(full, v)| (Self::to_key(full), v.clone()))
                     .collect();
-                return self.bulk_fill_empty(&keyed);
+                return self.bulk_fill_empty(&keyed).map(Some);
             }
         }
         self.stage_rewrites(&upserts)?;
@@ -696,15 +700,16 @@ impl ScriptHashHead {
 
     /// Sync the head, then drop its `*.ahead` image. No image means nothing to sync.
     #[doc(hidden)]
-    pub fn sync_and_drop_ahead(&self) -> Result<(), StoreError> {
+    pub fn sync_and_drop_ahead(&self) -> Result<Option<Landed>, StoreError> {
         let side = ahead_path(self.file.path());
         match std::fs::metadata(&side) {
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(StoreError::io(&side, e)),
         }
-        self.file.sync_data_only()?;
-        self.drop_ahead()
+        let landed = self.file.sync_data_only()?.landed();
+        self.drop_ahead()?;
+        Ok(Some(landed))
     }
 
     /// Remove a sidecar the file sync already covered.
@@ -789,7 +794,10 @@ impl ScriptHashHead {
     }
 
     #[doc(hidden)]
-    pub fn bulk_fill_empty(&self, entries: &[(ShHeadKey, ShHeadValue)]) -> Result<(), StoreError> {
+    pub fn bulk_fill_empty(
+        &self,
+        entries: &[(ShHeadKey, ShHeadValue)],
+    ) -> Result<Landed, StoreError> {
         debug_assert!(self.is_known_empty());
         let slots = self.state.lock().unwrap().slots;
         let keys: Vec<ShHeadKey> = entries.iter().map(|(key, _)| *key).collect();
@@ -823,8 +831,7 @@ impl ScriptHashHead {
         self.set_occupied_known(final_slot.len() as u64)?;
         // No `.ahead` image on this path. The caller drops `scripthash.dirty`
         // when this returns, so the head file has to be durable first.
-        self.file.sync_data_only()?;
-        Ok(())
+        Ok(self.file.sync_data_only()?.landed())
     }
 
     pub fn occupied(&self) -> u64 {
@@ -868,14 +875,14 @@ impl ScriptHashHead {
         Ok(())
     }
 
-    pub fn flush(&self) -> Result<(), StoreError> {
-        self.file.flush()
+    pub fn flush(&self) -> Result<Landed, StoreError> {
+        self.file.flush_synced().map(Synced::landed)
     }
 
     /// Sync rewritten slots without the header. A slot table never changes
     /// length, and the header page may sit outside a live mark's pages.
-    pub fn sync_slots(&self) -> Result<(), StoreError> {
-        self.file.sync_data_only().map(drop)
+    pub fn sync_slots(&self) -> Result<Landed, StoreError> {
+        self.file.sync_data_only().map(Synced::landed)
     }
 
     pub fn flush_async(&self) -> Result<(), StoreError> {
@@ -1130,6 +1137,6 @@ impl<'a> SlotPageCache<'a> {
     #[doc(hidden)]
     pub fn flush_durable(&mut self) -> Result<(), StoreError> {
         self.flush()?;
-        self.head.sync_and_drop_ahead()
+        self.head.sync_and_drop_ahead().map(drop)
     }
 }

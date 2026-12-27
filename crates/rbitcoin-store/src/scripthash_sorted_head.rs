@@ -62,7 +62,7 @@ impl SortedHead {
     }
 
     /// Durability barrier (shutdown / SH flush). Data already pwrite'd.
-    pub fn flush(&self) -> Result<(), StoreError> {
+    pub fn flush(&self) -> Result<crate::file::Landed, StoreError> {
         crate::file::sync_file_data(&self.file, || &self.path)
     }
 

@@ -261,7 +261,7 @@ impl Store {
     /// revalidate still walks the tip window.
     pub(crate) fn publish_tip_seal(
         &self,
-        _barrier: &crate::chain::ClassCSynced,
+        _barrier: &crate::step_proof::ClassCSynced,
     ) -> Result<(), StoreError> {
         self.write_tip_seal()
     }

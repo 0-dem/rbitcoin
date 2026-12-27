@@ -8,13 +8,14 @@
 use super::{
     sh_page_as_array, sh_page_chunk_ranges, sh_page_extent, sh_page_next,
     sh_page_pack_extent_last_fks, sh_page_pack_fks, write_alloc_header,
-    write_alloc_header_no_links, AllocState, HeadsSynced, LocatedHome, ScriptHashTable, SlabRoom,
-    StagedSlabs, StoreError, Synced, TableFile, SH_PAGE_SIZE, SH_PAGE_SLAB_CLASS,
+    write_alloc_header_no_links, AllocState, LocatedHome, ScriptHashTable, SlabRoom, StagedSlabs,
+    StoreError, Synced, TableFile, SH_PAGE_SIZE, SH_PAGE_SLAB_CLASS,
 };
 use crate::scripthash_layout::ShHeadValue;
 use crate::scripthash_pages::{
     sh_page_entries_into, sh_page_extent_creates, sh_page_set_extent_creates,
 };
+use crate::step_proof::HeadsSynced;
 use rbitcoin_primitives::{le_u16, le_u64, Fk};
 #[cfg(debug_assertions)]
 use std::cell::Cell;
@@ -448,13 +449,7 @@ impl ScriptHashTable {
 
     #[doc(hidden)]
     pub fn sync_batch_homes(&self, batch: &UnlinkBatch) -> Result<HeadsSynced, StoreError> {
-        for si in &batch.main_shards {
-            if let Some(slot) = self.sorted_main.get(*si) {
-                if let Some(h) = slot.read().unwrap().as_ref() {
-                    h.flush()?;
-                }
-            }
-        }
+        let mains = self.flush_main_heads(&batch.main_shards)?;
         let ingest = batch
             .rewrites
             .iter()
@@ -463,20 +458,18 @@ impl ScriptHashTable {
             .rewrites
             .iter()
             .any(|job| matches!(job.home, LocatedHome::SealedOvf));
-        if ingest {
-            if let Some(h) = self.ingest.lock().unwrap().as_ref() {
-                h.sync_slots()?;
-            }
-        }
-        if ovf {
-            for h in self.sealed_ovf.lock().unwrap().iter() {
-                h.flush()?;
-            }
-            if let Some(l1) = self.ovf_l1.lock().unwrap().as_ref() {
-                l1.head.flush()?;
-            }
-        }
-        Ok(HeadsSynced(()))
+        let ingest = if ingest {
+            let head = self.ingest.lock().unwrap();
+            head.as_ref().map(|h| h.sync_slots()).transpose()?
+        } else {
+            None
+        };
+        let sealed = if ovf {
+            self.flush_sealed_heads()?
+        } else {
+            Vec::new()
+        };
+        Ok(HeadsSynced::new(&mains, ingest.as_slice(), &sealed))
     }
 
     fn defer_full_unlink(
@@ -785,8 +778,7 @@ impl ScriptHashTable {
                 }
                 heads
             }
-            // The durable head already names what stays.
-            None => HeadsSynced(()),
+            None => HeadsSynced::head_unchanged(),
         };
         alloc.live_count = alloc.live_count.saturating_sub(write.removed);
         Ok(heads)
@@ -974,7 +966,7 @@ impl ScriptHashTable {
                     return Err(StoreError::Corrupt("scripthash undo: main head missing"));
                 };
                 h.write_value_word(word.off, &word.old)?;
-                h.flush()
+                h.flush().map(drop)
             }
             HEAD_INGEST => {
                 let ingest = self.ingest.lock().unwrap();
@@ -982,7 +974,7 @@ impl ScriptHashTable {
                     return Err(StoreError::Corrupt("scripthash undo: ingest missing"));
                 };
                 ingest.write_value_word(word.off, &word.old)?;
-                ingest.flush()
+                ingest.flush().map(drop)
             }
             HEAD_SORTED_OVF => {
                 let g = self.sealed_ovf.lock().unwrap();
@@ -990,7 +982,7 @@ impl ScriptHashTable {
                     return Err(StoreError::Corrupt("scripthash undo: ovf head missing"));
                 };
                 h.write_value_word(word.off, &word.old)?;
-                h.flush()
+                h.flush().map(drop)
             }
             HEAD_OVF_L1 => {
                 let g = self.ovf_l1.lock().unwrap();
@@ -998,7 +990,7 @@ impl ScriptHashTable {
                     return Err(StoreError::Corrupt("scripthash undo: ovf l1 missing"));
                 };
                 l1.head.write_value_word(word.off, &word.old)?;
-                l1.head.flush()
+                l1.head.flush().map(drop)
             }
             _ => Err(StoreError::Corrupt("scripthash undo: bad head tag")),
         }
@@ -1012,34 +1004,19 @@ impl ScriptHashTable {
     ) -> Result<HeadsSynced, StoreError> {
         match home {
             LocatedHome::Main => {
-                let si = self.shard_index(scripthash);
-                if let Some(slot) = self.sorted_main.get(si) {
-                    if let Some(h) = slot.read().unwrap().as_ref() {
-                        h.flush()?;
-                    }
-                }
-                if let Some(h) = self.ingest.lock().unwrap().as_ref() {
-                    h.flush()?;
-                }
-                Ok(HeadsSynced(()))
+                let main = self.flush_main_heads(&[self.shard_index(scripthash)])?;
+                let ingest = self.ingest.lock().unwrap();
+                let ingest = ingest.as_ref().map(|h| h.flush()).transpose()?;
+                Ok(HeadsSynced::new(&main, ingest.as_slice(), &[]))
             }
             LocatedHome::Ingest => {
                 let g = self.ingest.lock().unwrap();
                 let Some(h) = g.as_ref() else {
                     return Err(StoreError::Corrupt("scripthash: ingest missing"));
                 };
-                h.flush()?;
-                Ok(HeadsSynced(()))
+                Ok(HeadsSynced::new(&[], &[h.flush()?], &[]))
             }
-            LocatedHome::SealedOvf => {
-                for h in self.sealed_ovf.lock().unwrap().iter() {
-                    h.flush()?;
-                }
-                if let Some(l1) = self.ovf_l1.lock().unwrap().as_ref() {
-                    l1.head.flush()?;
-                }
-                Ok(HeadsSynced(()))
-            }
+            LocatedHome::SealedOvf => Ok(HeadsSynced::new(&[], &[], &self.flush_sealed_heads()?)),
         }
     }
 }

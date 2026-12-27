@@ -5,7 +5,7 @@
 //! query.
 
 use crate::error::StoreError;
-use crate::file::{GrowPolicy, Synced, TableFile, FILE_HEADER_LEN};
+use crate::file::{GrowPolicy, Landed, Synced, TableFile, FILE_HEADER_LEN};
 use crate::fuse8_filter::SealedFuse8;
 use crate::hashhead::{sh_main_shard_count, HeadScale};
 use crate::io_backend::ReadIoBackend;
@@ -29,6 +29,7 @@ use crate::scripthash_slabs::{
     slab_class_for_packed_len, SH_MEGAKEY_MIN_FKS,
 };
 use crate::scripthash_sorted_head::SortedHead;
+use crate::step_proof::HeadsSynced;
 use bitcoin_hashes::{sha256, Hash};
 use rbitcoin_primitives::{le_u64, uleb128_len, Fk, TableKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2684,13 +2685,13 @@ impl ScriptHashTable {
                 stage.body.sync_data_only()
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.apply_head_upserts(&headers, &popped, &batch.head_final, flush_each)?;
-        let heads = self.sync_upserted_heads(&batch.head_final)?;
+        let ingest = self.apply_head_upserts(&headers, &popped, &batch.head_final, flush_each)?;
+        let heads = self.sync_upserted_heads(&ingest, &batch.head_final)?;
         self.free_replaced_slabs(&heads, &batch.stages)
     }
 
     /// Sync main and sealed heads this commit updated in place. Ingest heads
-    /// are already synced by `insert_many`. A same-class word is one sector,
+    /// are already synced by `insert_many`, as `ingest` shows. A same-class word is one sector,
     /// and it has to be durable before the mark drops: until then the payload
     /// `used` is new and the head `used` is old, which reads as `Corrupt`.
     /// The free below runs only after this, so a live slab is not linked
@@ -2698,6 +2699,7 @@ impl ScriptHashTable {
     /// file that holds it, or L1 when no L0 does.
     fn sync_upserted_heads(
         &self,
+        ingest: &[Landed],
         upserts: &[([u8; 32], ShHeadValue, KeyHome)],
     ) -> Result<HeadsSynced, StoreError> {
         let mut shards = Vec::new();
@@ -2714,17 +2716,40 @@ impl ScriptHashTable {
                 KeyHome::Ingest | KeyHome::Absent => {}
             }
         }
-        for si in shards {
-            if let Some(slot) = self.sorted_main.get(si) {
-                if let Some(h) = slot.read().unwrap().as_ref() {
-                    h.flush()?;
-                }
-            }
-        }
-        if sealed {
-            self.sync_sealed_upserts(upserts)?;
-        }
-        Ok(HeadsSynced(()))
+        let mains = self.flush_main_heads(&shards)?;
+        let sealed = if sealed {
+            self.sync_sealed_upserts(upserts)?
+        } else {
+            Vec::new()
+        };
+        Ok(HeadsSynced::new(&mains, ingest, &sealed))
+    }
+
+    /// Flush these shards' main heads. A shard with no main has no file.
+    fn flush_main_heads(&self, shards: &[usize]) -> Result<Vec<Landed>, StoreError> {
+        shards
+            .iter()
+            .filter_map(|si| self.sorted_main.get(*si))
+            .filter_map(|slot| slot.read().unwrap().as_ref().map(MphfHead::flush))
+            .collect()
+    }
+
+    /// Flush every sealed overflow head, L0 and L1.
+    fn flush_sealed_heads(&self) -> Result<Vec<Landed>, StoreError> {
+        let l0 = self
+            .sealed_ovf
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|h| h.flush())
+            .collect::<Result<Vec<_>, _>>()?;
+        let l1 = self.flush_l1_head()?;
+        Ok(l0.into_iter().chain(l1).collect())
+    }
+
+    fn flush_l1_head(&self) -> Result<Option<Landed>, StoreError> {
+        let l1 = self.ovf_l1.lock().unwrap();
+        l1.as_ref().map(|l1| l1.head.flush()).transpose()
     }
 
     /// Fsync the sealed files this commit wrote. The lock stays across the
@@ -2732,9 +2757,9 @@ impl ScriptHashTable {
     fn sync_sealed_upserts(
         &self,
         upserts: &[([u8; 32], ShHeadValue, KeyHome)],
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<Landed>, StoreError> {
         let mut need_l1 = false;
-        {
+        let l0 = {
             let sealed = self.sealed_ovf.lock().unwrap();
             let mut idxs = Vec::new();
             for (key, _, home) in upserts {
@@ -2750,16 +2775,12 @@ impl ScriptHashTable {
                     None => need_l1 = true,
                 }
             }
-            for i in idxs {
-                sealed[i].flush()?;
-            }
-        }
-        if need_l1 {
-            if let Some(l1) = self.ovf_l1.lock().unwrap().as_ref() {
-                l1.head.flush()?;
-            }
-        }
-        Ok(())
+            idxs.into_iter()
+                .map(|i| sealed[i].flush())
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let l1 = if need_l1 { self.flush_l1_head()? } else { None };
+        Ok(l0.into_iter().chain(l1).collect())
     }
 
     /// Keep the mark when a moved allocator did not publish. The caller holds
@@ -2817,7 +2838,7 @@ impl ScriptHashTable {
         _popped: &[Synced<'_>],
         upserts: &[([u8; 32], ShHeadValue, KeyHome)],
         _flush_each: bool,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<Landed>, StoreError> {
         let mut ingest_ups: Vec<([u8; 32], ShHeadValue)> = Vec::new();
         let mut sealed_ovf_ups: Vec<([u8; 32], ShHeadValue)> = Vec::new();
 
@@ -2833,10 +2854,7 @@ impl ScriptHashTable {
             }
         }
         self.flush_sealed_ovf_upserts(sealed_ovf_ups, &mut ingest_ups)?;
-        if !ingest_ups.is_empty() {
-            self.ingest_insert_many(&ingest_ups)?;
-        }
-        Ok(())
+        self.ingest_insert_many(&ingest_ups)
     }
 
     #[doc(hidden)]
@@ -2968,10 +2986,11 @@ impl ScriptHashTable {
     }
 
     #[doc(hidden)]
-    pub fn ingest_insert_many(&self, ups: &[([u8; 32], ShHeadValue)]) -> Result<(), StoreError> {
-        if ups.is_empty() {
-            return Ok(());
-        }
+    pub fn ingest_insert_many(
+        &self,
+        ups: &[([u8; 32], ShHeadValue)],
+    ) -> Result<Vec<Landed>, StoreError> {
+        let mut landed = Vec::new();
         let mut i = 0usize;
         while i < ups.len() {
             let room = self.ingest_room();
@@ -2988,12 +3007,12 @@ impl ScriptHashTable {
                 let Some(h) = g.as_ref() else {
                     return Err(StoreError::Corrupt("scripthash: ingest missing"));
                 };
-                h.insert_many(&ups[i..i + n])?;
+                landed.extend(h.insert_many(&ups[i..i + n])?);
             }
             i += n;
             self.maybe_seal_ingest()?;
         }
-        Ok(())
+        Ok(landed)
     }
 
     #[doc(hidden)]
@@ -3611,7 +3630,7 @@ impl ScriptHashTable {
             return Err(StoreError::Corrupt("scripthash: ingest missing"));
         };
         g.stage_rewrites(&[(*scripthash, new_val.clone())])?;
-        g.sync_and_drop_ahead()
+        g.sync_and_drop_ahead().map(drop)
     }
 
     #[doc(hidden)]
@@ -3999,7 +4018,7 @@ impl ScriptHashTable {
             return Ok(());
         }
         ingest.stage_rewrites(&rows)?;
-        ingest.sync_and_drop_ahead()
+        ingest.sync_and_drop_ahead().map(drop)
     }
 
     fn note_shard_packed(&self, _body: &Synced<'_>, shard: usize) -> Result<(), StoreError> {
@@ -4564,11 +4583,6 @@ fn body_proof<'a, 'f>(
             "invariant: scripthash body was not synced",
         ))
 }
-
-/// Every head word a commit wrote is durable. A slab the old word named may
-/// go on the free list.
-#[derive(Clone, Copy, Debug)]
-pub struct HeadsSynced(());
 
 /// Write the allocator header. Its free list names slabs whose link words
 /// `links` made durable: a header that lands first sends the next open down

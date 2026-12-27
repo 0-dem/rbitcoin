@@ -15,8 +15,10 @@ use rbitcoin_primitives::{schema_file_openable, SCHEMA_VERSION, STORE_MAGIC};
 
 use crate::error::StoreError;
 use crate::file::{
-    fsync_parent_dir, handle_pwrite_all, write_file_synced_tmp_rename, Synced, TableFile,
+    fsync_dir_proved, fsync_parent_dir, handle_pwrite_all, write_file_synced_tmp_rename, DirSynced,
+    Synced, TableFile,
 };
+use crate::step_proof::{MarkCleared, MarkDropped};
 
 pub const PAGE: u64 = crate::tx_table::BODY_PAGE_SIZE;
 const HEAD: usize = 12;
@@ -116,8 +118,11 @@ fn live_paths(mark: &Path, names: &HashSet<String>) -> Vec<PathBuf> {
 /// A file is released only once that change is durable. A failed sync
 /// latches it ([`latched_set`]): a crash can bring the old mark back, and
 /// open would copy its images over a later write.
-fn sync_mark_dir_then_release(parent: &Path, released: &[PathBuf]) -> Result<(), StoreError> {
-    let synced = sync_mark_dir(parent);
+fn sync_mark_dir_then_release(
+    parent: &Path,
+    released: &[PathBuf],
+) -> Result<MarkDropped, StoreError> {
+    let synced = sync_mark_dir(parent).map(MarkDropped::dir_synced);
     if synced.is_ok() {
         for path in released {
             forget_armed(path);
@@ -295,7 +300,11 @@ fn replay_page_guard_group(mark: &Path, dir: &Path) -> Result<Option<Vec<PathBuf
 /// A path that is already gone is `Ok` after the sync. A mark with no
 /// directory is an error, so a relative name cannot skip that sync.
 #[doc(hidden)]
-pub fn clear_page_guard(path: &Path, data: &File, data_path: &Path) -> Result<(), StoreError> {
+pub fn clear_page_guard(
+    path: &Path,
+    data: &File,
+    data_path: &Path,
+) -> Result<MarkCleared, StoreError> {
     clear_page_guard_files(path, &[(data, data_path)])
 }
 
@@ -304,31 +313,38 @@ pub fn clear_page_guard(path: &Path, data: &File, data_path: &Path) -> Result<()
 /// Records for a file this call did not sync stay armed. The mark file goes
 /// away only when nothing remains.
 #[doc(hidden)]
-pub fn clear_page_guard_files(path: &Path, files: &[(&File, &Path)]) -> Result<(), StoreError> {
+pub fn clear_page_guard_files(
+    path: &Path,
+    files: &[(&File, &Path)],
+) -> Result<MarkCleared, StoreError> {
     mark_parent(path)?;
-    for (data, data_path) in files {
-        #[cfg(feature = "write-probe")]
-        let probe_n = crate::write_probe::sync_begin(data_path, Some(data));
-        crate::file::sync_file_data(data, || *data_path)?;
-        #[cfg(feature = "write-probe")]
-        crate::write_probe::synced(data_path, probe_n);
-    }
+    let live = files
+        .iter()
+        .map(|(data, data_path)| {
+            #[cfg(feature = "write-probe")]
+            let probe_n = crate::write_probe::sync_begin(data_path, Some(data));
+            let landed = crate::file::sync_file_data(data, || *data_path)?;
+            #[cfg(feature = "write-probe")]
+            crate::write_probe::synced(data_path, probe_n);
+            Ok(landed)
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
     let mut synced = HashSet::with_capacity(files.len());
     for (_, data_path) in files {
         synced.insert(guard_file_name(data_path)?.to_string());
     }
-    retain_unsynced(path, &synced)?;
+    let dropped = retain_unsynced(path, &synced)?;
     for (_, data_path) in files {
         forget_armed(data_path);
     }
-    Ok(())
+    Ok(MarkCleared::new(&live, dropped))
 }
 
 /// Rewrite `path` without records for `synced`. Delete it when none remain.
-fn retain_unsynced(path: &Path, synced: &HashSet<String>) -> Result<(), StoreError> {
+fn retain_unsynced(path: &Path, synced: &HashSet<String>) -> Result<MarkDropped, StoreError> {
     let raw = match std::fs::read(path) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MarkDropped::no_mark()),
         Err(e) => return Err(StoreError::io(path, e)),
     };
     // A mark of a kind this binary does not know stays for the restore to
@@ -393,7 +409,7 @@ pub(crate) fn store_flag_armed(dir: &Path, mark: &str) -> Result<bool, StoreErro
 
 /// Remove the flag `dir/<mark>` and sync its directory. Missing is `Ok`.
 pub(crate) fn clear_store_flag(dir: &Path, mark: &str) -> Result<(), StoreError> {
-    remove_mark(&dir.join(mark), &[])
+    remove_mark(&dir.join(mark), &[]).map(drop)
 }
 
 /// Arm a store group mark. Empty is a no-op.
@@ -484,7 +500,7 @@ pub fn clear_sh_marks(dir: &Path) -> Result<(), StoreError> {
     if !unlinked {
         return Ok(());
     }
-    sync_mark_dir_then_release(&guard, &released)
+    sync_mark_dir_then_release(&guard, &released).map(drop)
 }
 
 /// Sync every live file, then drop those files' relative names from `mark`.
@@ -506,7 +522,7 @@ pub fn clear_page_guard_rel(
     for (_, data_path) in files {
         synced.insert(guard_rel_name(dir, data_path)?);
     }
-    retain_unsynced(mark, &synced)
+    retain_unsynced(mark, &synced).map(drop)
 }
 
 /// Store-relative 1–2 component name of `path`.
@@ -655,7 +671,7 @@ fn ensure_mark_parent(path: &Path) -> Result<(), StoreError> {
 /// Unlink `path` and sync its directory, then release `released`. A failed
 /// sync blocks them: the unlink is not durable, and neither the old pages
 /// nor an unchecked file may take writes the old mark would roll back.
-fn remove_mark(path: &Path, released: &[PathBuf]) -> Result<(), StoreError> {
+fn remove_mark(path: &Path, released: &[PathBuf]) -> Result<MarkDropped, StoreError> {
     let parent = mark_parent(path)?;
     match std::fs::remove_file(path) {
         Ok(()) => {}
@@ -666,12 +682,12 @@ fn remove_mark(path: &Path, released: &[PathBuf]) -> Result<(), StoreError> {
 }
 
 /// Sync the guard directory after a mark was unlinked or renamed over.
-fn sync_mark_dir(parent: &Path) -> Result<(), StoreError> {
+fn sync_mark_dir(parent: &Path) -> Result<DirSynced, StoreError> {
     #[cfg(debug_assertions)]
     if take_fail_dir_sync(&FAIL_MARK_DIR_SYNC, parent) {
         return Err(injected_dir_sync_failure(parent));
     }
-    fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))
+    fsync_dir_proved(parent).map_err(|e| StoreError::io(parent, e))
 }
 
 /// Sync the guard directory after an arm renamed its mark into place.

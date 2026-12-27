@@ -151,13 +151,18 @@ write, does not compile.
 
 The type proves that a sync came first, not that it came after the bytes. A
 proof does not expire when the file is written again, so a sync moved above
-its last write still compiles. A few step proofs (`HeadsSynced`,
-`ClassCSynced`) are made by the function that ran the syncs, so the compiler
-checks the order of the steps and not the syncs inside them. The tests and
-the write probe below still check both. `set_logical_len`, `write_at`,
-`write_at_pwrite` and `write_alloc_header_no_links` take no proof: what they
-write may land before the bytes, under a mark, `scripthash.dirty`, or the
-`class_a.synced` floor, or it names no new bytes. Two marks have no sync to show, because they name
+its last write still compiles. A step that syncs several files builds its
+proof (`HeadsSynced`, `ClassCSynced`, `MarkCleared`, `ListRowsSynced`, in
+`step_proof.rs`) from the result of each sync, so dropping one of those
+results does not compile. The proof does not say how many files the step
+should have synced: an empty list is accepted, for a commit that wrote no
+head file of that kind. A step with no sync or no mark to show uses a named constructor
+(`head_unchanged`, `nothing_pending`, `no_mark`, `all_clean`). The tests and the write
+probe below still check both.
+`set_logical_len`, `write_at`, `write_at_pwrite` and
+`write_alloc_header_no_links` take no proof: what they write may land before
+the bytes, under a mark, `scripthash.dirty`, or the `class_a.synced` floor,
+or it names no new bytes. Two marks have no sync to show, because they name
 state read from disk: the `tip_seal` open writes after its tip walk, and the
 `.packed` marks open adds for shards an older build finished.
 

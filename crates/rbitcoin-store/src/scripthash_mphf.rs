@@ -135,7 +135,7 @@ impl MphfHead {
         self.mphf.occ_bytes_resident()
     }
 
-    pub fn flush(&self) -> Result<(), StoreError> {
+    pub fn flush(&self) -> Result<crate::file::Landed, StoreError> {
         crate::file::sync_file_data(&self.val_file, || val_path(&self.base))
     }
 

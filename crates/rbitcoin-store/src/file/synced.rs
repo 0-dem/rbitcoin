@@ -54,9 +54,26 @@ impl std::fmt::Debug for Synced<'_> {
     }
 }
 
-/// [`Synced`] without its file, for a proof that has to outlive a borrow.
+/// [`Synced`] without its file, for a proof that has to outlive a borrow or
+/// covers a plain [`std::fs::File`].
 #[derive(Debug)]
 pub struct Landed(());
+
+impl Landed {
+    pub(super) fn new() -> Self {
+        Self(())
+    }
+}
+
+/// A directory sync returned `Ok`. On Windows there is none to run.
+#[derive(Debug)]
+pub(crate) struct DirSynced(());
+
+impl DirSynced {
+    pub(super) fn new() -> Self {
+        Self(())
+    }
+}
 
 impl<'f> Synced<'f> {
     /// `end` is the published length read before the sync started.
@@ -69,7 +86,7 @@ impl<'f> Synced<'f> {
     }
 
     pub fn landed(self) -> Landed {
-        Landed(())
+        Landed::new()
     }
 
     /// Set the header length to `logical`, which names bytes this sync covered.
