@@ -141,29 +141,34 @@ journals whole sectors instead
 **The order is a type.** A write that names bytes needs a sync before it, and
 the compiler checks that. A sync of a table file returns `Synced`
 (`crates/rbitcoin-store/src/file/synced.rs`). Only the sync functions can make
-one, and the write that names the bytes takes it: an append's length, the
-scripthash free-list header, an undo record, a `txstat` overflow slot, a
-shard's pack mark, and a spend delta commit. A step that syncs several files
-returns its own proof, and the next step takes that: Class A and headers
-before the Class C barrier, the barrier before `tip_seal`, a spend delta
-commit before `spend_durable`. Leaving out the sync, or moving it below the
-write, does not compile.
+one, and the write that names the bytes takes it, or a proof made from it: an
+append's length, the scripthash free-list header, an undo record, a `txstat`
+overflow slot, a shard's pack mark, and a spend delta commit. A step that
+syncs several files returns its own proof, and the next step takes that: Class
+A and headers before the Class C barrier, the barrier before `tip_seal`, a
+spend delta commit before `spend_durable`. Leaving out the sync, or moving it
+below the write, does not compile.
 
 The type proves that a sync came first, not that it came after the bytes. A
 proof does not expire when the file is written again, so a sync moved above
-its last write still compiles. A step that syncs several files builds its
-proof (`HeadsSynced`, `ClassCSynced`, `MarkCleared`, `ListRowsSynced`, in
-`step_proof.rs`) from the result of each sync, so dropping one of those
-results does not compile. The proof does not say how many files the step
-should have synced: an empty list is accepted, for a commit that wrote no
-head file of that kind. A step with no sync or no mark to show uses a named constructor
-(`head_unchanged`, `nothing_pending`, `no_mark`, `all_clean`). The tests and the write
-probe below still check both.
-`set_logical_len`, `write_at`, `write_at_pwrite` and
+its last write still compiles. `WriteBatch` closes that where one function
+owns the writes and the sync: `commit_appends`, a new scripthash body or head,
+scripthash slabs, free-list links, tail pages and undo images, and
+`txstat.ovf` blobs. The sync consumes the batch, whatever names its bytes
+takes the `BatchSynced` it returns, and a length it publishes is the end the
+batch reached. A write that does not go through the batch is still not
+checked. A step that syncs several files builds its proof (`HeadsSynced`,
+`ClassCSynced`, `MarkCleared`, `ListRowsSynced`, in `step_proof.rs`) from the
+result of each sync, so dropping one of those results does not compile. The
+proof does not say how many files the step should have synced: an empty list
+is accepted, for a commit that wrote no head file of that kind. A step with no
+sync or no mark to show uses a named constructor (`head_unchanged`,
+`nothing_pending`, `no_mark`, `all_clean`). The tests and the write probe
+below still check both. `set_logical_len`, `write_at`, `write_at_pwrite` and
 `write_alloc_header_no_links` take no proof: what they write may land before
-the bytes, under a mark, `scripthash.dirty`, or the `class_a.synced` floor,
-or it names no new bytes. Two marks have no sync to show, because they name
-state read from disk: the `tip_seal` open writes after its tip walk, and the
+the bytes, under a mark, `scripthash.dirty`, or the `class_a.synced` floor, or
+it names no new bytes. Two marks have no sync to show, because they name state
+read from disk: the `tip_seal` open writes after its tip walk, and the
 `.packed` marks open adds for shards an older build finished.
 
 **The device the rules need.** Both rules describe an SSD that does two

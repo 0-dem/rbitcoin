@@ -15,8 +15,8 @@ use rbitcoin_primitives::{schema_file_openable, SCHEMA_VERSION, STORE_MAGIC};
 
 use crate::error::StoreError;
 use crate::file::{
-    fsync_dir_proved, fsync_parent_dir, handle_pwrite_all, write_file_synced_tmp_rename, DirSynced,
-    Synced, TableFile,
+    fsync_dir_proved, fsync_parent_dir, handle_pwrite_all, write_file_synced_tmp_rename,
+    BatchSynced, DirSynced, Synced, TableFile, WriteBatch,
 };
 use crate::step_proof::{MarkCleared, MarkDropped};
 
@@ -748,14 +748,13 @@ fn take_fail_dir_sync(list: &Mutex<Vec<PathBuf>>, dir: &Path) -> bool {
 /// One file's part of [`commit_appends`].
 ///
 /// `bytes` go at `at`, which is at or past the file's committed end.
-/// `new_logical` is the length the leading header names afterwards.
+/// The leading header names the end of `bytes` afterwards.
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct Append<'a> {
     pub file: &'a TableFile,
     pub at: u64,
     pub bytes: &'a [u8],
-    pub new_logical: u64,
     /// Length-publish wave. Wave 0 is written and synced before wave 1 is
     /// written. Files that share a wave share one sync.
     pub length_wave: u32,
@@ -804,13 +803,8 @@ fn commit_appends_once(writes: &[Append<'_>]) -> Result<(), StoreError> {
     for w in writes {
         w.file.refuse_if_poisoned()?;
     }
-    struct Published<'a> {
-        file: &'a TableFile,
-        end: u64,
-        wave: u32,
-        order: u32,
-    }
-    let mut files: Vec<Published<'_>> = Vec::new();
+    let mut places: Vec<(u32, u32)> = Vec::new();
+    let mut batches: Vec<WriteBatch<'_>> = Vec::new();
     for w in writes {
         if w.file.trailing_header {
             return Err(StoreError::Corrupt("an append needs a leading-header file"));
@@ -818,56 +812,46 @@ fn commit_appends_once(writes: &[Append<'_>]) -> Result<(), StoreError> {
         if w.at < w.file.logical_len() {
             return Err(StoreError::Rejected("append overwrites committed bytes"));
         }
-        w.file.write_uncommitted(w.at, w.bytes)?;
-        match files.iter_mut().find(|f| f.file.path() == w.file.path()) {
-            Some(got) => {
-                if got.wave != w.length_wave {
+        match batches
+            .iter()
+            .position(|b| b.file().path() == w.file.path())
+        {
+            Some(i) => {
+                batches[i].append(w.at, w.bytes)?;
+                if places[i].0 != w.length_wave {
                     return Err(StoreError::Corrupt("an append file has two length waves"));
                 }
-                if got.order != w.length_order {
+                if places[i].1 != w.length_order {
                     return Err(StoreError::Corrupt("an append file has two length orders"));
                 }
-                got.end = got.end.max(w.new_logical);
             }
-            None => files.push(Published {
-                file: w.file,
-                end: w.new_logical,
-                wave: w.length_wave,
-                order: w.length_order,
-            }),
+            None => {
+                let mut batch = w.file.batch();
+                batch.append(w.at, w.bytes)?;
+                batches.push(batch);
+                places.push((w.length_wave, w.length_order));
+            }
         }
     }
-    let rows: Vec<(Published<'_>, Synced<'_>)> = if files.is_empty() {
+    let rows: Vec<BatchSynced<'_>> = if batches.is_empty() {
         Vec::new()
     } else {
-        let refs: Vec<&TableFile> = files.iter().map(|f| f.file).collect();
-        let synced = TableFile::sync_data_all(&refs)?;
-        files.into_iter().zip(synced).collect()
+        WriteBatch::sync_group(batches)?
     };
     #[cfg(debug_assertions)]
     run_commit_hook()?;
-    let mut waves: Vec<u32> = rows.iter().map(|(f, _)| f.wave).collect();
-    waves.sort_unstable();
-    waves.dedup();
-    for wave in waves {
-        let mut orders: Vec<u32> = rows
-            .iter()
-            .filter(|(f, _)| f.wave == wave)
-            .map(|(f, _)| f.order)
-            .collect();
-        orders.sort_unstable();
-        orders.dedup();
-        for order in orders {
-            let mut group: Vec<&TableFile> = Vec::new();
-            for (f, synced) in rows
-                .iter()
-                .filter(|(f, _)| f.wave == wave && f.order == order)
-            {
-                synced.publish_len_at(f.end)?;
-                group.push(f.file);
-            }
-            TableFile::sync_length_wave(&group)?;
+    // Ascending (wave, order): each group's lengths are synced before the
+    // next group's are written.
+    let mut groups = places.clone();
+    groups.sort_unstable();
+    groups.dedup();
+    for group in groups {
+        let mut files: Vec<&TableFile> = Vec::new();
+        for (synced, _) in rows.iter().zip(&places).filter(|(_, at)| **at == group) {
+            synced.publish_len()?;
+            files.push(synced.file());
         }
+        TableFile::sync_length_wave(&files)?;
     }
     Ok(())
 }
