@@ -1114,7 +1114,7 @@ pub fn plan_extent_suffix(
         let page = read_page(body, off)?;
         let fks = page_fks(&page)?;
         if fks.is_empty() {
-            let Some(pred) = predecessor(body, base, off)? else {
+            let Some(pred) = predecessor(body, base, old_n, off)? else {
                 return if found.is_empty() {
                     Ok(SuffixPlan::Absent)
                 } else {
@@ -1176,7 +1176,7 @@ pub fn plan_extent_suffix(
                 found.len() as u64,
             );
         }
-        let Some(pred) = predecessor(body, base, off)? else {
+        let Some(pred) = predecessor(body, base, old_n, off)? else {
             return if found.is_empty() {
                 Ok(SuffixPlan::Absent)
             } else {
@@ -1200,7 +1200,7 @@ pub fn finish_dropped_page(
     dropped_pages: Vec<u64>,
     removed: u64,
 ) -> Result<SuffixPlan, StoreError> {
-    let Some(pred) = predecessor(body, base, off)? else {
+    let Some(pred) = predecessor(body, base, old_n, off)? else {
         return Ok(SuffixPlan::DropAll { removed });
     };
     let pred_page = read_page(body, pred)?;
@@ -1221,12 +1221,25 @@ pub fn finish_dropped_page(
     })
 }
 
+/// The page whose `next` names `page` in an extent list, or `None` when
+/// `page` is the first page or is not on the list.
+///
+/// `old_n` is the extent's page count from its last page. A page inside the
+/// extent is found by its geometric neighbour. A linked tail page hangs off
+/// the extent's last page, so the walk starts there, not at `base`, and
+/// costs the tail's length instead of the whole extent. When `extent_n` is
+/// inflated (a page glued after a linked tail) the tail is not reachable
+/// from that page, and the walk falls back to `base`.
 #[doc(hidden)]
-pub fn predecessor(body: &TableFile, base: u64, page: u64) -> Result<Option<u64>, StoreError> {
-    if page >= base.saturating_add(SH_PAGE_SIZE as u64)
-        && (page - base).is_multiple_of(SH_PAGE_SIZE as u64)
-    {
-        let pred = page - SH_PAGE_SIZE as u64;
+pub fn predecessor(
+    body: &TableFile,
+    base: u64,
+    old_n: u32,
+    page: u64,
+) -> Result<Option<u64>, StoreError> {
+    let step = SH_PAGE_SIZE as u64;
+    if page >= base.saturating_add(step) && (page - base).is_multiple_of(step) {
+        let pred = page - step;
         if pred >= base {
             let prev = read_page(body, pred)?;
             if sh_page_next(sh_page_as_array(&prev)?)? == page {
@@ -1234,14 +1247,34 @@ pub fn predecessor(body: &TableFile, base: u64, page: u64) -> Result<Option<u64>
             }
         }
     }
-    let mut prev = None;
-    let mut cur = base;
-    if cur == 0 {
+    if base == 0 {
         return Ok(None);
     }
-    for _ in 0..100_000 {
+    if old_n > 1 {
+        let extent_last = base.saturating_add(u64::from(old_n - 1).saturating_mul(step));
+        if extent_last != page && extent_last.saturating_add(step) <= body.logical_len() {
+            if let Some(pred) = walk_to(body, extent_last, page)? {
+                return Ok(pred);
+            }
+        }
+    }
+    Ok(walk_to(body, base, page)?.flatten())
+}
+
+/// Follow `next` from `from` to `page`. `Some(prev)` when `page` is reached
+/// (`prev` is `None` when `page == from`), `None` when the list ends first.
+fn walk_to(body: &TableFile, from: u64, page: u64) -> Result<Option<Option<u64>>, StoreError> {
+    let mut prev = None;
+    let mut cur = from;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..super::SH_PAGE_CHAIN_MAX {
         if cur == page {
-            return Ok(prev);
+            return Ok(Some(prev));
+        }
+        if !seen.insert(cur) {
+            return Err(StoreError::Corrupt(
+                "scripthash extent predecessor walk loops",
+            ));
         }
         let page_bytes = read_page(body, cur)?;
         let next = sh_page_next(sh_page_as_array(&page_bytes)?)?;
