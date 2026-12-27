@@ -621,7 +621,6 @@ impl BlockFilterTable {
                         file: &seg.body,
                         at: p.body_at,
                         bytes: &p.body,
-                        new_logical: p.body_end,
                         length_wave: 0,
                         length_order: 0,
                     });
@@ -630,7 +629,6 @@ impl BlockFilterTable {
                     file: &seg.idx,
                     at: p.idx_at,
                     bytes: &p.idx,
-                    new_logical: p.idx_at + p.idx.len() as u64,
                     length_wave: 1,
                     length_order: u32::try_from(p.si - index_base).unwrap_or(u32::MAX),
                 });

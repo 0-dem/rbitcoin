@@ -44,7 +44,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
+mod batch;
 mod synced;
+pub use batch::{BatchSynced, WriteBatch};
 pub(crate) use synced::DirSynced;
 pub use synced::{Landed, Synced};
 

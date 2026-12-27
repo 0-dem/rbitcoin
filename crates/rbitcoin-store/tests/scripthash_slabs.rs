@@ -47,7 +47,7 @@ fn alloc_header_rejects_a_free_head_past_bump() {
         free_head: [0u64; SH_MAX_CLASS as usize + 1],
     };
     state.free_head[0] = state.bump.saturating_add(8);
-    write_alloc_header(&file.sync_data_only().unwrap(), &state).unwrap();
+    write_alloc_header(&file.batch().sync().unwrap(), &state).unwrap();
     match read_alloc_header(&file) {
         Err(StoreError::Corrupt(_)) => {}
         Ok((_, version)) => {
@@ -73,7 +73,7 @@ fn alloc_header_accepts_a_free_head_that_ends_on_the_bump() {
         free_head: [0u64; SH_MAX_CLASS as usize + 1],
     };
     state.free_head[0] = SH_PREFIX_PAGE as u64;
-    write_alloc_header(&file.sync_data_only().unwrap(), &state).unwrap();
+    write_alloc_header(&file.batch().sync().unwrap(), &state).unwrap();
     let (got, _) = read_alloc_header(&file).unwrap();
     assert_eq!(got.free_head[0], SH_PREFIX_PAGE as u64);
     assert_eq!(got.bump, bump);
@@ -92,7 +92,7 @@ fn alloc_header_rejects_a_bump_outside_the_body() {
         bump: 8,
         free_head: [0u64; SH_MAX_CLASS as usize + 1],
     };
-    write_alloc_header(&file.sync_data_only().unwrap(), &state).unwrap();
+    write_alloc_header(&file.batch().sync().unwrap(), &state).unwrap();
     match read_alloc_header(&file) {
         Err(StoreError::Corrupt(msg)) => assert!(msg.contains("bump"), "{msg}"),
         Ok(_) => panic!("bump below the prefix must be Corrupt"),
@@ -103,7 +103,7 @@ fn alloc_header_rejects_a_bump_outside_the_body() {
         bump: 9000,
         free_head: [0u64; SH_MAX_CLASS as usize + 1],
     };
-    write_alloc_header(&file.sync_data_only().unwrap(), &state).unwrap();
+    write_alloc_header(&file.batch().sync().unwrap(), &state).unwrap();
     match read_alloc_header(&file) {
         Err(StoreError::Corrupt(msg)) => assert!(msg.contains("bump"), "{msg}"),
         Ok(_) => panic!("bump past the body must be Corrupt"),
@@ -262,7 +262,7 @@ fn popped_free_link_out_of_range_is_corrupt() {
         free_head: [0u64; SH_MAX_CLASS as usize + 1],
     };
     state.free_head[0] = 4096;
-    write_alloc_header(&file.sync_data_only().unwrap(), &state).unwrap();
+    write_alloc_header(&file.batch().sync().unwrap(), &state).unwrap();
     file.write_at(4096, &8200u64.to_le_bytes()).unwrap();
     let mut heads = state.free_head;
     match pop_free_head(&file, &mut heads, 0, 8192) {

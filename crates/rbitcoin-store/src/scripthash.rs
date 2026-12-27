@@ -5,7 +5,9 @@
 //! query.
 
 use crate::error::StoreError;
-use crate::file::{GrowPolicy, Landed, Synced, TableFile, FILE_HEADER_LEN};
+use crate::file::{
+    BatchSynced, GrowPolicy, Landed, Synced, TableFile, WriteBatch, FILE_HEADER_LEN,
+};
 use crate::fuse8_filter::SealedFuse8;
 use crate::hashhead::{sh_main_shard_count, HeadScale};
 use crate::io_backend::ReadIoBackend;
@@ -583,27 +585,32 @@ impl StagedSlabs {
         self.frees.push((class, off));
     }
 
-    fn write_to(&self, room: SlabRoom<'_>) -> Result<(), StoreError> {
-        let body = match room {
-            SlabRoom::Fresh(body) => body,
-            SlabRoom::Popped(header) => header.file(),
-        };
+    /// Write slabs past the durable bump. No durable free list names these
+    /// offsets.
+    fn write_fresh(&self, batch: &mut WriteBatch<'_>) -> Result<(), StoreError> {
         let mut at = 0usize;
         for &(off, len) in &self.writes {
-            body.write_at(off, &self.bytes[at..at + len])?;
+            batch.write(off, &self.bytes[at..at + len])?;
             at += len;
         }
         Ok(())
     }
-}
 
-/// Where a batch's slabs go.
-enum SlabRoom<'a> {
-    /// Past the durable bump. No durable free list names these offsets.
-    Fresh(&'a TableFile),
-    /// Offsets popped from the free list. The synced header no longer names
-    /// them, so a crash cannot follow a link that is now a payload.
-    Popped(&'a Synced<'a>),
+    /// Write slabs over offsets popped from the free list. The synced header
+    /// no longer names them, so a crash cannot follow a link that is now a
+    /// payload.
+    fn write_popped(
+        &self,
+        batch: &mut WriteBatch<'_>,
+        header: &BatchSynced<'_>,
+    ) -> Result<(), StoreError> {
+        if !std::ptr::eq(batch.file(), header.file()) {
+            return Err(StoreError::Corrupt(
+                "invariant: scripthash header of another body",
+            ));
+        }
+        self.write_fresh(batch)
+    }
 }
 
 /// One body's share of an ingest batch.
@@ -676,9 +683,11 @@ pub fn largest_reloc_class_le(bytes: u64) -> Option<u8> {
         .find(|&c| slab_bytes(c) <= bytes)
 }
 
+/// Link the slab at `off` into the free list. The allocator header that
+/// names it takes the sync of `links` ([`write_alloc_header`]).
 #[doc(hidden)]
 pub fn push_free_head(
-    body: &TableFile,
+    links: &mut WriteBatch<'_>,
     free_head: &mut [u64; SH_MAX_CLASS as usize + 1],
     class: u8,
     off: u64,
@@ -688,7 +697,7 @@ pub fn push_free_head(
         return Err(StoreError::Corrupt("scripthash free class overflow"));
     }
     let next = free_head[idx].to_le_bytes();
-    body.write_at(off, &next)?;
+    links.write(off, &next)?;
     free_head[idx] = off;
     Ok(())
 }
@@ -721,13 +730,13 @@ pub fn pop_free_head(
 
 #[doc(hidden)]
 pub fn carve_gap_into_freelist(
-    body: &TableFile,
+    links: &mut WriteBatch<'_>,
     free_head: &mut [u64; SH_MAX_CLASS as usize + 1],
     from: u64,
     to: u64,
 ) -> Result<(), StoreError> {
     for (c, off) in gap_chunks(from, to) {
-        push_free_head(body, free_head, c, off)?;
+        push_free_head(links, free_head, c, off)?;
     }
     Ok(())
 }
@@ -862,9 +871,10 @@ pub fn init_empty_body(body: &TableFile) -> Result<AllocState, StoreError> {
     // The alloc page is synced before the length names it, then the length
     // is synced. A crash between the two leaves a bare header, not a length
     // over a page with no SHAL; open reads a bare header as this empty body.
-    body.write_uncommitted(FILE_HEADER_LEN as u64, &alloc_header_bytes(&state))?;
-    body.ensure_capacity(payload0)?;
-    body.sync_data_only()?.publish_len_at(payload0)?;
+    let mut batch = body.batch();
+    batch.append(FILE_HEADER_LEN as u64, &alloc_header_bytes(&state))?;
+    batch.reserve(payload0)?;
+    batch.sync()?.publish_len()?;
     body.flush()?;
     Ok(state)
 }
@@ -1781,38 +1791,51 @@ impl ScriptHashTable {
         Ok(())
     }
 
-    fn sync_bodies_for(
+    /// Sync the batch of each body `keys` live in, in key order. `batches` is
+    /// keyed by body address, as in [`IngestBatch`], and holds exactly those
+    /// bodies: a batch left over would drop its slabs unsynced.
+    fn sync_bodies_for<'f>(
         &self,
         keys: &[([u8; 32], ShHeadValue, KeyHome)],
-    ) -> Result<Vec<Synced<'_>>, StoreError> {
+        mut batches: BTreeMap<usize, WriteBatch<'f>>,
+    ) -> Result<Vec<BatchSynced<'f>>, StoreError> {
         let mut seen = BTreeSet::new();
-        let mut synced = Vec::new();
+        let mut ordered = Vec::with_capacity(batches.len());
         for (key, _, kh) in keys {
-            let body = self.body_for(key, *kh);
-            if seen.insert(body.path().to_path_buf()) {
-                synced.push(body.sync_data_only()?);
+            let at = std::ptr::from_ref(self.body_for(key, *kh)) as usize;
+            if seen.insert(at) {
+                ordered.push(batches.remove(&at).ok_or(StoreError::Corrupt(
+                    "invariant: scripthash body has no batch",
+                ))?);
             }
         }
-        Ok(synced)
+        if !batches.is_empty() {
+            return Err(StoreError::Corrupt(
+                "invariant: scripthash batch has no key",
+            ));
+        }
+        ordered.into_iter().map(WriteBatch::sync).collect()
     }
 
-    /// `synced` is [`Self::sync_bodies_for`] over the same `keys`.
-    fn write_alloc_headers_for(
+    /// Write and sync the allocator header of each body `keys` live in.
+    /// `slabs` is [`Self::sync_bodies_for`] over the same `keys`.
+    fn sync_alloc_headers_for<'f>(
         &self,
-        synced: &[Synced<'_>],
+        slabs: &[BatchSynced<'f>],
         keys: &[([u8; 32], ShHeadValue, KeyHome)],
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<BatchSynced<'f>>, StoreError> {
         let mut seen = BTreeSet::new();
+        let mut headers = Vec::new();
         for (key, _, kh) in keys {
             let body = self.body_for(key, *kh);
             if seen.insert(body.path().to_path_buf()) {
-                let synced = body_proof(synced, body)?;
+                let slabs = body_proof(slabs, body)?;
                 let alloc_mu = self.alloc_for(key, *kh);
                 let alloc = alloc_mu.lock().unwrap();
-                write_alloc_header(synced, &alloc)?;
+                headers.push(stage_alloc_header(slabs, &alloc)?);
             }
         }
-        Ok(())
+        headers.into_iter().map(WriteBatch::sync).collect()
     }
 
     #[doc(hidden)]
@@ -2669,20 +2692,26 @@ impl ScriptHashTable {
         for stage in batch.stages.values() {
             publish_bump(stage.body, &stage.alloc.lock().unwrap())?;
         }
-        for stage in batch.stages.values().filter(|s| !s.popped) {
-            stage.slabs.write_to(SlabRoom::Fresh(stage.body))?;
+        // A popped stage writes nothing yet, but this sync covers its bump.
+        let mut fresh = BTreeMap::new();
+        for (at, stage) in &batch.stages {
+            let mut writes = stage.body.batch();
+            if !stage.popped {
+                stage.slabs.write_fresh(&mut writes)?;
+            }
+            fresh.insert(*at, writes);
         }
-        let slabs = self.sync_bodies_for(&batch.head_final)?;
-        self.write_alloc_headers_for(&slabs, &batch.head_final)?;
-        let headers = self.sync_bodies_for(&batch.head_final)?;
+        let slabs = self.sync_bodies_for(&batch.head_final, fresh)?;
+        let headers = self.sync_alloc_headers_for(&slabs, &batch.head_final)?;
         let popped = batch
             .stages
             .values()
             .filter(|s| s.popped)
             .map(|stage| {
                 let header = body_proof(&headers, stage.body)?;
-                stage.slabs.write_to(SlabRoom::Popped(header))?;
-                stage.body.sync_data_only()
+                let mut writes = stage.body.batch();
+                stage.slabs.write_popped(&mut writes, header)?;
+                writes.sync()
             })
             .collect::<Result<Vec<_>, _>>()?;
         let ingest = self.apply_head_upserts(&headers, &popped, &batch.head_final, flush_each)?;
@@ -2814,10 +2843,11 @@ impl ScriptHashTable {
             .filter(|s| !s.slabs.frees.is_empty() || !s.slabs.gaps.is_empty())
         {
             let mut alloc = stage.alloc.lock().unwrap();
+            let mut links = stage.body.batch();
             for &(class, off) in stage.slabs.frees.iter().chain(&stage.slabs.gaps) {
-                self.free_slab(stage.body, &mut alloc, class, off)?;
+                self.free_slab(&mut links, &mut alloc, class, off)?;
             }
-            write_alloc_header(&stage.body.sync_data_only()?, &alloc)?;
+            write_alloc_header(&links.sync()?, &alloc)?;
             stage.body.sync_data_only()?;
         }
         Ok(())
@@ -2834,8 +2864,8 @@ impl ScriptHashTable {
     /// Overflow is mono segment stack: no_rehash only; NeedSlot → seal+roll.
     fn apply_head_upserts(
         &self,
-        _slabs: &[Synced<'_>],
-        _popped: &[Synced<'_>],
+        _slabs: &[BatchSynced<'_>],
+        _popped: &[BatchSynced<'_>],
         upserts: &[([u8; 32], ShHeadValue, KeyHome)],
         _flush_each: bool,
     ) -> Result<Vec<Landed>, StoreError> {
@@ -3575,19 +3605,20 @@ impl ScriptHashTable {
     #[doc(hidden)]
     pub fn free_if_paged(
         &self,
-        body: &TableFile,
+        links: &mut WriteBatch<'_>,
         alloc: &mut AllocState,
         old: &ShHeadValue,
     ) -> Result<(), StoreError> {
         match old {
             ShHeadValue::Extent { last_page } => {
+                let body = links.file();
                 let first = paged_first_from_last(body, *last_page)?;
-                follow_page_chain(body, first, SH_PAGE_CHAIN_MAX, |body, off| {
-                    self.free_slab(body, alloc, SH_PAGE_SLAB_CLASS, off)
+                follow_page_chain(body, first, SH_PAGE_CHAIN_MAX, |_, off| {
+                    self.free_slab(links, alloc, SH_PAGE_SLAB_CLASS, off)
                 })?;
             }
             ShHeadValue::Slab { class, off, .. } => {
-                self.free_slab(body, alloc, *class, *off)?;
+                self.free_slab(links, alloc, *class, *off)?;
             }
             _ => {}
         }
@@ -3597,12 +3628,12 @@ impl ScriptHashTable {
     #[doc(hidden)]
     pub fn free_slab(
         &self,
-        body: &TableFile,
+        links: &mut WriteBatch<'_>,
         alloc: &mut AllocState,
         class: u8,
         off: u64,
     ) -> Result<(), StoreError> {
-        push_free_head(body, &mut alloc.free_head, class, off)
+        push_free_head(links, &mut alloc.free_head, class, off)
     }
 
     #[doc(hidden)]
@@ -4437,7 +4468,9 @@ impl<'a> ScriptHashBulkSession<'a> {
         if aligned != self.bump {
             let bump = self.bump;
             let (body, free) = self.body_and_free();
-            carve_gap_into_freelist(body, free, bump, aligned)?;
+            // The pack syncs the whole shard before the mark that lets open
+            // trust it, so these links need no sync of their own.
+            carve_gap_into_freelist(&mut body.batch(), free, bump, aligned)?;
             self.bump = aligned;
             self.body_write_off = aligned;
         }
@@ -4573,9 +4606,9 @@ impl<'a> ScriptHashBulkSession<'a> {
 
 /// The proof `synced` holds for `body`.
 fn body_proof<'a, 'f>(
-    synced: &'a [Synced<'f>],
+    synced: &'a [BatchSynced<'f>],
     body: &TableFile,
-) -> Result<&'a Synced<'f>, StoreError> {
+) -> Result<&'a BatchSynced<'f>, StoreError> {
     synced
         .iter()
         .find(|s| std::ptr::eq(s.file(), body))
@@ -4588,8 +4621,18 @@ fn body_proof<'a, 'f>(
 /// `links` made durable: a header that lands first sends the next open down
 /// a list the body does not hold.
 #[doc(hidden)]
-pub fn write_alloc_header(links: &Synced<'_>, state: &AllocState) -> Result<(), StoreError> {
+pub fn write_alloc_header(links: &BatchSynced<'_>, state: &AllocState) -> Result<(), StoreError> {
     write_alloc_header_no_links(links.file(), state)
+}
+
+/// [`write_alloc_header`] in a batch of its own.
+fn stage_alloc_header<'f>(
+    links: &BatchSynced<'f>,
+    state: &AllocState,
+) -> Result<WriteBatch<'f>, StoreError> {
+    let mut header = links.file().batch();
+    header.write(FILE_HEADER_LEN as u64, &alloc_header_bytes(state))?;
+    Ok(header)
 }
 
 /// [`write_alloc_header`] when `state` links no slab since the last body

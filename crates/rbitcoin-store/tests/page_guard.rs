@@ -766,7 +766,6 @@ fn a_failed_append_poisons_its_group_until_reopen() {
                 file: a,
                 at,
                 bytes: &row,
-                new_logical: at + 8,
                 length_wave: 0,
                 length_order: 0,
             },
@@ -774,7 +773,6 @@ fn a_failed_append_poisons_its_group_until_reopen() {
                 file: b,
                 at,
                 bytes: &row,
-                new_logical: at + 8,
                 length_wave: 0,
                 length_order: 0,
             },
@@ -856,7 +854,6 @@ fn commit_appends_barrier_waves_and_length_ordering() {
                 file,
                 at,
                 bytes: &row,
-                new_logical: end,
                 length_wave,
                 length_order,
             })

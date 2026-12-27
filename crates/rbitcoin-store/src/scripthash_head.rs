@@ -359,14 +359,13 @@ impl ScriptHashHead {
         let tmp = TableFile::create(&staging, TableKind::HashHead)?;
         let body_bytes = SH_HEAD_SLOT_SIZE as u64 * slots;
         let footer_off = FILE_HEADER_LEN as u64 + body_bytes;
-        let need = footer_off + MIX_FOOTER_LEN as u64;
         let mix = MixKey::generate();
         let mut footer = [0u8; MIX_FOOTER_LEN];
         mix.write_footer(&mut footer);
-        tmp.ensure_capacity(need)?;
-        tmp.write_uncommitted(footer_off, &footer)?;
+        let mut batch = tmp.batch();
+        batch.append(footer_off, &footer)?;
         // Sync the footer before publishing the length that names it (`LEN_AFTER_SYNC`).
-        tmp.sync_data_only()?.publish_len_at(need)?;
+        batch.sync()?.publish_len()?;
         tmp.flush()?;
         drop(tmp);
 

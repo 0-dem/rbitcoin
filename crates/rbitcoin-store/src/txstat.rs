@@ -17,7 +17,7 @@
 //! tweaks do not open these files.
 
 use crate::error::StoreError;
-use crate::file::{GrowPolicy, Synced, TableFile, FILE_HEADER_LEN};
+use crate::file::{BatchSynced, GrowPolicy, TableFile, WriteBatch, FILE_HEADER_LEN};
 use rbitcoin_primitives::{
     le_u32, le_u64, read_uleb128, uleb128_len, write_uleb128, Fk, TableKind,
 };
@@ -238,7 +238,7 @@ pub struct TxStat {
 struct OvfSlot([u8; 16]);
 
 impl OvfSlot {
-    fn naming(self, _blob: &Synced<'_>) -> [u8; 16] {
+    fn naming(self, _blob: &BatchSynced<'_>) -> [u8; 16] {
         self.0
     }
 }
@@ -565,6 +565,7 @@ impl TxStat {
             }
             return Ok(());
         }
+        let mut blobs = self.ovf.batch();
         let mut slots = Vec::new();
         for &(hfk, first, n) in ranges {
             let Some(first_id) = first.get() else {
@@ -585,14 +586,14 @@ impl TxStat {
             }
             let raw = encode_ovf_blob(&chunk)?;
             let hfk = hfk.get().ok_or(StoreError::InvalidFk)?;
-            slots.push((hfk, self.append_ovf_blob(&raw)?));
+            slots.push((hfk, self.append_ovf_blob(&mut blobs, &raw)?));
         }
         if slots.is_empty() {
             return Ok(());
         }
         // One overflow sync for the batch, before any slot names a blob. The
         // Class A barrier syncs the slots before Class C names the block.
-        let blobs = self.ovf.sync_data_only()?;
+        let blobs = blobs.sync()?;
         for (hfk, slot) in slots {
             self.blk
                 .write_at_pwrite(Self::slot_offset(hfk), &slot.naming(&blobs))?;
@@ -605,10 +606,11 @@ impl TxStat {
         let slot = if blob.is_empty() {
             [0u8; 16]
         } else {
-            let slot = self.append_ovf_blob(blob)?;
+            let mut blobs = self.ovf.batch();
+            let slot = self.append_ovf_blob(&mut blobs, blob)?;
             // The slot below is synced. The blob and the txstat.ovf length it
             // names go first, as in `flush`.
-            slot.naming(&self.ovf.sync_data_only()?)
+            slot.naming(&blobs.sync()?)
         };
         stamp(&self.blk, Self::slot_offset(hfk), &slot)?;
         Ok(())
@@ -619,10 +621,14 @@ impl TxStat {
     }
 
     /// Append `blob` to `txstat.ovf`, unsynced, and return the slot naming it.
-    fn append_ovf_blob(&self, blob: &[u8]) -> Result<OvfSlot, StoreError> {
+    fn append_ovf_blob(
+        &self,
+        batch: &mut WriteBatch<'_>,
+        blob: &[u8],
+    ) -> Result<OvfSlot, StoreError> {
         let _append = self.ovf_append.lock().unwrap_or_else(|e| e.into_inner());
         let at = FILE_HEADER_LEN as u64 + self.ovf.data_len();
-        self.ovf.write_at_pwrite(at, blob)?;
+        batch.write(at, blob)?;
         let len = u32::try_from(blob.len()).map_err(|_| StoreError::Corrupt("txstat ovf len"))?;
         let n = decode_ovf_blob(blob)?.len() as u32;
         let mut slot = [0u8; 16];

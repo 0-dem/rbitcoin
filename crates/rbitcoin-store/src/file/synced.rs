@@ -12,7 +12,8 @@ use super::{Ordering, StoreError, TableFile};
 /// It proves that a sync came before the write that takes it, and nothing
 /// else. It does not expire: a write to the file after the sync leaves the
 /// value usable, and those bytes are not covered. So take it right after the
-/// last write it has to cover. It does not check offsets or contents.
+/// last write it has to cover, or write through a [`super::WriteBatch`],
+/// which the sync consumes. It does not check offsets or contents.
 ///
 /// ```
 /// use rbitcoin_store::file::TableFile;
@@ -87,11 +88,6 @@ impl<'f> Synced<'f> {
 
     pub fn landed(self) -> Landed {
         Landed::new()
-    }
-
-    /// Set the header length to `logical`, which names bytes this sync covered.
-    pub fn publish_len_at(&self, logical: u64) -> Result<(), StoreError> {
-        self.file.set_logical_len(logical)
     }
 
     /// Write the length read before the sync into the header and sync it. An

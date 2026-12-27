@@ -108,7 +108,6 @@ impl<'a> StagedBlocks<'a> {
                     file: &seg.body,
                     at: plan.body_at,
                     bytes: &plan.body,
-                    new_logical: plan.body_at + plan.body.len() as u64,
                     length_wave: 0,
                     length_order: 0,
                 });
@@ -118,7 +117,6 @@ impl<'a> StagedBlocks<'a> {
                     file: &seg.idx,
                     at: plan.idx_at,
                     bytes: &plan.idx,
-                    new_logical: plan.idx_at + plan.idx.len() as u64,
                     length_wave: 1,
                     length_order: u32::try_from(plan.si - index_base).unwrap_or(u32::MAX),
                 });

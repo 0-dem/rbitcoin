@@ -585,7 +585,6 @@ impl HeaderTable {
             blob.extend_from_slice(&rec.encode());
             head_entries.push((rec.hash, *fk));
         }
-        let new_len = offset.saturating_add(blob.len() as u64);
         let Some(dir) = self.body.path().parent() else {
             return Err(StoreError::Rejected("header body has no directory"));
         };
@@ -607,7 +606,6 @@ impl HeaderTable {
             file: &self.body,
             at: offset,
             bytes: &blob,
-            new_logical: new_len,
             length_wave: 0,
             length_order: 0,
         }])?;
