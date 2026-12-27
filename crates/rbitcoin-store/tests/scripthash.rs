@@ -5013,22 +5013,26 @@ fn predecessor_rejects_a_freed_extent_last_page_linking_to_the_target() {
     let dir = tmp();
     let body = TableFile::create(dir.join("freed-hit.body"), TableKind::ScriptHash).unwrap();
     body.set_logical_len(page * 12).unwrap();
-    // List 1 -> 2 -> 10 with `extent_n = 3`. Page 3 was freed: its header is
-    // a page-aligned freelist link whose bytes decode as `next = 10`.
+    // List 1 -> 2 -> 10 with `extent_n = 3`. Pages 3 and 9 were freed: each
+    // header is a page-aligned freelist link whose bytes decode as
+    // `next = 10`. Page 9 is the geometric neighbour of page 10, page 3 the
+    // extent's last page.
     link_page(&body, page, page * 2);
     link_page(&body, page * 2, page * 10);
     link_page(&body, page * 10, 0);
     let link = (10u64 << 1) << 24;
-    body.write_at(page * 3, &link.to_le_bytes()).unwrap();
-    let freed = rbitcoin_store::scripthash::unlink::read_page(&body, page * 3).unwrap();
-    assert_eq!(
-        rbitcoin_store::scripthash_pages::sh_page_next(&freed).unwrap(),
-        page * 10
-    );
+    for freed_page in [page * 3, page * 9] {
+        body.write_at(freed_page, &link.to_le_bytes()).unwrap();
+        let freed = rbitcoin_store::scripthash::unlink::read_page(&body, freed_page).unwrap();
+        assert_eq!(
+            rbitcoin_store::scripthash_pages::sh_page_next(&freed).unwrap(),
+            page * 10
+        );
+    }
     assert_eq!(
         predecessor(&body, page, 3, page * 10).unwrap(),
         Some(page * 2),
-        "the freed page must not be taken as the predecessor"
+        "neither freed page may be taken as the predecessor"
     );
 }
 
