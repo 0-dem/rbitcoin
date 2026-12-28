@@ -35,20 +35,26 @@ assert_ok "drops -rpcconnect" bash -c '! grep -q rpcconnect "$1"' _ "$stub.out"
 # network's, and rbitcoin-cli has no such switch.
 for net in -regtest -signet -testnet -testnet4 -chain=regtest; do
   RBITCOIN_CLI="$stub" "$WRAP" "$net" -datadir=/tmp/ln getblockcount >/dev/null
-  assert_ok "drops $net" test "$(paste -sd' ' "$stub.out")" = "--datadir /tmp/ln getblockcount"
+  assert_ok "drops $net" test "$(paste -sd' ' "$stub.out")" = "--datadir /tmp/ln --rpc-socket /tmp/ln/rpc.sock getblockcount"
 done
+
+# Without a socket path, rbitcoin-cli on Windows uses mainnet's TCP port, so the
+# call would reach another node or none.
+RBITCOIN_CLI="$stub" "$WRAP" -datadir=/tmp/ln/ -rpcwait getblockcount >/dev/null
+assert_ok "names the socket" test "$(paste -sd' ' "$stub.out")" = \
+  "--datadir /tmp/ln/ --rpc-socket /tmp/ln/rpc.sock -rpcwait getblockcount"
 
 # rbitcoin-cli takes these as Core spells them.
 RBITCOIN_CLI="$stub" "$WRAP" -datadir=/tmp/ln -rpcwait -rpcwaittimeout=5 \
   -rpcclienttimeout=60 -named getblock blockhash=00 verbosity=0 >/dev/null
 assert_ok "keeps -rpcwait, the timeouts and -named" test "$(paste -sd' ' "$stub.out")" = \
-  "--datadir /tmp/ln -rpcwait -rpcwaittimeout=5 -rpcclienttimeout=60 -named getblock blockhash=00 verbosity=0"
+  "--datadir /tmp/ln --rpc-socket /tmp/ln/rpc.sock -rpcwait -rpcwaittimeout=5 -rpcclienttimeout=60 -named getblock blockhash=00 verbosity=0"
 RBITCOIN_CLI="$stub" "$WRAP" -datadir=/tmp/ln -rpcwaittimeout 5 -rpcclienttimeout 60 getblockcount >/dev/null
 assert_ok "keeps the timeouts' separate values" test "$(paste -sd' ' "$stub.out")" = \
-  "--datadir /tmp/ln -rpcwaittimeout 5 -rpcclienttimeout 60 getblockcount"
+  "--datadir /tmp/ln --rpc-socket /tmp/ln/rpc.sock -rpcwaittimeout 5 -rpcclienttimeout 60 getblockcount"
 RBITCOIN_CLI="$stub" "$WRAP" -datadir=/tmp/ln echo -- -regtest >/dev/null
 assert_ok "keeps what follows --" test "$(paste -sd' ' "$stub.out")" = \
-  "--datadir /tmp/ln echo -- -regtest"
+  "--datadir /tmp/ln --rpc-socket /tmp/ln/rpc.sock echo -- -regtest"
 
 if [[ "$FAIL" -ne 0 ]]; then
   echo "bitcoin-cli.test.sh: $PASS passed, $FAIL failed"

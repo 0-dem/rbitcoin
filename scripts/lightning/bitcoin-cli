@@ -50,6 +50,8 @@ done
 
 args=()
 if [[ -n "$datadir" ]]; then
-  args+=(--datadir "$datadir")
+  # Named, so rbitcoin-cli waits for this socket on every platform. Without it,
+  # the default on Windows is mainnet's TCP port.
+  args+=(--datadir "$datadir" --rpc-socket "${datadir%/}/rpc.sock")
 fi
 exec "$CLI" "${args[@]}" "${forward[@]}"
