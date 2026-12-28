@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use rbitcoin_primitives::Fk;
+use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_store::scripthash::PackedExtent;
 use rbitcoin_store::scripthash_pages::ShHistoryStats;
 use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
@@ -63,10 +63,11 @@ impl Query {
     /// genesis coinbase and an electrs-skipped script stay out of the list
     /// and the header. The first history page advances store meta to
     /// [`rbitcoin_primitives::SCHEMA_SH_HISTORY`].
+    ///
+    /// The chain scan does not hold the scripthash appender. The lock is taken
+    /// again to catch up a block that landed during the scan and to install.
+    /// A deep reorg of the pinned block rescans under that lock.
     pub fn index_sh_spends(&self) -> Result<(), QueryError> {
-        // Connect appends under this same lock. Holding it keeps a block that
-        // lands during the scan on the history path after install.
-        let _appender = self.sh.appender.lock().unwrap();
         let mut keys = Vec::new();
         self.store.scripthash.for_each_head(|key, _val| {
             keys.push(*key);
@@ -107,46 +108,47 @@ impl Query {
             if electrs_key(&self.store, &key)? {
                 continue;
             }
+            // Byte 20 can be unstamped. `create_count` recounts that page.
+            if self.store.scripthash.create_count(&key)? < SH_MEGAKEY_MIN_FKS {
+                continue;
+            }
             let mut prefix = [0u8; 16];
             prefix.copy_from_slice(&key[..16]);
             candidates.insert(prefix, key);
         }
-        if already {
-            self.store.scripthash.note_history_live();
-        }
         if candidates.is_empty() {
             if already {
+                let _appender = self.sh.appender.lock().unwrap();
+                self.store.scripthash.note_history_live();
                 self.store.publish_sh_history_schema()?;
             }
             return Ok(());
         }
+        // Existing ver=3 keys must stay on the history path while this pass
+        // runs. The long scan does not hold the appender: connect and
+        // disconnect take that lock.
+        if already {
+            let _appender = self.sh.appender.lock().unwrap();
+            self.store.scripthash.note_history_live();
+        }
         let mut accs: HashMap<[u8; 16], Acc> = HashMap::new();
-        let genesis = self.genesis_coinbase_fk()?;
-        let n = self.store.txs.count();
-        for i in 1..=n {
-            let fk = Fk(i);
-            let (_tx, outs) = self.store.get_tx_meta_and_outputs(fk)?;
-            let is_genesis = Some(fk) == genesis;
-            for (vout, out) in outs.iter().enumerate() {
-                if electrs_skips_script(&out.script) {
-                    continue;
-                }
-                let hash = script_hash(&out.script);
-                let mut prefix = [0u8; 16];
-                prefix.copy_from_slice(&hash[..16]);
-                if !candidates.contains_key(&prefix) {
-                    continue;
-                }
-                let acc = accs.entry(prefix).or_default();
-                if !is_genesis {
-                    acc.note_fund(fk, out.value)?;
-                }
-                for spender in self.store.spenders_create(fk, vout as u32)? {
-                    if Some(spender) == genesis {
-                        continue;
-                    }
-                    acc.note_spend(spender, out.value)?;
-                }
+        // Pin the indexed chain, scan it without the appender, then catch up
+        // under the lock. A candidate that write-behind plain-appended during
+        // the scan is replaced by this install, so the suffix has to include
+        // those blocks. A reorg of the pinned block discards the scan.
+        let pin = self.history_anchor()?;
+        let last = pin.as_ref().map(|pin| pin.last).unwrap_or(0);
+        self.scan_history_accs(&candidates, &mut accs, 1, last)?;
+        let _appender = self.sh.appender.lock().unwrap();
+        let now = self.history_anchor()?;
+        if !history_anchor_holds(&self.store, pin.as_ref(), now.as_ref())? {
+            accs.clear();
+            let end = now.as_ref().map(|pin| pin.last).unwrap_or(0);
+            self.scan_history_accs(&candidates, &mut accs, 1, end)?;
+        } else {
+            let end = now.as_ref().map(|pin| pin.last).unwrap_or(0);
+            if end > last {
+                self.scan_history_accs(&candidates, &mut accs, last.saturating_add(1), end)?;
             }
         }
         let mut published = false;
@@ -174,8 +176,115 @@ impl Query {
                 published = true;
             }
         }
+        // A ver=3 key was already on disk, and this pass installed nobody
+        // (every candidate stayed under the row floor). Meta still has to move.
+        if already && !published {
+            self.store.publish_sh_history_schema()?;
+        }
         Ok(())
     }
+
+    /// Indexed height, its header, and the last tx fk of that block.
+    fn history_anchor(&self) -> Result<Option<HistoryAnchor>, QueryError> {
+        let Some(height) = self.sh_indexed_through_height() else {
+            return Ok(None);
+        };
+        let Some(header_fk) = self.store.confirmed.get(Height(height))? else {
+            return Err(StoreError::Corrupt(
+                "scripthash history upgrade height has no header",
+            ));
+        };
+        let Some((first, n)) = self.store.header_txs.get_range(header_fk)? else {
+            return Err(StoreError::Corrupt(
+                "scripthash history upgrade height has no txs",
+            ));
+        };
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some(HistoryAnchor {
+            height,
+            header_fk,
+            last: first.0.saturating_add(u64::from(n - 1)),
+        }))
+    }
+
+    /// Outputs and spends of candidate keys for create fks `from..=last`.
+    ///
+    /// A spender past `last` is a later block. It may already be
+    /// confirmed-strong while its scripthash job is still queued. Recording
+    /// it here makes the later append overlap this list.
+    fn scan_history_accs(
+        &self,
+        candidates: &HashMap<[u8; 16], [u8; 32]>,
+        accs: &mut HashMap<[u8; 16], Acc>,
+        from: u64,
+        last: u64,
+    ) -> Result<(), QueryError> {
+        if from == 0 || from > last {
+            return Ok(());
+        }
+        let genesis = self.genesis_coinbase_fk()?;
+        for i in from..=last {
+            let fk = Fk(i);
+            if !self.store.is_confirmed_strong(fk)? {
+                continue;
+            }
+            let (_tx, outs) = self.store.get_tx_meta_and_outputs(fk)?;
+            let is_genesis = Some(fk) == genesis;
+            for (vout, out) in outs.iter().enumerate() {
+                if electrs_skips_script(&out.script) {
+                    continue;
+                }
+                let hash = script_hash(&out.script);
+                let mut prefix = [0u8; 16];
+                prefix.copy_from_slice(&hash[..16]);
+                if !candidates.contains_key(&prefix) {
+                    continue;
+                }
+                let acc = accs.entry(prefix).or_default();
+                if !is_genesis {
+                    acc.note_fund(fk, out.value)?;
+                }
+                for spender in self.store.spenders_create(fk, vout as u32)? {
+                    if Some(spender) == genesis
+                        || spender.0 > last
+                        || !self.store.is_confirmed_strong(spender)?
+                    {
+                        continue;
+                    }
+                    acc.note_spend(spender, out.value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct HistoryAnchor {
+    height: u32,
+    header_fk: Fk,
+    last: u64,
+}
+
+/// The unlocked scan is still the indexed chain when `pinned` is absent, or
+/// when that height is still confirmed under the same header and the chain
+/// has not rewound past it.
+fn history_anchor_holds(
+    store: &Store,
+    pinned: Option<&HistoryAnchor>,
+    now: Option<&HistoryAnchor>,
+) -> Result<bool, StoreError> {
+    let Some(pinned) = pinned else {
+        return Ok(true);
+    };
+    let Some(now) = now else {
+        return Ok(false);
+    };
+    if now.height < pinned.height {
+        return Ok(false);
+    }
+    Ok(store.confirmed.get(Height(pinned.height))? == Some(pinned.header_fk))
 }
 
 /// Script hash of the output that owns this packed extent, when it is readable.

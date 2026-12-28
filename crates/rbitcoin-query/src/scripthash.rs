@@ -3028,10 +3028,12 @@ impl Query {
         Ok(creates.max(tx_count))
     }
 
-    /// The stored header matches `view` when the index has not applied a
-    /// later block. An older pin recomputes from the rows that view confirms.
-    fn history_header_covers(&self, view: &ChainView) -> bool {
-        self.sh_visible_through_height()
+    /// The stored header is the watermark, not the visible tip. It matches
+    /// `view` only once that view is at or above the watermark. Blocks the
+    /// watermark has not applied yet are folded on top. An older pin
+    /// recomputes from the rows that view confirms.
+    fn history_indexed_covers(&self, view: &ChainView) -> bool {
+        self.sh_indexed_through_height()
             .is_some_and(|through| view.height.0 >= through)
     }
 
@@ -3040,10 +3042,18 @@ impl Query {
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<ScriptHashChainStats, QueryError> {
-        if self.history_header_covers(view) {
-            let stats = self
+        if self.history_indexed_covers(view) {
+            let stored = self
                 .history_stats_of(scripthash)?
                 .ok_or(StoreError::Corrupt("invariant: SH history header missing"))?;
+            let (rows, delta) = self.history_gap(scripthash, view.height.0)?;
+            let mut stats = rbitcoin_store::scripthash_pages::sh_history_apply(&stored, &delta)?;
+            let added = u32::try_from(rows.len())
+                .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+            stats.tx_count = stored
+                .tx_count
+                .checked_add(added)
+                .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
             return Ok(chain_stats_from_header(&stats));
         }
         let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
@@ -3108,6 +3118,23 @@ impl Query {
         Ok(())
     }
 
+    /// Durable history rows plus rows in blocks the watermark has not applied,
+    /// oldest first. The caller has already seen a ver=3 tail.
+    fn history_fks_through(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Vec<Fk>, QueryError> {
+        let mut fks = self.sh_create_fks(scripthash)?;
+        let (extra, _) = self.history_gap(scripthash, view.height.0)?;
+        for fk in extra {
+            if let Err(at) = fks.binary_search_by_key(&fk.0, |row| row.0) {
+                fks.insert(at, fk);
+            }
+        }
+        Ok(fks)
+    }
+
     /// Confirmed rows of a history list, in list order. Rows that are not on
     /// the best chain are left out. The caller has already seen a ver=3 tail.
     fn history_confirmed_items(
@@ -3115,7 +3142,7 @@ impl Query {
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<Vec<ScriptHashHistoryItem>, QueryError> {
-        let fks = self.sh_create_fks(scripthash)?;
+        let fks = self.history_fks_through(scripthash, view)?;
         let strong = self.history_strong_prefix(&fks, view, None)?;
         self.history_items_of(&strong)
     }
@@ -3168,10 +3195,18 @@ impl Query {
         let Some(limit) = filter.limit else {
             return Ok(None);
         };
+        if limit == 0 && filter.after_txid.is_none() {
+            return Ok(Some(FilteredHistory {
+                rows: Vec::new(),
+                cursor_missing: false,
+            }));
+        }
         if filter.from_height != 0 || filter.to_height.is_some() {
             return Ok(None);
         }
-        let Some(span) = self.store.scripthash.open_extent_span(scripthash)? else {
+        let Some(span) =
+            self.sh_read_latching(|| self.store.scripthash.open_extent_span(scripthash))?
+        else {
             return Ok(None);
         };
         if span.n_pages == 0 {
@@ -3195,7 +3230,14 @@ impl Query {
             view,
             cache: &mut cache,
         };
-        let (mut fks, cursor_missing) = self.seek_span_fks(&mut walk, filter, cursor, limit)?;
+        let (gap, _) = self.history_gap(scripthash, view.height.0)?;
+        let durable_max = span.newest_fk().map(|fk| fk.0).unwrap_or(0);
+        let pending: Vec<Fk> = gap.into_iter().filter(|fk| fk.0 > durable_max).collect();
+        let (mut fks, cursor_missing) = if pending.is_empty() {
+            self.seek_span_fks(&mut walk, filter, cursor, limit)?
+        } else {
+            self.seek_span_with_pending(&mut walk, filter, cursor, limit, &pending)?
+        };
         if filter.order == HistoryOrder::NewestFirst {
             fks.reverse();
         }
@@ -3275,14 +3317,113 @@ impl Query {
         if let Some(Some(hit)) = walk.cache.get(index as usize) {
             return Ok(hit.clone());
         }
-        let fks = self
-            .store
-            .scripthash
-            .extent_span_page(walk.scripthash, walk.span, index)?;
+        let key = walk.scripthash;
+        let span = walk.span;
+        // A torn page during an append retries once with the appender held.
+        // The success path reads the page once, so the page-read counter
+        // stays on the real reads.
+        let fks =
+            self.sh_read_latching(|| self.store.scripthash.extent_span_page(key, span, index))?;
         if let Some(slot) = walk.cache.get_mut(index as usize) {
             *slot = Some(fks.clone());
         }
         Ok(fks)
+    }
+
+    /// Limited page when queued blocks add rows newer than the durable list.
+    /// `pending` is chain order and strictly above the durable max.
+    fn seek_span_with_pending(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        filter: &HistoryFilter,
+        cursor: Option<Fk>,
+        limit: usize,
+        pending: &[Fk],
+    ) -> Result<(Vec<Fk>, bool), QueryError> {
+        let Some(cursor) = cursor else {
+            let fks = match filter.order {
+                HistoryOrder::NewestFirst => self.newest_with_pending(walk, limit, pending)?,
+                HistoryOrder::HeightAsc => self.oldest_with_pending(walk, limit, pending)?,
+            };
+            return Ok((fks, false));
+        };
+        let durable_max = walk.span.newest_fk().map(|fk| fk.0).unwrap_or(0);
+        if cursor.0 > durable_max {
+            let on_pending = pending.binary_search_by_key(&cursor.0, |fk| fk.0).is_ok();
+            if !on_pending && !filter.after_absent_keeps_older {
+                return Ok((Vec::new(), true));
+            }
+            if on_pending && filter.order == HistoryOrder::HeightAsc {
+                let fks = pending
+                    .iter()
+                    .copied()
+                    .filter(|fk| fk.0 > cursor.0)
+                    .take(limit)
+                    .collect();
+                return Ok((fks, false));
+            }
+            let older: Vec<Fk> = pending
+                .iter()
+                .copied()
+                .filter(|fk| fk.0 < cursor.0)
+                .collect();
+            let fks = match filter.order {
+                HistoryOrder::NewestFirst => self.newest_with_pending(walk, limit, &older)?,
+                HistoryOrder::HeightAsc => self.oldest_with_pending(walk, limit, &older)?,
+            };
+            return Ok((fks, !on_pending));
+        }
+        let (page, exact) = self.seek_cursor_page(walk, cursor)?;
+        if !exact && !filter.after_absent_keeps_older {
+            return Ok((Vec::new(), true));
+        }
+        if exact && filter.order == HistoryOrder::HeightAsc {
+            let mut fks = self.seek_forward(walk, page, Some(cursor.0), None, limit)?;
+            if fks.len() < limit {
+                let room = limit - fks.len();
+                fks.extend(pending.iter().copied().take(room));
+            }
+            return Ok((fks, false));
+        }
+        let fks = match filter.order {
+            HistoryOrder::NewestFirst => self.seek_backward(walk, page, Some(cursor.0), limit)?,
+            HistoryOrder::HeightAsc => self.seek_forward(walk, 0, None, Some(cursor.0), limit)?,
+        };
+        Ok((fks, !exact))
+    }
+
+    /// Newest `limit` rows: the pending suffix first, then the durable tail.
+    /// Result is chain order.
+    fn newest_with_pending(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        limit: usize,
+        pending: &[Fk],
+    ) -> Result<Vec<Fk>, QueryError> {
+        let tail = pending.len().min(limit);
+        let from_pending = &pending[pending.len() - tail..];
+        if from_pending.len() == limit {
+            return Ok(from_pending.to_vec());
+        }
+        let last = walk.span.n_pages - 1;
+        let mut durable = self.seek_backward(walk, last, None, limit - from_pending.len())?;
+        durable.extend_from_slice(from_pending);
+        Ok(durable)
+    }
+
+    /// Oldest `limit` rows. Pending rows sit after the durable list.
+    fn oldest_with_pending(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        limit: usize,
+        pending: &[Fk],
+    ) -> Result<Vec<Fk>, QueryError> {
+        let mut durable = self.seek_forward(walk, 0, None, None, limit)?;
+        if durable.len() < limit {
+            let room = limit - durable.len();
+            durable.extend(pending.iter().copied().take(room));
+        }
+        Ok(durable)
     }
 
     /// Strong fks at or before `page`, newest collected then flipped to chain
@@ -3294,6 +3435,9 @@ impl Query {
         below: Option<u64>,
         limit: usize,
     ) -> Result<Vec<Fk>, QueryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut acc = Vec::new();
         let mut index = page;
         loop {
@@ -3330,6 +3474,9 @@ impl Query {
         stop: Option<u64>,
         limit: usize,
     ) -> Result<Vec<Fk>, QueryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let mut acc = Vec::new();
         let mut index = page;
         while index < walk.span.n_pages {
@@ -3373,7 +3520,7 @@ impl Query {
             };
             owned.after_at = scan.after.map(|fk| (i64::from(scan.high), fk));
         }
-        let fks = self.sh_create_fks(scripthash)?;
+        let fks = self.history_fks_through(scripthash, view)?;
         let page = self.pick_history_fks(&fks, &owned, view)?;
         Ok(FilteredHistory {
             rows: self.history_items_of(&page.fks)?,
