@@ -50,8 +50,6 @@ done
 
 args=()
 if [[ -n "$datadir" ]]; then
-  # Named, so a socket the node has not made yet is waited for. Otherwise
-  # rbitcoin-cli tries the default TCP port.
-  args+=(--datadir "$datadir" --rpc-socket "${datadir%/}/rpc.sock")
+  args+=(--datadir "$datadir")
 fi
 exec "$CLI" "${args[@]}" "${forward[@]}"
