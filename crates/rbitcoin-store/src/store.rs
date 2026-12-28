@@ -2,6 +2,7 @@ use crate::chain::{
     flush_class_c_appended, flush_class_c_tables, ConfirmedTable, HeaderTxsTable, StrongTxTable,
 };
 use crate::error::StoreError;
+use crate::file::tmp_sidecar_path;
 use crate::hashhead::{HeadOpenOpts, HeadScale};
 use crate::header_table::{HeaderRecord, HeaderTable};
 use crate::height_fence::{FenceRun, HeightFence, MtpRing};
@@ -9,6 +10,7 @@ use crate::point_table::{self, PointRecord};
 use crate::replace::move_file;
 use crate::scripthash::ScriptHashTable;
 use crate::spender_table::SpenderTable;
+use crate::store_secret::{secret_path, SECRET_FILE};
 use crate::tx_table::{InputRecord, OutputRecord, TxRecord, TxTable};
 use crate::tx_table::{SpendCommitted, SpendRowsSynced};
 use crate::txid_body::{chunk_ranges, READ_FKS};
@@ -871,12 +873,8 @@ impl Store {
             if creation_has_chain(&layout) || has_guard_mark(&layout.dir)? {
                 return Err(StoreError::Corrupt("store meta missing"));
             }
-            if incomplete_creation_files(&layout) {
-                rbitcoin_log::warn!(
-                    "store: replacing incomplete first creation at {} (no meta)",
-                    dir.display()
-                );
-                clear_incomplete_creation(&layout)?;
+            if incomplete_creation_files(&layout)? {
+                clear_incomplete_creation(&layout, "no meta")?;
             }
             return Self::create_layout(layout);
         }
@@ -888,11 +886,7 @@ impl Store {
                 if has_guard_mark(&layout.dir)? {
                     return Err(err);
                 }
-                rbitcoin_log::warn!(
-                    "store: replacing incomplete first creation at {} ({err})",
-                    dir.display()
-                );
-                clear_incomplete_creation(&layout)?;
+                clear_incomplete_creation(&layout, &err.to_string())?;
                 Self::create_layout(layout)
             }
             Err(err) => Err(err),
@@ -3199,45 +3193,79 @@ fn committed_create_count(header_txs: &HeaderTxsTable) -> Result<u64, StoreError
     Ok(end)
 }
 
-fn incomplete_creation_files(layout: &StoreLayout) -> bool {
-    store_dir_has_child(&layout.dir)
-        || (layout.is_split() && store_dir_has_child(layout.seqsigwit_dir()))
+fn incomplete_creation_files(layout: &StoreLayout) -> Result<bool, StoreError> {
+    Ok(!store_dir_names(&layout.dir)?.is_empty()
+        || (layout.is_split() && !store_dir_names(layout.seqsigwit_dir())?.is_empty()))
 }
 
-fn clear_incomplete_creation(layout: &StoreLayout) -> Result<(), StoreError> {
+fn clear_incomplete_creation(layout: &StoreLayout, why: &str) -> Result<(), StoreError> {
+    refuse_foreign_files(&layout.dir)?;
+    rbitcoin_log::warn!(
+        "store: replacing incomplete first creation at {} ({why})",
+        layout.dir.display()
+    );
     // The cold store goes first, and durably: `store.secret` in the hot store
     // is what says the cold files left by a crash here are this datadir's.
     crate::cold_owner::clear_creation(layout)?;
-    clear_store_children(&layout.dir, None)
+    clear_store_dir(&layout.dir, SECRET_FILE)
 }
 
-fn store_dir_has_child(dir: &Path) -> bool {
-    std::fs::read_dir(dir)
-        .ok()
-        .and_then(|mut rd| rd.next())
-        .is_some()
+/// Creation writes `store.secret` first and `meta` last. A directory with
+/// neither holds files of something else.
+fn refuse_foreign_files(dir: &Path) -> Result<(), StoreError> {
+    let secret = secret_path(dir);
+    if secret.exists() || tmp_sidecar_path(&secret).exists() || check_meta(dir).is_ok() {
+        return Ok(());
+    }
+    match store_dir_names(dir)?.first() {
+        None => Ok(()),
+        Some(first) => Err(StoreError::Layout(format!(
+            "{} holds files this node did not create ({}); move them out, or pass another \
+             --datadir",
+            dir.display(),
+            first.display()
+        ))),
+    }
 }
 
-/// Remove everything in `dir`, except a file named `keep`.
-pub(crate) fn clear_store_children(dir: &Path, keep: Option<&str>) -> Result<(), StoreError> {
-    let rd = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(StoreError::io(dir, e)),
-    };
-    for ent in rd {
-        let ent = ent.map_err(|e| StoreError::io(dir, e))?;
-        if keep.is_some_and(|keep| ent.file_name() == keep) {
-            continue;
+/// Sorted names in a store directory, without the `lost+found` of a volume
+/// mounted there.
+fn store_dir_names(dir: &Path) -> Result<Vec<std::ffi::OsString>, StoreError> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for ent in std::fs::read_dir(dir).map_err(|e| StoreError::io(dir, e))? {
+        let name = ent.map_err(|e| StoreError::io(dir, e))?.file_name();
+        if name != "lost+found" {
+            names.push(name);
         }
-        let path = ent.path();
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Empty a store directory. The file named `last` goes once the rest is
+/// durably gone, so a stop partway leaves files that still have an owner.
+pub(crate) fn clear_store_dir(dir: &Path, last: &str) -> Result<(), StoreError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let sync = || crate::file::fsync_parent_dir(dir).map_err(|e| StoreError::io(dir, e));
+    let mut names = store_dir_names(dir)?;
+    names.sort_by_key(|name| name == last);
+    for name in names {
+        if name == last {
+            sync()?;
+        }
+        let path = dir.join(name);
         if path.is_dir() {
             std::fs::remove_dir_all(&path).map_err(|e| StoreError::io(&path, e))?;
         } else {
             std::fs::remove_file(&path).map_err(|e| StoreError::io(&path, e))?;
         }
     }
-    Ok(())
+    sync()
 }
 
 fn file_has_payload(path: &Path, kind: rbitcoin_primitives::TableKind, header: u64) -> bool {

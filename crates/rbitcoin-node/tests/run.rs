@@ -2272,7 +2272,8 @@ fn startup_index_mode_sh_head_degraded_direct_and_tip() {
 /// `RBITCOIN_SH_FORCE_REBUILD` requests the rebuild before the store opens,
 /// so open discards a scripthash index that does not decode instead of
 /// failing on it (issue 2354). The store holds a chain, so open does not
-/// treat the failure as an unfinished first creation.
+/// treat the failure as an unfinished first creation. A first start with the
+/// flag creates the store.
 #[test]
 fn sh_force_rebuild_opens_past_an_index_that_does_not_decode() {
     let dir = scratch("sh-force-rebuild-open");
@@ -2288,6 +2289,12 @@ fn sh_force_rebuild_opens_past_an_index_that_does_not_decode() {
     cfg.sh_force_rebuild = true;
     let handle = run_node(cfg).expect("the forced rebuild opens");
     assert!(rbitcoin_store::scripthash::sh_rebuild_marked(&store));
+    handle.shutdown().unwrap();
+
+    let dir = scratch("sh-force-rebuild-first-start");
+    let mut cfg = tiny_regtest(dir.path());
+    cfg.sh_force_rebuild = true;
+    let handle = run_node(cfg).expect("a first start has nothing to rebuild");
     handle.shutdown().unwrap();
 }
 

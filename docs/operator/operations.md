@@ -554,6 +554,9 @@ own indexes.
 A hot-store sidecar `seqsigwit.reloc` records the split. Opening without
 `--datadir-cold` then refuses. Do not leave a cold file in both places.
 
+A first start refuses a `{datadir}/store` that holds files of something else,
+names the first one, and changes none of them.
+
 One cold directory belongs to one datadir. `{datadir-cold}/store/cold.owner`
 records which, and a node started with another datadir's cold directory, or
 with an empty mount point, refuses to start and changes no file in
