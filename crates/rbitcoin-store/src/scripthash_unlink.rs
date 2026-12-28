@@ -14,8 +14,9 @@ use crate::file::{BatchSynced, WriteBatch, FILE_HEADER_LEN};
 use crate::scripthash_dirty::ShMarked;
 use crate::scripthash_layout::ShHeadValue;
 use crate::scripthash_pages::{
-    sh_page_entries_into, sh_page_extent_creates, sh_page_set_extent_creates, SH_PAGE_DELTA_VER,
-    SH_PAGE_EXTENT_VER, SH_PAGE_OFF_VER,
+    sh_page_entries_into, sh_page_extent_creates, sh_page_history_stats,
+    sh_page_set_extent_creates, SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_DELTA_VER,
+    SH_PAGE_EXTENT_VER, SH_PAGE_HISTORY_VER, SH_PAGE_OFF_VER,
 };
 use crate::step_proof::HeadsSynced;
 use rbitcoin_primitives::{le_u16, le_u64, Fk};
@@ -285,6 +286,9 @@ impl ScriptHashTable {
         batch: &mut UnlinkBatch,
     ) -> Result<bool, StoreError> {
         let body = self.body_for(scripthash, super::KeyHome::from(home));
+        if let ShHeadValue::Extent { last_page } = old {
+            self.refuse_history_repack(body, *last_page)?;
+        }
         let mut live = self.collect_entries_from(body, old)?;
         let before = live.len();
         live.retain(|fk| !remove.contains(&fk.0));
@@ -1199,9 +1203,15 @@ pub fn plan_extent_suffix(
         return Ok(SuffixPlan::Absent);
     }
     let last = read_page(body, last_page)?;
-    let Some((base, old_n)) = sh_page_extent(sh_page_as_array(&last)?)? else {
+    let last_arr = sh_page_as_array(&last)?;
+    let Some((base, old_n)) = sh_page_extent(last_arr)? else {
         return Err(StoreError::Corrupt("scripthash extent last page not ver=2"));
     };
+    // A history tail's sums live only in its header. Repacking ver=2 would
+    // drop them, and this pass has no output-value delta to apply.
+    if sh_page_history_stats(last_arr).is_some() {
+        return Err(StoreError::Corrupt(SH_HISTORY_REPACK_NEEDS_DELTA));
+    }
     let creates = sh_page_extent_creates(sh_page_as_array(&last)?);
     let mut off = last_page;
     let mut dropped_pages = Vec::new();
@@ -1371,12 +1381,12 @@ pub fn predecessor(
 }
 
 /// The entries of a page that can sit on a live list: a current page
-/// version (`ver` 1 or 2) whose entries decode. `None` otherwise, as for a
+/// version (`ver` 1, 2, or 3) whose entries decode. `None` otherwise, as for a
 /// freed page: a page-aligned freelist link always puts 0 in `ver`.
 fn live_page_fks(bytes: &[u8; SH_PAGE_SIZE]) -> Option<Vec<Fk>> {
     if !matches!(
         bytes[SH_PAGE_OFF_VER],
-        SH_PAGE_DELTA_VER | SH_PAGE_EXTENT_VER
+        SH_PAGE_DELTA_VER | SH_PAGE_EXTENT_VER | SH_PAGE_HISTORY_VER
     ) {
         return None;
     }
