@@ -1478,19 +1478,6 @@ impl Query {
         slot.scripthash == *scripthash && slot.tip_hash == view.hash
     }
 
-    #[doc(hidden)]
-    pub fn ensure_sh_join_slot(
-        &self,
-        scripthash: &[u8; 32],
-        slot: &mut Option<Arc<ShJoinSlot>>,
-    ) -> Result<(), QueryError> {
-        let Some(view) = self.pin_sh_chain_view()? else {
-            *slot = None;
-            return Ok(());
-        };
-        self.ensure_sh_join_slot_in(scripthash, slot, &view)
-    }
-
     /// Run `read`, and name the block its result is kept under: no block's
     /// hash when the result answers this call only, so the next read joins
     /// again. That is a read before the spend slots of the block are written,
