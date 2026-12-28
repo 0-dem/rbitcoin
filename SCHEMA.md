@@ -878,10 +878,19 @@ compact still merges **heads only** — all ovf keys share
   `spent_txo_count:u32`, `spent_txo_sum:i64`. Its stream starts at 52 (max
   4044 B) and is one fk per transaction, create or spend, with no per-entry
   tag. Bit 63 stays clear. A `ver=3` page is history; `ver=2` stays create-only.
-  Connect and bulk pack still emit `ver=2`. An unlink or an out-of-order
-  create that would repack a `ver=3` tail refuses
+  Connect and bulk pack still emit `ver=2`. An out-of-order create that would
+  repack a `ver=3` tail refuses
   (`scripthash history extent repack needs a stat delta`) instead of writing
-  `ver=2` and dropping the sums. A forward append keeps `ver=3`. This page version does not bump
+  `ver=2` and dropping the sums. A forward append keeps `ver=3` and requires a
+  stat delta (`scripthash history append needs a stat delta`). A suffix unlink
+  with a delta rewrites the tail and keeps `ver=3`. The delta is applied
+  only when every requested fk is in that suffix and the create count is not
+  larger than the suffix (`scripthash history unlink delta does not match the
+  removed rows`, `scripthash history unlink create count exceeds the removed
+  rows`). A hole stops (`scripthash history unlink is not a suffix`). A full
+  drop on the disconnect path stays queued until the tip shrink is durable.
+  `install_history` writes the
+  chain, swings the head, then frees the old body. This page version does not bump
   the store schema: the change that first writes a `ver=3` page bumps it in
   that same change, so an older binary refuses the directory instead of reading
   the history stream at the `ver=1` offset. Last-page chunks

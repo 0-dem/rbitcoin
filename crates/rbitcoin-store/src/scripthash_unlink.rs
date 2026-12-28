@@ -14,8 +14,10 @@ use crate::file::{BatchSynced, WriteBatch, FILE_HEADER_LEN};
 use crate::scripthash_dirty::ShMarked;
 use crate::scripthash_layout::ShHeadValue;
 use crate::scripthash_pages::{
-    sh_page_entries_into, sh_page_extent_creates, sh_page_history_stats,
-    sh_page_set_extent_creates, SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_DELTA_VER,
+    sh_history_apply, sh_page_chunk_ranges_history, sh_page_entries_into, sh_page_extent_creates,
+    sh_page_history_stats, sh_page_pack_history_last_fks, sh_page_set_extent_creates,
+    ShHistoryStats, ShStatDelta, SH_HISTORY_REPACK_NEEDS_DELTA, SH_HISTORY_UNLINK_CREATES,
+    SH_HISTORY_UNLINK_DELTA_MISMATCH, SH_HISTORY_UNLINK_NOT_SUFFIX, SH_PAGE_DELTA_VER,
     SH_PAGE_EXTENT_VER, SH_PAGE_HISTORY_VER, SH_PAGE_OFF_VER,
 };
 use crate::step_proof::HeadsSynced;
@@ -124,7 +126,16 @@ pub enum SuffixPlan {
         old_n: u32,
         creates: u32,
         removed: u64,
+        /// Post-unlink stats. `None` is a create-only tail.
+        history: Option<ShHistoryStats>,
     },
+}
+
+#[doc(hidden)]
+pub struct HistoryAdjust {
+    pub delta: ShStatDelta,
+    /// `None` subtracts one create per row the plan actually removed.
+    pub dropped_creates: Option<u32>,
 }
 
 impl ScriptHashTable {
@@ -149,7 +160,7 @@ impl ScriptHashTable {
         }
         self.dirty_write(|mark| {
             let mut batch = UnlinkBatch::default();
-            let changed = self.unlink_one(mark, scripthash, create_tx_fks, &mut batch)?;
+            let changed = self.unlink_one(mark, scripthash, create_tx_fks, &mut batch, None)?;
             self.finish_unlink_batch(mark, batch)?;
             // The queue was empty on entry, so this publishes only a full drop
             // this call just deferred.
@@ -176,9 +187,118 @@ impl ScriptHashTable {
         self.dirty_write(|mark| {
             let mut batch = UnlinkBatch::default();
             for (scripthash, fks) in &merged {
-                self.unlink_one(mark, scripthash, fks, &mut batch)?;
+                self.unlink_one(mark, scripthash, fks, &mut batch, None)?;
             }
             self.finish_unlink_batch(mark, batch)
+        })
+    }
+
+    /// Unlink creates. A history key applies `delta` and keeps its ver=3 tail.
+    /// A create-only key ignores `delta` and uses the existing unlink.
+    pub fn unlink_creates_batch_delta(
+        &self,
+        groups: &[([u8; 32], Vec<Fk>, ShStatDelta)],
+    ) -> Result<(), StoreError> {
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let mut merged: BTreeMap<[u8; 32], (Vec<Fk>, ShStatDelta)> = BTreeMap::new();
+        for (scripthash, fks, delta) in groups {
+            let entry = merged.entry(*scripthash).or_default();
+            entry.0.extend_from_slice(fks);
+            add_delta(&mut entry.1, delta)?;
+        }
+        self.dirty_write(|mark| {
+            let mut batch = UnlinkBatch::default();
+            for (scripthash, (fks, delta)) in &merged {
+                let adjust = HistoryAdjust {
+                    delta: *delta,
+                    dropped_creates: None,
+                };
+                self.unlink_one(mark, scripthash, fks, &mut batch, Some(&adjust))?;
+            }
+            self.finish_unlink_batch(mark, batch)
+        })
+    }
+
+    fn extent_is_history(&self, body: &TableFile, last_page: u64) -> Result<bool, StoreError> {
+        let mut page = [0u8; SH_PAGE_SIZE];
+        body.read_at(last_page, &mut page)?;
+        Ok(sh_page_history_stats(sh_page_as_array(&page)?).is_some())
+    }
+
+    fn unlink_history_extent(
+        &self,
+        mark: &ShMarked<'_>,
+        scripthash: &[u8; 32],
+        home: LocatedHome,
+        val: &ShHeadValue,
+        remove: &BTreeSet<u64>,
+        adjust: &HistoryAdjust,
+    ) -> Result<bool, StoreError> {
+        let ShHeadValue::Extent { last_page } = val else {
+            return Err(StoreError::Corrupt(
+                "scripthash history unlink on a key with no extent",
+            ));
+        };
+        let body = self.body_for(scripthash, super::KeyHome::from(home));
+        // A full drop stays queued. Disconnect publishes it after the tip shrink.
+        match plan_history_suffix(body, *last_page, remove, Some(adjust))? {
+            SuffixPlan::Absent => Ok(false),
+            SuffixPlan::NotSuffix => Err(StoreError::Corrupt(SH_HISTORY_UNLINK_NOT_SUFFIX)),
+            plan => self.apply_suffix_plan(mark, scripthash, home, val, plan),
+        }
+    }
+
+    /// Remove a suffix of a history key and apply `delta` to its output totals.
+    /// `dropped_creates` of the removed rows are creates. A hole in the tail
+    /// stops instead of rewriting the chain.
+    pub fn unlink_history(
+        &self,
+        scripthash: &[u8; 32],
+        remove_fks: &[Fk],
+        dropped_creates: u32,
+        delta: &ShStatDelta,
+    ) -> Result<bool, StoreError> {
+        let mut remove = BTreeSet::new();
+        for fk in remove_fks {
+            if !fk.is_null() {
+                remove.insert(fk.0);
+            }
+        }
+        if remove.is_empty() {
+            return Ok(false);
+        }
+        let adjust = HistoryAdjust {
+            delta: *delta,
+            dropped_creates: Some(dropped_creates),
+        };
+        self.dirty_write(|mark| {
+            let Some((val, home)) = self.locate_head(scripthash)? else {
+                return Ok(false);
+            };
+            // An emptied main or sealed slot is still located. A repeat
+            // unlink is a no-op. An error here would hold the dirty mark.
+            if val.is_empty() {
+                return Ok(false);
+            }
+            let ShHeadValue::Extent { last_page } = val else {
+                return Err(StoreError::Corrupt(
+                    "scripthash history unlink on a key with no extent",
+                ));
+            };
+            let body = self.body_for(scripthash, super::KeyHome::from(home));
+            match plan_history_suffix(body, last_page, &remove, Some(&adjust))? {
+                SuffixPlan::Absent => Ok(false),
+                SuffixPlan::NotSuffix => Err(StoreError::Corrupt(SH_HISTORY_UNLINK_NOT_SUFFIX)),
+                // No tip shrink follows this call, so the empty head publishes now.
+                SuffixPlan::DropAll { removed } => {
+                    self.defer_full_unlink(scripthash, home, val, removed);
+                    self.commit_deferred_for(scripthash)?;
+                    Ok(removed > 0)
+                }
+                plan => self.apply_suffix_plan(mark, scripthash, home, &val, plan),
+            }
         })
     }
 
@@ -189,6 +309,7 @@ impl ScriptHashTable {
         scripthash: &[u8; 32],
         create_tx_fks: &[Fk],
         batch: &mut UnlinkBatch,
+        adjust: Option<&HistoryAdjust>,
     ) -> Result<bool, StoreError> {
         let mut remove = BTreeSet::new();
         for fk in create_tx_fks {
@@ -209,6 +330,12 @@ impl ScriptHashTable {
             return self.unlink_by_rewrite(scripthash, home, &val, &remove, batch);
         };
         let body = self.body_for(scripthash, super::KeyHome::from(home));
+        if self.extent_is_history(body, last_page)? {
+            let Some(adjust) = adjust else {
+                return Err(StoreError::Corrupt(SH_HISTORY_REPACK_NEEDS_DELTA));
+            };
+            return self.unlink_history_extent(mark, scripthash, home, &val, &remove, adjust);
+        }
         match plan_extent_suffix(body, last_page, &remove)? {
             SuffixPlan::Absent => Ok(false),
             SuffixPlan::NotSuffix => self.unlink_by_rewrite(scripthash, home, &val, &remove, batch),
@@ -627,7 +754,9 @@ impl ScriptHashTable {
     }
 
     /// Publish empty heads for `scripthash` only. Jobs for other keys stay queued.
-    #[cfg(debug_assertions)]
+    ///
+    /// `unlink_history` calls this. Disconnect does not: a full drop stays
+    /// queued until the tip shrink is durable.
     fn commit_deferred_for(&self, scripthash: &[u8; 32]) -> Result<(), StoreError> {
         let mine = {
             let mut q = self.pending_empty.lock().unwrap();
@@ -765,6 +894,7 @@ impl ScriptHashTable {
                 old_n,
                 creates,
                 removed,
+                history,
             } => {
                 let body = self.body_for(scripthash, super::KeyHome::from(home));
                 let alloc_mu = self.alloc_for(scripthash, super::KeyHome::from(home));
@@ -774,12 +904,17 @@ impl ScriptHashTable {
                     _ => boundary,
                 };
                 let extent_n = new_extent_n(base, old_n, boundary);
-                let creates = new_creates(creates, removed);
+                let creates = if history.is_some() {
+                    creates
+                } else {
+                    new_creates(creates, removed)
+                };
                 let pack = BoundaryPack {
                     base,
                     extent_n,
                     boundary,
                     creates,
+                    history,
                 };
                 let mut gaps = Vec::new();
                 let prepared = prepare_boundary(self, body, &mut alloc, &pack, &keep, &mut gaps)?;
@@ -1097,6 +1232,7 @@ pub struct BoundaryPack {
     pub extent_n: u32,
     pub boundary: u64,
     pub creates: u32,
+    pub history: Option<ShHistoryStats>,
 }
 
 #[doc(hidden)]
@@ -1118,9 +1254,47 @@ pub struct TailWrite<'a> {
 /// not an interior-link break.
 fn retired_head_page(pack: &BoundaryPack) -> Result<[u8; SH_PAGE_SIZE], StoreError> {
     let mut page = [0u8; SH_PAGE_SIZE];
-    sh_page_pack_extent_last_fks(&mut page, &[], pack.base, pack.extent_n, 0)?;
+    if let Some(stats) = &pack.history {
+        sh_page_pack_history_last_fks(&mut page, &[], pack.base, pack.extent_n, 0, stats)?;
+    } else {
+        sh_page_pack_extent_last_fks(&mut page, &[], pack.base, pack.extent_n, 0)?;
+    }
     sh_page_set_extent_creates(&mut page, pack.creates);
     Ok(page)
+}
+
+fn add_delta(into: &mut ShStatDelta, delta: &ShStatDelta) -> Result<(), StoreError> {
+    into.funded_txo_count = into
+        .funded_txo_count
+        .checked_add(delta.funded_txo_count)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    into.funded_txo_sum = into
+        .funded_txo_sum
+        .checked_add(delta.funded_txo_sum)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    into.spent_txo_count = into
+        .spent_txo_count
+        .checked_add(delta.spent_txo_count)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    into.spent_txo_sum = into
+        .spent_txo_sum
+        .checked_add(delta.spent_txo_sum)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    Ok(())
+}
+
+fn pack_suffix_last(
+    page: &mut [u8; SH_PAGE_SIZE],
+    keep: &[u64],
+    pack: &BoundaryPack,
+) -> Result<(), StoreError> {
+    if let Some(stats) = &pack.history {
+        sh_page_pack_history_last_fks(page, keep, pack.base, pack.extent_n, 0, stats)?;
+    } else {
+        sh_page_pack_extent_last_fks(page, keep, pack.base, pack.extent_n, 0)?;
+    }
+    sh_page_set_extent_creates(page, pack.creates);
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -1136,7 +1310,10 @@ pub fn prepare_boundary(
         return Err(StoreError::Corrupt("scripthash suffix keep is empty"));
     }
     let fks: Vec<Fk> = keep.iter().copied().map(Fk).collect();
-    let chunks = sh_page_chunk_ranges(&fks)?;
+    let chunks = match &pack.history {
+        Some(_) => sh_page_chunk_ranges_history(&fks)?,
+        None => sh_page_chunk_ranges(&fks)?,
+    };
     if chunks.len() > 2 {
         return Err(StoreError::Corrupt(
             "scripthash suffix keep exceeds two pages",
@@ -1144,8 +1321,7 @@ pub fn prepare_boundary(
     }
     if chunks.len() == 1 {
         let mut page = [0u8; SH_PAGE_SIZE];
-        sh_page_pack_extent_last_fks(&mut page, keep, pack.base, pack.extent_n, 0)?;
-        sh_page_set_extent_creates(&mut page, pack.creates);
+        pack_suffix_last(&mut page, keep, pack)?;
         return Ok(PreparedTail {
             at: pack.boundary,
             bytes: page,
@@ -1157,8 +1333,7 @@ pub fn prepare_boundary(
     let (s1, e1) = chunks[1];
     let tail_off = table.alloc_page(body, alloc, gaps)?;
     let mut tail = [0u8; SH_PAGE_SIZE];
-    sh_page_pack_extent_last_fks(&mut tail, &keep[s1..e1], pack.base, pack.extent_n, 0)?;
-    sh_page_set_extent_creates(&mut tail, pack.creates);
+    pack_suffix_last(&mut tail, &keep[s1..e1], pack)?;
     let mut mid = [0u8; SH_PAGE_SIZE];
     sh_page_pack_fks(&mut mid, &keep[s0..e0], tail_off)?;
     Ok(PreparedTail {
@@ -1199,6 +1374,65 @@ pub fn plan_extent_suffix(
     last_page: u64,
     remove: &BTreeSet<u64>,
 ) -> Result<SuffixPlan, StoreError> {
+    plan_history_suffix(body, last_page, remove, None)
+}
+
+pub(super) fn plan_history_suffix(
+    body: &TableFile,
+    last_page: u64,
+    remove: &BTreeSet<u64>,
+    adjust: Option<&HistoryAdjust>,
+) -> Result<SuffixPlan, StoreError> {
+    let mut plan = plan_extent_suffix_inner(body, last_page, remove, adjust.is_some())?;
+    let Some(adjust) = adjust else {
+        return Ok(plan);
+    };
+    let SuffixPlan::Rewrite {
+        creates,
+        removed,
+        history,
+        ..
+    } = &mut plan
+    else {
+        return Ok(plan);
+    };
+    let old = (*history).ok_or(StoreError::Corrupt(
+        "scripthash history unlink on a create-only extent",
+    ))?;
+    let removed_n = u32::try_from(*removed)
+        .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+    let drop_creates = adjust.dropped_creates.unwrap_or(removed_n);
+    if drop_creates > removed_n {
+        return Err(StoreError::Corrupt(SH_HISTORY_UNLINK_CREATES));
+    }
+    // The delta is one total for the whole request. A partial tail match
+    // would apply sums for rows that stay on the key.
+    if *removed != remove.len() as u64 {
+        return Err(StoreError::Corrupt(SH_HISTORY_UNLINK_DELTA_MISMATCH));
+    }
+    let mut next = sh_history_apply(&old, &adjust.delta)?;
+    next.tx_count = old
+        .tx_count
+        .checked_sub(removed_n)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    *creates = creates
+        .checked_sub(drop_creates)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    if u64::from(*creates) > u64::from(next.tx_count) {
+        return Err(StoreError::Corrupt(
+            "scripthash history create count exceeds the row list",
+        ));
+    }
+    *history = Some(next);
+    Ok(plan)
+}
+
+fn plan_extent_suffix_inner(
+    body: &TableFile,
+    last_page: u64,
+    remove: &BTreeSet<u64>,
+    keep_history: bool,
+) -> Result<SuffixPlan, StoreError> {
     if remove.is_empty() {
         return Ok(SuffixPlan::Absent);
     }
@@ -1209,8 +1443,15 @@ pub fn plan_extent_suffix(
     };
     // A history tail's sums live only in its header. Repacking ver=2 would
     // drop them, and this pass has no output-value delta to apply.
-    if sh_page_history_stats(last_arr).is_some() {
-        return Err(StoreError::Corrupt(SH_HISTORY_REPACK_NEEDS_DELTA));
+    let old_stats = sh_page_history_stats(last_arr);
+    match (old_stats, keep_history) {
+        (Some(_), false) => return Err(StoreError::Corrupt(SH_HISTORY_REPACK_NEEDS_DELTA)),
+        (None, true) => {
+            return Err(StoreError::Corrupt(
+                "scripthash history unlink on a create-only extent",
+            ));
+        }
+        _ => {}
     }
     let creates = sh_page_extent_creates(sh_page_as_array(&last)?);
     let mut off = last_page;
@@ -1268,6 +1509,7 @@ pub fn plan_extent_suffix(
                 old_n,
                 creates,
                 removed: found.len() as u64,
+                history: old_stats,
             });
         }
         dropped_pages.push(off);
@@ -1275,12 +1517,15 @@ pub fn plan_extent_suffix(
         if !more_below {
             return finish_dropped_page(
                 body,
-                base,
-                old_n,
-                creates,
-                off,
-                dropped_pages,
-                found.len() as u64,
+                DroppedTail {
+                    base,
+                    old_n,
+                    creates,
+                    off,
+                    dropped_pages,
+                    removed: found.len() as u64,
+                    history: old_stats,
+                },
             );
         }
         let Some(pred) = predecessor(body, base, old_n, off)? else {
@@ -1298,15 +1543,27 @@ pub fn plan_extent_suffix(
 }
 
 #[doc(hidden)]
-pub fn finish_dropped_page(
-    body: &TableFile,
-    base: u64,
-    old_n: u32,
-    creates: u32,
-    off: u64,
-    dropped_pages: Vec<u64>,
-    removed: u64,
-) -> Result<SuffixPlan, StoreError> {
+pub struct DroppedTail {
+    pub base: u64,
+    pub old_n: u32,
+    pub creates: u32,
+    pub off: u64,
+    pub dropped_pages: Vec<u64>,
+    pub removed: u64,
+    pub history: Option<ShHistoryStats>,
+}
+
+#[doc(hidden)]
+pub fn finish_dropped_page(body: &TableFile, tail: DroppedTail) -> Result<SuffixPlan, StoreError> {
+    let DroppedTail {
+        base,
+        old_n,
+        creates,
+        off,
+        dropped_pages,
+        removed,
+        history,
+    } = tail;
     let Some(pred) = predecessor(body, base, old_n, off)? else {
         return Ok(SuffixPlan::DropAll { removed });
     };
@@ -1325,6 +1582,7 @@ pub fn finish_dropped_page(
         old_n,
         creates,
         removed,
+        history,
     })
 }
 

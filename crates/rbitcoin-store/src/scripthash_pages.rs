@@ -74,6 +74,16 @@ pub const SH_PAGE_HISTORY_VER: u8 = 3;
 /// sums to write back, so connect and unlink both stop.
 pub const SH_HISTORY_REPACK_NEEDS_DELTA: &str =
     "scripthash history extent repack needs a stat delta";
+/// A forward append onto a ver=3 tail has no sums to add.
+pub const SH_HISTORY_APPEND_NEEDS_DELTA: &str = "scripthash history append needs a stat delta";
+/// The removed rows are not a suffix, so a tail rewrite would drop a middle row.
+pub const SH_HISTORY_UNLINK_NOT_SUFFIX: &str = "scripthash history unlink is not a suffix";
+/// The caller's output delta names rows the suffix plan did not remove.
+pub const SH_HISTORY_UNLINK_DELTA_MISMATCH: &str =
+    "scripthash history unlink delta does not match the removed rows";
+/// `dropped_creates` is larger than the suffix the plan removed.
+pub const SH_HISTORY_UNLINK_CREATES: &str =
+    "scripthash history unlink create count exceeds the removed rows";
 /// `ver=3` header: the 24 B extent prefix plus 28 B of chain stats.
 pub const SH_PAGE_HISTORY_HEADER_LEN: usize = 52;
 /// `tx_count` (u32 LE). One per history row, not per output.
@@ -101,6 +111,42 @@ pub struct ShHistoryStats {
     pub funded_txo_sum: i64,
     pub spent_txo_count: u32,
     pub spent_txo_sum: i64,
+}
+
+/// Signed change to the four output totals. Row count moves with the fk list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShStatDelta {
+    pub funded_txo_count: i64,
+    pub funded_txo_sum: i64,
+    pub spent_txo_count: i64,
+    pub spent_txo_sum: i64,
+}
+
+fn add_count(cur: u32, delta: i64) -> Result<u32, StoreError> {
+    let next = i64::from(cur)
+        .checked_add(delta)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+    u32::try_from(next).map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))
+}
+
+/// Apply `delta` to the four output totals. `tx_count` stays put.
+pub fn sh_history_apply(
+    stats: &ShHistoryStats,
+    delta: &ShStatDelta,
+) -> Result<ShHistoryStats, StoreError> {
+    Ok(ShHistoryStats {
+        tx_count: stats.tx_count,
+        funded_txo_count: add_count(stats.funded_txo_count, delta.funded_txo_count)?,
+        funded_txo_sum: stats
+            .funded_txo_sum
+            .checked_add(delta.funded_txo_sum)
+            .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?,
+        spent_txo_count: add_count(stats.spent_txo_count, delta.spent_txo_count)?,
+        spent_txo_sum: stats
+            .spent_txo_sum
+            .checked_add(delta.spent_txo_sum)
+            .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?,
+    })
 }
 
 #[doc(hidden)]
@@ -441,6 +487,21 @@ pub fn sh_page_add_stats(
             .checked_add(delta.spent_txo_sum)
             .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?,
     };
+    sh_page_write_history_stats(page, &next);
+    Ok(())
+}
+
+/// Apply a signed output-total delta. On overflow the page is unchanged.
+pub fn sh_page_apply_delta(
+    page: &mut [u8; SH_PAGE_SIZE],
+    delta: &ShStatDelta,
+) -> Result<(), StoreError> {
+    let Some(stats) = sh_page_history_stats(page) else {
+        return Err(StoreError::Corrupt(
+            "scripthash history stats on a non-history page",
+        ));
+    };
+    let next = sh_history_apply(&stats, delta)?;
     sh_page_write_history_stats(page, &next);
     Ok(())
 }

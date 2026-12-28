@@ -1865,18 +1865,34 @@ impl Query {
         height: Height,
         tx_fks: &[Fk],
     ) -> Result<crate::sh_degraded::ShFreeze<'_>, QueryError> {
-        let mut by_sh: HashMap<[u8; 32], Vec<Fk>> = HashMap::new();
+        let mut by_sh: HashMap<[u8; 32], (Vec<Fk>, i64, i64)> = HashMap::new();
         for &tx_fk in tx_fks {
             let outputs = self.tx_output_run_class_a(tx_fk)?;
             for o in &outputs {
-                by_sh.entry(script_hash(&o.script)).or_default().push(tx_fk);
+                let acc = by_sh.entry(script_hash(&o.script)).or_default();
+                acc.0.push(tx_fk);
+                acc.1 -= 1;
+                let value = i64::try_from(o.value)
+                    .map_err(|_| StoreError::Corrupt("output value too large"))?;
+                acc.2 = acc
+                    .2
+                    .checked_sub(value)
+                    .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
             }
         }
-        let mut groups: Vec<([u8; 32], Vec<Fk>)> = Vec::with_capacity(by_sh.len());
-        for (sh, mut fks) in by_sh {
+        let mut groups = Vec::with_capacity(by_sh.len());
+        for (sh, (mut fks, funded_count, funded_sum)) in by_sh {
             fks.sort_by_key(|fk| fk.0);
             fks.dedup();
-            groups.push((sh, fks));
+            groups.push((
+                sh,
+                fks,
+                rbitcoin_store::scripthash_pages::ShStatDelta {
+                    funded_txo_count: funded_count,
+                    funded_txo_sum: funded_sum,
+                    ..rbitcoin_store::scripthash_pages::ShStatDelta::default()
+                },
+            ));
         }
         let freeze = self.freeze_sh_readers();
         self.apply_sh_unlink_batch(height, &groups, &freeze);
@@ -1886,10 +1902,14 @@ impl Query {
     fn apply_sh_unlink_batch(
         &self,
         height: Height,
-        groups: &[([u8; 32], Vec<Fk>)],
+        groups: &[(
+            [u8; 32],
+            Vec<Fk>,
+            rbitcoin_store::scripthash_pages::ShStatDelta,
+        )],
         _freeze: &crate::sh_degraded::ShFreeze<'_>,
     ) {
-        if let Err(e) = self.store.scripthash.unlink_creates_batch(groups) {
+        if let Err(e) = self.store.scripthash.unlink_creates_batch_delta(groups) {
             self.mark_sh_degraded(&format!("disconnect h={} unlink: {e}", height.0));
         }
     }
