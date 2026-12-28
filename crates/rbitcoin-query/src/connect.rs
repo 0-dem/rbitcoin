@@ -1707,36 +1707,69 @@ impl Query {
     }
 
     fn flush_history_block(&self, sh: &[u8; 32], row: &HistoryBlock) -> Result<(), QueryError> {
-        let max = self
-            .store
-            .scripthash
-            .last_create_fk(sh)?
-            .map(|fk| fk.0)
-            .unwrap_or(0);
-        let fks: Vec<Fk> = row
-            .rows
-            .iter()
-            .filter(|(fk, _)| **fk > max)
-            .map(|(fk, _)| Fk(*fk))
-            .collect();
-        if fks.is_empty() {
+        if row.rows.is_empty() {
             return Ok(());
         }
-        if fks.len() != row.rows.len() {
+        // Replay of a block already on the list is a no-op. A new block whose
+        // fks sit below the tail is merged. Archive order is not chain order,
+        // so those fks are not a forward suffix and must not be dropped.
+        let have = self.store.scripthash.create_fks(sh)?;
+        let mut fresh: Vec<(u64, bool)> = Vec::new();
+        for (fk, pays) in &row.rows {
+            if have.binary_search_by_key(fk, |row| row.0).is_err() {
+                fresh.push((*fk, *pays));
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        if fresh.len() != row.rows.len() {
             return Err(StoreError::Corrupt(
                 "scripthash history block is not a forward suffix",
             ));
         }
-        let new_creates = row.rows.iter().filter(|(_, pays)| **pays).count() as u32;
+        let max = have.last().map(|fk| fk.0).unwrap_or(0);
+        let fks: Vec<Fk> = fresh.iter().map(|(fk, _)| Fk(*fk)).collect();
+        let new_creates = fresh.iter().filter(|(_, pays)| *pays).count() as u32;
         let delta = rbitcoin_store::scripthash_pages::ShStatDelta {
             funded_txo_count: row.funded_n,
             funded_txo_sum: row.funded_sum,
             spent_txo_count: row.spent_n,
             spent_txo_sum: row.spent_sum,
         };
-        self.store
+        if fks.iter().all(|fk| fk.0 > max) {
+            self.store
+                .scripthash
+                .append_history(sh, &fks, new_creates, &delta)?;
+            return Ok(());
+        }
+        let mut merged = have;
+        for fk in &fks {
+            let at = merged
+                .binary_search_by_key(&fk.0, |row| row.0)
+                .expect_err("fresh fk is absent");
+            merged.insert(at, *fk);
+        }
+        let stored = self
+            .store
             .scripthash
-            .append_history(sh, &fks, new_creates, &delta)?;
+            .history_stats(sh)?
+            .ok_or(StoreError::Corrupt("invariant: SH history header missing"))?;
+        let mut stats = rbitcoin_store::scripthash_pages::sh_history_apply(&stored, &delta)?;
+        stats.tx_count = u32::try_from(merged.len())
+            .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+        let creates = self
+            .store
+            .scripthash
+            .create_count(sh)?
+            .saturating_add(new_creates);
+        let freeze = self.freeze_sh_readers();
+        let wrote = self
+            .store
+            .scripthash
+            .install_history(sh, &merged, creates, &stats);
+        freeze.release();
+        wrote?;
         Ok(())
     }
 
@@ -2138,6 +2171,15 @@ impl Query {
             for o in &outputs {
                 let sh = script_hash(&o.script);
                 let is_hist = self.history_key(&mut is_history, &sh)?;
+                // ver=3 with maintenance off is the crash window. A create-only
+                // unlink would rewrite that page's totals. Refuse it the same
+                // way connect refuses the plain append. Rows stay put.
+                if is_hist && !history {
+                    self.mark_sh_degraded(
+                        rbitcoin_store::scripthash_pages::SH_HISTORY_APPEND_NEEDS_DELTA,
+                    );
+                    continue;
+                }
                 // A history key never stored an unspendable or skipped script,
                 // so disconnect must not subtract one.
                 if is_hist
@@ -2189,6 +2231,30 @@ impl Query {
                         .spent_sum
                         .checked_sub(value)
                         .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+                }
+            }
+        } else {
+            // Spend-only rows are not in the create records. A partial unlink
+            // is not run; seeing one history key is enough to refuse.
+            for &tx_fk in tx_fks {
+                let (_meta, prevs) = self.store.get_tx_meta_and_prevouts(tx_fk)?;
+                for (create_fk, vout) in prevs {
+                    if create_fk.is_null() {
+                        continue;
+                    }
+                    let parent = self.tx_output_run_class_a(create_fk)?;
+                    let Some(out) = parent.get(vout as usize) else {
+                        return Err(StoreError::Corrupt("scripthash history spend vout"));
+                    };
+                    if !crate::scripthash::history_script_pays_script(&out.script) {
+                        continue;
+                    }
+                    let sh = script_hash(&out.script);
+                    if self.history_key(&mut is_history, &sh)? {
+                        self.mark_sh_degraded(
+                            rbitcoin_store::scripthash_pages::SH_HISTORY_APPEND_NEEDS_DELTA,
+                        );
+                    }
                 }
             }
         }

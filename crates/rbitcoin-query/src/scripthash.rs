@@ -3059,6 +3059,17 @@ impl Query {
                 .history_stats_of(scripthash)?
                 .ok_or(StoreError::Corrupt("invariant: SH history header missing"))?;
             let (rows, delta) = self.history_gap(scripthash, view.height.0)?;
+            // A lagging watermark replays blocks already on the page. A row
+            // at or below the tail is either that replay or an out-of-order
+            // fk. Either way the header-plus-gap sum is wrong, so recompute.
+            let newest = self
+                .sh_last_create_fk(scripthash)?
+                .map(|fk| fk.0)
+                .unwrap_or(0);
+            if rows.iter().any(|fk| fk.0 <= newest) {
+                let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
+                return self.history_stats_from_rows(scripthash, view);
+            }
             let mut stats = rbitcoin_store::scripthash_pages::sh_history_apply(&stored, &delta)?;
             let added = u32::try_from(rows.len())
                 .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
@@ -3252,7 +3263,12 @@ impl Query {
             cache: &mut cache,
         };
         let durable_max = span.newest_fk().map(|fk| fk.0).unwrap_or(0);
-        let pending: Vec<Fk> = gap.into_iter().filter(|fk| fk.0 > durable_max).collect();
+        // Pending rows at or below the tail are not a suffix. The full list
+        // merges them. A pure higher suffix still seeks.
+        if gap.iter().any(|fk| fk.0 <= durable_max) {
+            return Ok(None);
+        }
+        let pending = gap;
         let (mut fks, cursor_missing) = if pending.is_empty() {
             self.seek_span_fks(&mut walk, filter, cursor, limit)?
         } else {

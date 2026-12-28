@@ -3380,7 +3380,14 @@ fn replaces_incomplete_first_creation(err: &StoreError) -> bool {
 /// empty witness locator is what an older binary truncates.
 #[doc(hidden)]
 pub fn write_meta(dir: &Path) -> Result<(), StoreError> {
-    write_meta_at(dir, SCHEMA_VERSION)
+    // SCHEMA_SH_HISTORY sits above SCHEMA_VERSION. A witness cut or a
+    // schema rewrite must not put a history datadir back at 31: an older
+    // binary would then open ver=3 pages as create-only streams.
+    let version = match check_meta(dir) {
+        Ok(ver) if ver > SCHEMA_VERSION => ver,
+        _ => SCHEMA_VERSION,
+    };
+    write_meta_at(dir, version)
 }
 
 /// [`write_meta`] at `version`.

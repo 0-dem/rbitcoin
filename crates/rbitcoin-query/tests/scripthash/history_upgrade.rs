@@ -243,6 +243,8 @@ fn assert_promoted(q: &rbitcoin_query::Query, built: &Built, extra: &[Fk]) {
     assert_eq!(chain.funded_txo_sum, stats.funded_txo_sum);
     assert_eq!(chain.spent_txo_sum, stats.spent_txo_sum);
     assert_eq!(meta_ver(q), 32, "the first ver=3 page advances the schema");
+    rbitcoin_store::store::write_meta(q.store.path()).expect("rewrite meta");
+    assert_eq!(meta_ver(q), 32, "a schema rewrite keeps the history meta");
     for sh in [&built.sh_b, &built.sh_d, &built.sh_f, &built.sh_skip] {
         assert!(
             q.store.scripthash.history_stats(sh).unwrap().is_none(),
@@ -406,6 +408,49 @@ fn history_upgrade_publishes_when_no_candidate_is_installed() {
         "256 history rows stay create-only"
     );
     assert!(q.store.scripthash.history_stats(&sh_h).unwrap().is_some());
+}
+
+/// Disconnect in the same window must not rewrite the history page either.
+#[test]
+fn history_page_without_the_schema_refuses_the_disconnect() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-crash-unlink");
+    let _keep = dir;
+    let built = connect_floor(&q);
+    let fks: Vec<Fk> = built.payer_txids.iter().map(|id| fk_of(&q, id)).collect();
+    let n = fks.len() as u32;
+    let coin = i64::try_from(COIN).unwrap();
+    q.store
+        .scripthash
+        .install_history(
+            &built.sh_a,
+            &fks,
+            n,
+            &rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: n,
+                funded_txo_sum: coin * i64::from(n),
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+        )
+        .expect("history page without a schema publish");
+    q.store.scripthash.forget_history_live();
+    q.disconnect_tip().expect("tip disconnects");
+    let reason = q.sh_degraded_reason().unwrap_or_default();
+    let needle = rbitcoin_store::scripthash_pages::SH_HISTORY_APPEND_NEEDS_DELTA;
+    assert!(
+        reason.contains(needle),
+        "disconnect refuses the history key: {reason}"
+    );
+    let stats = q
+        .store
+        .scripthash
+        .history_stats(&built.sh_a)
+        .unwrap()
+        .expect("the history page is unchanged");
+    assert_eq!(stats.tx_count, n);
+    assert_eq!(stats.funded_txo_count, n);
+    assert_eq!(stats.spent_txo_count, 0);
 }
 
 /// A new process with a ver=3 page and meta still 31 refuses the next block
