@@ -581,6 +581,111 @@ fn history_upgrade_leaves_a_queued_spender() {
     assert_eq!(applied.spent_txo_sum, coin);
 }
 
+/// A block archived before the block it follows has lower fks. Promotion
+/// of the later-archived parent, then connect of the early block, still
+/// keeps that block on the list.
+#[test]
+fn history_upgrade_merges_a_lower_fk_than_the_tail() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-low-fk");
+    let _keep = dir;
+    let script_a = vec![0x51];
+    let script_f = vec![0x53];
+    let payers = SH_MEGAKEY_MIN_FKS;
+    let header0 = header_at(0, Fk::NULL, None);
+    let genesis = tx_at(
+        0,
+        0xcb,
+        vec![coinbase_in(0)],
+        vec![OutputRecord::unspent(COIN, script_a.clone())],
+    );
+    q.set_genesis_coinbase_txid(genesis.tx.txid);
+    let prev0 = q
+        .connect_block(Height(0), &header0, &[genesis])
+        .expect("genesis");
+    let header1 = header_at(1, prev0, Some(header0.hash));
+    let h1 = q
+        .commit_class_a_only(&header1, &[])
+        .expect("height 1 header");
+    let early = tx_at(
+        7,
+        0xce,
+        vec![coinbase_in(2)],
+        vec![OutputRecord::unspent(COIN, script_a.clone())],
+    );
+    let header2 = header_at(2, h1, Some(header1.hash));
+    let h2 = q
+        .commit_class_a_only(&header2, &[early])
+        .expect("early block archives");
+    let body = q
+        .store
+        .header_txs
+        .get_list(h2)
+        .unwrap()
+        .expect("early body");
+    let early_fk = *body.first().expect("the coinbase is archived");
+
+    let mut fund_outs = Vec::with_capacity(payers as usize);
+    for _ in 0..payers {
+        fund_outs.push(OutputRecord::unspent(COIN, script_f.clone()));
+    }
+    let fund = tx_at(0, 0xcc, vec![coinbase_in(1)], fund_outs);
+    let fund_txid = fund.tx.txid;
+    let mut txs = vec![fund];
+    for i in 1..=payers {
+        txs.push(tx_at(
+            i,
+            0xcc,
+            vec![InputRecord {
+                prev_txid: fund_txid,
+                parent: rbitcoin_store::InputParent::Prevout {
+                    create_fk: Fk(1),
+                    vout: i - 1,
+                },
+                sequence: u32::MAX,
+                script_sig: vec![i as u8],
+                witness: vec![],
+            }],
+            vec![OutputRecord::unspent(COIN, script_a.clone())],
+        ));
+    }
+    q.connect_block(Height(1), &header1, &txs)
+        .expect("parent block connects");
+    let sh_a = script_hash(&script_a);
+    q.index_sh_spends()
+        .expect("promotion before the early block");
+    let before = q
+        .store
+        .scripthash
+        .history_stats(&sh_a)
+        .unwrap()
+        .expect("ver=3");
+    assert_eq!(before.tx_count, payers);
+    assert!(q
+        .store
+        .scripthash
+        .create_fks(&sh_a)
+        .unwrap()
+        .iter()
+        .all(|fk| fk.0 > early_fk.0));
+    q.confirm_block(Height(2), &header2.hash)
+        .expect("early block confirms");
+    q.apply_sh_pending().expect("early block applies");
+    assert!(!q.sh_degraded(), "the lower fk merges");
+    let list = q.store.scripthash.create_fks(&sh_a).unwrap();
+    assert!(
+        list.contains(&early_fk),
+        "the early block stays on the list"
+    );
+    let after = q
+        .store
+        .scripthash
+        .history_stats(&sh_a)
+        .unwrap()
+        .expect("header after the merge");
+    assert_eq!(after.tx_count, payers + 1);
+    assert_eq!(after.funded_txo_count, payers + 1);
+}
+
 /// A suffix scan records a spend of an output created in the prefix.
 #[test]
 fn history_upgrade_suffix_scan_keeps_an_earlier_spend() {
