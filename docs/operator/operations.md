@@ -121,7 +121,7 @@ Clean smoke:
 | `--wallet-trusted-proxy ADDR` | `wallet_trusted_proxy=` | repeatable. IP address of a reverse proxy exempt from both wallet listeners' per-source cap (Electrum and Esplora). Loopback is already exempt. |
 | `--esplora-min-drain-rate BYTES` | `esplora_min_drain_rate=` | **16384** — minimum average rate an Esplora response write must sustain, in bytes per second (>= 1). A write may stall for the request timeout. Its total stalled time must stay under that timeout plus bytes-written/rate, so a client that accepts a little before each no-progress deadline is still closed. Lower it for slow clients on large histories. Raise it on a busy public listener. |
 | `--esplora-block-template` | `esplora_block_template=` | **off** — `GET /block-template` is 404; on = GBT JSON (same as RPC template mode) |
-| `--rpc` | `rpc=` | **off** — unix JSON-RPC `{datadir}/rpc.sock` (mode 0600) |
+| `--rpc` | `rpc=` | **off** — unix JSON-RPC `{datadir}/rpc.sock` (mode 0600). `rpc=0` also turns off an `rpc_listen=` or `rpc_socket=` in the same file |
 | `--rpc-listen [ADDR]` | `rpc_listen=` | disabled — implies `--rpc`; omit ADDR → `127.0.0.1` and Core-matching RPC port |
 | `--rest` | `rest=` | **off** — unauthenticated `/rest/` on the RPC listener. Own queue. Needs `--rpc` or `--rpc-listen` |
 | `--rpc-token-file PATH` | `rpc_token_file=` | `{datadir}/rpc.token` (CSPRNG hex; TCP Bearer). Created mode 0600. An existing file must stay owner-only on Unix. Delete a wider file and start again. A new token is minted only when the file is gone or zero-length. chmod 0600 keeps a secret that may already have been readable. Windows has no mode bits |

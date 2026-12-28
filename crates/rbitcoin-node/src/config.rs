@@ -1585,6 +1585,7 @@ impl NodeConfig {
             NodeError::Config(format!("read conf {}: {source}", path.display()))
         })?;
         self.conf_path = Some(path.to_path_buf());
+        let mut rpc_off = false;
         for (lineno, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -1642,6 +1643,13 @@ impl NodeConfig {
                     )));
                 }
             }
+            if key.eq_ignore_ascii_case("rpc") {
+                rpc_off = !self.rpc.socket;
+            }
+        }
+        if rpc_off {
+            // Also closes a listener the file sets below `rpc=0`.
+            self.apply_kv("rpc", "0")?;
         }
         Ok(())
     }
@@ -2030,7 +2038,13 @@ impl NodeConfig {
                     })?
                     .into();
             }
-            "rpc" => self.rpc.socket = conf_bool("rpc", val)?,
+            "rpc" => {
+                self.rpc.socket = conf_bool("rpc", val)?;
+                if !self.rpc.socket {
+                    self.rpc.listen = None;
+                    self.rpc.listen_default = false;
+                }
+            }
             "rpc_listen" => {
                 self.rpc.socket = true;
                 self.rpc.listen_default = val.is_empty();
