@@ -544,6 +544,54 @@ fn check_history_rows(fks: &[Fk], stats: &ShHistoryStats, creates: u32) -> Resul
     Ok(())
 }
 
+/// Tail page opened for an append, before any new page is allocated.
+/// A history `delta` is already proven. `creates` on that tail includes the
+/// new create rows. A create-only tail leaves `delta` empty and `creates` as
+/// the counter the loop still has to bump.
+struct AppendCursor {
+    page: [u8; SH_PAGE_SIZE],
+    base: u64,
+    n: u32,
+    history: bool,
+    creates: u32,
+    delta: Option<ShStatDelta>,
+}
+
+/// Prove a history append fits, and return the create counter after it.
+/// `tx_count` itself moves inside the append, one row at a time.
+fn prove_history_append(
+    stats: &ShHistoryStats,
+    creates: u32,
+    tail: &[Fk],
+    new_creates: u32,
+    delta: &ShStatDelta,
+) -> Result<u32, StoreError> {
+    if u64::from(new_creates) > tail.len() as u64 {
+        return Err(StoreError::Corrupt(
+            "scripthash history create count exceeds the row list",
+        ));
+    }
+    let rows = u32::try_from(tail.len())
+        .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+    if stats.tx_count.checked_add(rows).is_none() {
+        return Err(StoreError::Corrupt("scripthash history stat overflow"));
+    }
+    sh_history_apply(stats, delta)?;
+    creates
+        .checked_add(new_creates)
+        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))
+}
+
+fn stamp_appended_tail(cur: &mut AppendCursor) -> Result<(), StoreError> {
+    if let Some(delta) = cur.delta {
+        sh_page_apply_delta(&mut cur.page, &delta)?;
+    }
+    if cur.creates > 0 || cur.history {
+        sh_page_set_extent_creates(&mut cur.page, cur.creates);
+    }
+    Ok(())
+}
+
 fn adjust_live(live: &mut u64, old_n: u64, new_n: u64) {
     if new_n >= old_n {
         *live = live.saturating_add(new_n - old_n);
@@ -3422,10 +3470,31 @@ impl ScriptHashTable {
         if tail.is_empty() {
             return Ok(last_page);
         }
+        let mut cur = self.read_append_tail(body, last_page, tail, added)?;
         let mut last = last_page;
+        for fk in tail {
+            if !sh_page_try_append(&mut cur.page, *fk)? {
+                last = self.spill_one_fk(body, alloc, staged, &mut cur, last, *fk)?;
+            } else if !cur.history && cur.creates > 0 {
+                cur.creates = cur.creates.saturating_add(1);
+            }
+        }
+        stamp_appended_tail(&mut cur)?;
+        staged.write(last, &cur.page);
+        Ok(last)
+    }
+
+    /// Read the tail and prove a history delta before any page is allocated.
+    fn read_append_tail(
+        &self,
+        body: &TableFile,
+        last_page: u64,
+        tail: &[Fk],
+        added: Option<(u32, ShStatDelta)>,
+    ) -> Result<AppendCursor, StoreError> {
         let mut page = [0u8; SH_PAGE_SIZE];
-        body.read_at(last, &mut page)?;
-        let Some((base, mut n)) = sh_page_extent(&page)? else {
+        body.read_at(last_page, &mut page)?;
+        let Some((base, n)) = sh_page_extent(&page)? else {
             return Err(StoreError::Corrupt("scripthash extent last page not ver=2"));
         };
         // A low freelist tail and an inflated extent_n both sit below the
@@ -3435,92 +3504,91 @@ impl ScriptHashTable {
                 "scripthash extent last page is not the extent tail",
             ));
         }
-        let history = sh_page_history_stats(&page).is_some();
-        if history && added.is_none() {
-            return Err(StoreError::Corrupt(SH_HISTORY_APPEND_NEEDS_DELTA));
-        }
-        if !history && added.is_some() {
-            return Err(StoreError::Corrupt(
-                "scripthash history delta on a create-only extent",
-            ));
-        }
-        let mut creates = sh_page_extent_creates(&page);
-        if !history && creates == 0 {
-            let existing = self.collect_entries_from(body, &ShHeadValue::extent(last_page))?;
-            creates = u32::try_from(existing.len()).unwrap_or(u32::MAX);
-        }
-        // Bounds fail before a new page is allocated or the old tail is linked.
-        if let Some((new_creates, delta)) = added {
-            if u64::from(new_creates) > tail.len() as u64 {
+        let (history, creates, delta) = match (sh_page_history_stats(&page), added) {
+            (Some(_), None) => return Err(StoreError::Corrupt(SH_HISTORY_APPEND_NEEDS_DELTA)),
+            (None, Some(_)) => {
                 return Err(StoreError::Corrupt(
-                    "scripthash history create count exceeds the row list",
-                ));
+                    "scripthash history delta on a create-only extent",
+                ))
             }
-            let stats = sh_page_history_stats(&page).ok_or(StoreError::Corrupt(
-                "scripthash history stats on a non-history page",
-            ))?;
-            let rows = u32::try_from(tail.len())
-                .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
-            if stats.tx_count.checked_add(rows).is_none() {
-                return Err(StoreError::Corrupt("scripthash history stat overflow"));
+            (Some(stats), Some((new_creates, delta))) => {
+                let creates = prove_history_append(
+                    &stats,
+                    sh_page_extent_creates(&page),
+                    tail,
+                    new_creates,
+                    &delta,
+                )?;
+                (true, creates, Some(delta))
             }
-            sh_history_apply(&stats, &delta)?;
-            if creates.checked_add(new_creates).is_none() {
-                return Err(StoreError::Corrupt("scripthash history stat overflow"));
-            }
-        }
-        for fk in tail {
-            // Captured before try_append. A full ver=3 page is unchanged on
-            // `false`, so this is the stats the new last page must carry.
-            let carried = sh_page_history_stats(&page);
-            if !sh_page_try_append(&mut page, *fk)? {
-                let new_off = self.alloc_page(body, alloc, &mut staged.gaps)?;
-                sh_page_set_next(&mut page, new_off)?;
-                staged.write(last, &page);
-                // The new page joins the extent only when it follows the
-                // extent's own last page. A page after a linked tail stays a
-                // tail page even when it lands at `base + n*4096` (a freed
-                // page there, or the bump): growing extent_n then would count
-                // it as extent page n while page n-1 still links to the tail.
-                let extent_last =
-                    base.saturating_add(u64::from(n.saturating_sub(1)) * SH_PAGE_SIZE as u64);
-                let glued = last == extent_last
-                    && new_off == base.saturating_add(u64::from(n) * SH_PAGE_SIZE as u64);
-                n = if glued { n.saturating_add(1) } else { n };
-                if let Some(mut stats) = carried {
-                    stats.tx_count = stats
-                        .tx_count
-                        .checked_add(1)
-                        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
-                    sh_page_pack_history_last_fks(&mut page, &[fk.0], base, n, 0, &stats)?;
-                } else {
-                    sh_page_pack_extent_last_fks(&mut page, &[fk.0], base, n, 0)?;
+            (None, None) => {
+                let mut creates = sh_page_extent_creates(&page);
+                if creates == 0 {
+                    let existing =
+                        self.collect_entries_from(body, &ShHeadValue::extent(last_page))?;
+                    creates = u32::try_from(existing.len()).unwrap_or(u32::MAX);
                 }
-                if !history && creates > 0 {
-                    creates = creates.saturating_add(1);
-                    sh_page_set_extent_creates(&mut page, creates);
-                }
-                last = new_off;
-            } else if !history && creates > 0 {
-                creates = creates.saturating_add(1);
+                (false, creates, None)
             }
-        }
-        if let Some((new_creates, delta)) = added {
-            if u64::from(new_creates) > tail.len() as u64 {
-                return Err(StoreError::Corrupt(
-                    "scripthash history create count exceeds the row list",
-                ));
-            }
-            creates = creates
-                .checked_add(new_creates)
+        };
+        Ok(AppendCursor {
+            page,
+            base,
+            n,
+            history,
+            creates,
+            delta,
+        })
+    }
+
+    /// The tail page is full. Link it and pack `fk` onto a new last page.
+    fn spill_one_fk(
+        &self,
+        body: &TableFile,
+        alloc: &mut AllocState,
+        staged: &mut StagedSlabs,
+        cur: &mut AppendCursor,
+        last: u64,
+        fk: Fk,
+    ) -> Result<u64, StoreError> {
+        // A full page is unchanged when try_append returns false, so these
+        // are the stats the new last page must carry.
+        let carried = sh_page_history_stats(&cur.page);
+        let new_off = self.alloc_page(body, alloc, &mut staged.gaps)?;
+        sh_page_set_next(&mut cur.page, new_off)?;
+        staged.write(last, &cur.page);
+        // The new page joins the extent only when it follows the extent's
+        // own last page. A page after a linked tail stays a tail page even
+        // when it lands at `base + n*4096` (a freed page there, or the bump):
+        // growing extent_n then would count it as extent page n while page
+        // n-1 still links to the tail.
+        let extent_last = cur
+            .base
+            .saturating_add(u64::from(cur.n.saturating_sub(1)) * SH_PAGE_SIZE as u64);
+        let glued = last == extent_last
+            && new_off
+                == cur
+                    .base
+                    .saturating_add(u64::from(cur.n) * SH_PAGE_SIZE as u64);
+        cur.n = if glued {
+            cur.n.saturating_add(1)
+        } else {
+            cur.n
+        };
+        if let Some(mut stats) = carried {
+            stats.tx_count = stats
+                .tx_count
+                .checked_add(1)
                 .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
-            sh_page_apply_delta(&mut page, &delta)?;
+            sh_page_pack_history_last_fks(&mut cur.page, &[fk.0], cur.base, cur.n, 0, &stats)?;
+        } else {
+            sh_page_pack_extent_last_fks(&mut cur.page, &[fk.0], cur.base, cur.n, 0)?;
         }
-        if creates > 0 || history {
-            sh_page_set_extent_creates(&mut page, creates);
+        if !cur.history && cur.creates > 0 {
+            cur.creates = cur.creates.saturating_add(1);
+            sh_page_set_extent_creates(&mut cur.page, cur.creates);
         }
-        staged.write(last, &page);
-        Ok(last)
+        Ok(new_off)
     }
 
     /// Replace `key` with a history list. New pages land, the head swings,
