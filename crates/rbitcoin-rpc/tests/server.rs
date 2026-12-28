@@ -4692,6 +4692,47 @@ async fn gbt_longpoll_answers_the_check_its_wait_failed() {
     );
 }
 
+/// A wallet call can carry a key or a passphrase. This node serves none, and
+/// the API log line of one leaves its params out. A served call keeps them,
+/// also when it fails.
+#[tokio::test]
+async fn api_log_line_of_an_unserved_method_leaves_its_params_out() {
+    let (ctx, _dir) = http_wait_ctx();
+    rbitcoin_log::capture_logs(true);
+    let logged = |method: &str, params: serde_json::Value| {
+        let _ = exec_one(
+            &ctx,
+            &serde_json::json!({ "method": method, "params": params, "id": 1 }),
+        );
+        rbitcoin_log::take_logs()
+            .into_iter()
+            .map(|(_, line)| line)
+            .find(|line| line.contains(&format!("rpc peer=- {method} ")))
+            .unwrap_or_else(|| panic!("no API log line for {method}"))
+    };
+    for (method, params) in [
+        (
+            "walletpassphrase",
+            serde_json::json!(["made-up phrase", 60]),
+        ),
+        (
+            "signrawtransactionwithkey",
+            serde_json::json!(["00", ["made-up phrase"]]),
+        ),
+        (
+            "importprivkey",
+            serde_json::json!({ "privkey": "made-up phrase" }),
+        ),
+    ] {
+        let line = logged(method, params);
+        assert!(line.contains("<redacted>"), "{line}");
+        assert!(!line.contains("made-up"), "{line}");
+    }
+    assert!(logged("getblockhash", serde_json::json!([0])).contains("[0]"));
+    assert!(logged("getblockhash", serde_json::json!([4242])).contains("[4242]"));
+    rbitcoin_log::capture_logs(false);
+}
+
 /// `mining_getblocktemplate_longpoll.py` sees the request line while the
 /// longpoll waits (and only once), and plain `getblocktemplate` logs it once
 /// while other methods do not.

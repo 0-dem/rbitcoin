@@ -2127,18 +2127,19 @@ pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value) -> OneOut {
     if method == "getblocktemplate" && !crate::methods::http_wait_satisfied() {
         rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");
     }
-    let params_s = params_for_log(req);
     let t0 = Instant::now();
     let dispatched = handle_request_dispatch(ctx, method, params);
     let wall_ms = t0.elapsed().as_millis() as u64;
-    let err_s = match &dispatched {
-        Err(e) => e
-            .get("message")
-            .and_then(|m| m.as_str())
-            .map(|s| s.to_string()),
-        Ok(_) => None,
+    let err = dispatched.as_ref().err();
+    // A call meant for a wallet can carry a key or a passphrase.
+    let unserved = err.is_some_and(|e| e["code"] == crate::methods::ERR_METHOD_NOT_FOUND);
+    let params_s = if unserved {
+        "<redacted>".into()
+    } else {
+        params_for_log(req)
     };
-    rbitcoin_log::api_call("rpc", "-", method, &params_s, wall_ms, err_s.as_deref());
+    let err_s = err.and_then(|e| e["message"].as_str());
+    rbitcoin_log::api_call("rpc", "-", method, &params_s, wall_ms, err_s);
     dispatch_reply(&env, dispatched)
 }
 
