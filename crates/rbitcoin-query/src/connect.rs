@@ -1574,11 +1574,42 @@ impl Query {
         Ok(true)
     }
 
+    /// A history page exists and this process is not maintaining it. Any
+    /// touch of that key refuses the block. The watermark stays, and the
+    /// page is not rewritten.
+    fn refuse_unmaintained_history(&self, header_fk: Fk) -> Result<(), QueryError> {
+        if !self.store.scripthash.history_marked() {
+            return Ok(());
+        }
+        let Some((first, n)) = self.store.header_txs.get_range(header_fk)? else {
+            return Ok(());
+        };
+        let genesis = self.genesis_coinbase_fk()?;
+        let mut is_history = HashMap::new();
+        for i in 0..n {
+            let tx_fk = Fk(first.0.saturating_add(u64::from(i)));
+            if Some(tx_fk) == genesis {
+                continue;
+            }
+            for (sh, _, _) in self.tx_history_touches(tx_fk)? {
+                if self.history_key(&mut is_history, &sh)? {
+                    return Err(StoreError::Corrupt(
+                        rbitcoin_store::scripthash_pages::SH_HISTORY_APPEND_NEEDS_DELTA,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Append this block's paying and spending rows onto history keys.
     /// Create-only keys stay on [`ScriptHashTable::put_create_batch_append`].
     fn append_history_block(&self, header_fk: Fk) -> Result<(), QueryError> {
         if !self.maintains_sh_history()? {
-            return Ok(());
+            // Spend-only rows are not in the create batch. Skipping them and
+            // advancing the watermark drops the spend. A create-only store has
+            // no mark, so this probe does not run on every block.
+            return self.refuse_unmaintained_history(header_fk);
         }
         let Some((first, n)) = self.store.header_txs.get_range(header_fk)? else {
             return Ok(());
@@ -2237,9 +2268,11 @@ impl Query {
                         .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
                 }
             }
-        } else {
+        } else if self.store.scripthash.history_marked() {
             // Spend-only rows are not in the create records. A partial unlink
-            // is not run; seeing one history key is enough to refuse.
+            // is not run; seeing one history key is enough to refuse. No mark
+            // means no history page, so a create-only disconnect does not
+            // walk prevouts.
             for &tx_fk in tx_fks {
                 let (_meta, prevs) = self.store.get_tx_meta_and_prevouts(tx_fk)?;
                 for (create_fk, vout) in prevs {

@@ -424,6 +424,10 @@ impl Query {
         &self,
         read: impl Fn() -> Result<T, StoreError>,
     ) -> Result<T, QueryError> {
+        // A freeze bumps the generation before it rewrites pages. A fault
+        // across that bump is the rewrite, and the caller's guard is stale.
+        // Degrading here would wipe a healthy index.
+        let seen = self.sh_degraded.readers.generation.load(Ordering::SeqCst);
         let first = read();
         if !first.as_ref().is_err_and(is_sh_fault) {
             return first;
@@ -431,7 +435,8 @@ impl Query {
         let _quiet = self.sh.appender.lock().unwrap();
         let second = read();
         if let Err(e) = &second {
-            if is_sh_fault(e) {
+            let gen = self.sh_degraded.readers.generation.load(Ordering::SeqCst);
+            if is_sh_fault(e) && gen == seen {
                 self.mark_sh_degraded(&format!("read: {e}"));
             }
         }
@@ -457,6 +462,34 @@ impl Query {
     /// [`Self::sh_create_fks`].
     pub(crate) fn sh_create_count(&self, scripthash: &[u8; 32]) -> Result<u32, QueryError> {
         self.sh_read_latching(|| self.store.scripthash.create_count(scripthash))
+    }
+
+    /// A fault that straddles a reader freeze is the rewrite, not a bad index.
+    #[cfg(all(debug_assertions, feature = "testutil"))]
+    #[doc(hidden)]
+    pub fn prove_sh_read_across_freeze_does_not_degrade(&self) {
+        let n = std::cell::Cell::new(0u32);
+        let this = self as *const Self;
+        let err: Result<(), StoreError> = self.sh_read_latching(|| {
+            if n.get() == 0 {
+                n.set(1);
+                // SAFETY: `this` is `self`. The closure runs on this thread
+                // before `self` is dropped, re-entering the shared borrow.
+                let q = unsafe { &*this };
+                let freeze = q.freeze_sh_readers();
+                freeze.release();
+            }
+            Err(StoreError::Corrupt("torn scripthash page"))
+        });
+        match err {
+            Err(StoreError::Corrupt(m)) if m.contains("torn") => {}
+            other => panic!("the torn read is returned: {other:?}"),
+        }
+        assert!(
+            !self.sh_degraded(),
+            "a freeze between the two reads is a rewrite, not a bad index: {}",
+            self.sh_degraded_reason().unwrap_or_default()
+        );
     }
 
     /// Settle one write-behind append. A scripthash `Corrupt` or I/O error

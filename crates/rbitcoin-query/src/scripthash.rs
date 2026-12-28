@@ -3269,10 +3269,16 @@ impl Query {
             return Ok(None);
         }
         let pending = gap;
-        let (mut fks, cursor_missing) = if pending.is_empty() {
-            self.seek_span_fks(&mut walk, filter, cursor, limit)?
+        let walked = if pending.is_empty() {
+            self.seek_span_fks(&mut walk, filter, cursor, limit)
         } else {
-            self.seek_span_with_pending(&mut walk, filter, cursor, limit, &pending)?
+            self.seek_span_with_pending(&mut walk, filter, cursor, limit, &pending)
+        };
+        // The extent was replaced between the span open and a page read.
+        // The full list reads the head again. This is not a bad index.
+        let (mut fks, cursor_missing) = match walked {
+            Err(StoreError::Stale(_)) => return Ok(None),
+            other => other?,
         };
         if filter.order == HistoryOrder::NewestFirst {
             fks.reverse();

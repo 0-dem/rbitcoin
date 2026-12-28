@@ -6,7 +6,8 @@
 
 use crate::error::StoreError;
 use crate::file::{
-    BatchSynced, GrowPolicy, Landed, Synced, TableFile, WriteBatch, FILE_HEADER_LEN,
+    fsync_parent_dir, BatchSynced, GrowPolicy, Landed, Synced, TableFile, WriteBatch,
+    FILE_HEADER_LEN,
 };
 use crate::fuse8_filter::SealedFuse8;
 use crate::hashhead::{sh_main_shard_count, HeadScale};
@@ -784,6 +785,9 @@ pub struct ScriptHashTable {
     dirty: ShDirty,
     /// A history page has been committed in this process, or open saw meta 32.
     history_live: AtomicBool,
+    /// `scripthash.history` is durable. A ver=3 page can exist while meta is
+    /// still 31. Connect refuses a spend of that key instead of skipping it.
+    history_mark: AtomicBool,
 }
 
 #[doc(hidden)]
@@ -795,6 +799,10 @@ pub struct OvfL1 {
 #[doc(hidden)]
 pub const SH_L1_FROZEN_WARN: &str =
     "scripthash ovf L1 MPHF is frozen; wipe store/scripthash* and rematerialize (--sh-index)";
+
+/// Empty file beside the store. Written before the first history page so a
+/// crash before meta 32 still tells the next process those pages may exist.
+pub const SH_HISTORY_MARK: &str = "scripthash.history";
 
 /// How `scripthash.body` is oriented on disk (schema 17 variant).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1637,6 +1645,7 @@ impl ScriptHashTable {
             pending_empty: Mutex::new(Vec::new()),
             dirty: ShDirty::open(dir),
             history_live: AtomicBool::new(false),
+            history_mark: AtomicBool::new(false),
         })
     }
 
@@ -1721,6 +1730,7 @@ impl ScriptHashTable {
             pending_empty: Mutex::new(Vec::new()),
             dirty: ShDirty::open(dir),
             history_live: AtomicBool::new(false),
+            history_mark: AtomicBool::new(dir.join(SH_HISTORY_MARK).exists()),
         };
         // v1 = schema-13 slabs; v2 = schema-14 pages; v3 = schema-15 slabs.
         // Field layout is the same; only an empty older header upgrades silently.
@@ -2262,6 +2272,26 @@ impl ScriptHashTable {
         self.history_live.store(false, Ordering::Release);
     }
 
+    /// A history page was installed, including by a process that died before
+    /// meta advanced. [`Self::forget_history_live`] does not clear it.
+    pub fn history_marked(&self) -> bool {
+        self.history_mark.load(Ordering::Acquire)
+    }
+
+    fn note_history_mark(&self) -> Result<(), StoreError> {
+        if self.history_marked() {
+            return Ok(());
+        }
+        let path = self.store_dir.join(SH_HISTORY_MARK);
+        if !path.exists() {
+            let f = std::fs::File::create(&path).map_err(|e| StoreError::io(&path, e))?;
+            f.sync_all().map_err(|e| StoreError::io(&path, e))?;
+            fsync_parent_dir(&self.store_dir).map_err(|e| StoreError::io(&self.store_dir, e))?;
+        }
+        self.history_mark.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Visit every occupied head that stores its key. The key is the 16-byte
     /// prefix in the first half of a 32-byte buffer, valid only for the call.
     /// Packed MPHF homes have no keys; use [`Self::for_each_packed_extent`].
@@ -2447,6 +2477,17 @@ impl ScriptHashTable {
         }))
     }
 
+    /// The head still names this span's last page.
+    fn extent_span_holds(&self, key: &[u8; 32], span: &ShExtentSpan) -> Result<bool, StoreError> {
+        let Some((ShHeadValue::Extent { last_page }, _)) = self.locate_head(key)? else {
+            return Ok(false);
+        };
+        let expect = span.base.saturating_add(
+            u64::from(span.n_pages.saturating_sub(1)).saturating_mul(SH_PAGE_SIZE as u64),
+        );
+        Ok(last_page == expect)
+    }
+
     /// Fks on extent page `index` (0 = oldest). The last page is the one
     /// [`Self::open_extent_span`] already read.
     pub fn extent_span_page(
@@ -2458,11 +2499,17 @@ impl ScriptHashTable {
         if index >= span.n_pages {
             return Err(StoreError::Corrupt("scripthash extent page past the span"));
         }
+        // Install and unlink free the pages this span named. That is a moved
+        // extent, not a torn page: the caller rereads. A corrupt page at the
+        // same head still fails below.
+        if !self.extent_span_holds(key, span)? {
+            return Err(StoreError::Stale("scripthash extent moved"));
+        }
         if index + 1 == span.n_pages {
             return Ok(span.last_fks.clone());
         }
         let Some((_, home)) = self.locate_head(key)? else {
-            return Err(StoreError::Corrupt("scripthash extent page missing head"));
+            return Err(StoreError::Stale("scripthash extent moved"));
         };
         let body = self.body_for(key, KeyHome::from(home));
         let off = span
@@ -3828,11 +3875,16 @@ impl ScriptHashTable {
         stats: &ShHistoryStats,
     ) -> Result<(), StoreError> {
         check_history_rows(fks, stats, creates)?;
-        if (fks.len() as u32) < SH_MEGAKEY_MIN_FKS {
+        // The floor is who gets a history list. A key that already has one
+        // stays one when a reorg leaves fewer rows than the floor. The next
+        // block may sit below the tail and has to be installed, not refused.
+        let already = self.history_stats(key)?.is_some();
+        if !already && (fks.len() as u32) < SH_MEGAKEY_MIN_FKS {
             return Err(StoreError::Corrupt(
                 "scripthash history list is below the extent floor",
             ));
         }
+        self.note_history_mark()?;
         // Seal before naming the home. A seal during the upsert would keep
         // the old value in the sealed file and then free its pages.
         if self.ingest_room() == 0 {
