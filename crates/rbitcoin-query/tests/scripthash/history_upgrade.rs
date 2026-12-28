@@ -536,6 +536,12 @@ fn history_upgrade_leaves_a_queued_spender() {
     assert_eq!(applied.spent_txo_sum, coin);
 }
 
+/// A suffix scan records a spend of an output created in the prefix.
+#[test]
+fn history_upgrade_suffix_scan_keeps_an_earlier_spend() {
+    rbitcoin_query::sh_promote::prove_history_suffix_keeps_an_earlier_spend();
+}
+
 /// Tip stats and the newest page include a spend-only row that is still queued.
 /// The durable header stays at the watermark until write-behind applies it.
 #[test]
@@ -572,6 +578,15 @@ fn history_read_includes_a_queued_spend() {
         .unwrap();
     assert_eq!(page.rows.len(), 1);
     assert_eq!(page.rows[0].tx_fk, spend_fk);
+    let mut walk = rbitcoin_query::scripthash::ShHistoryWalk::new(&built.sh_a, &view, 64);
+    let mut walked = Vec::new();
+    while let Some(rows) = walk.next_rows(&q).expect("history walk") {
+        walked.extend(rows);
+    }
+    assert!(
+        walked.iter().any(|row| row.tx_fk == spend_fk),
+        "the unix-socket walk includes the queued spend"
+    );
     q.apply_sh_pending().expect("queued spend applies");
     assert!(!q.sh_degraded());
     let applied = q

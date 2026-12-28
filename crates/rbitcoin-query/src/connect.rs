@@ -1547,8 +1547,11 @@ impl Query {
 
         self.append_history_block(job.header_fk)?;
         unindex_sh_ram_head(&mut self.sh.ram_head.lock().unwrap(), job);
-        drop(publish);
+        // Same odd sequence as the page write. A reader pairs the header with
+        // this watermark, or it retries. Moving the watermark after the
+        // sequence drops double-counts or drops the block.
         self.set_sh_indexed_through_height(Some(job.height.0));
+        drop(publish);
         self.sh
             .applied_max_fk
             .fetch_max(tip_sh_max_fk, Ordering::AcqRel);
@@ -1610,7 +1613,7 @@ impl Query {
         let mut touches = Vec::new();
         let (_tx, outs) = self.store.get_tx_meta_and_outputs(tx_fk)?;
         for out in &outs {
-            if crate::scripthash::electrs_skips_script(&out.script) {
+            if !crate::scripthash::history_script_pays_script(&out.script) {
                 continue;
             }
             touches.push((script_hash(&out.script), true, out.value));
@@ -1624,7 +1627,7 @@ impl Query {
             let Some(out) = parent.get(vout as usize) else {
                 return Err(StoreError::Corrupt("scripthash history spend vout"));
             };
-            if crate::scripthash::electrs_skips_script(&out.script) {
+            if !crate::scripthash::history_script_pays_script(&out.script) {
                 continue;
             }
             touches.push((script_hash(&out.script), false, out.value));
@@ -1654,8 +1657,8 @@ impl Query {
         let mut row = HistoryBlock::default();
         for h in indexed.saturating_add(1)..=view_height {
             let Some(header_fk) = self.store.confirmed.get(Height(h))? else {
-                return Err(StoreError::Corrupt(
-                    "scripthash history view height has no header",
+                return Err(StoreError::Stale(
+                    "scripthash history view height disconnected",
                 ));
             };
             let Some((first, n)) = self.store.header_txs.get_range(header_fk)? else {
@@ -2134,7 +2137,12 @@ impl Query {
             let skip_genesis = history && Some(tx_fk) == genesis;
             for o in &outputs {
                 let sh = script_hash(&o.script);
-                if skip_genesis && self.history_key(&mut is_history, &sh)? {
+                let is_hist = self.history_key(&mut is_history, &sh)?;
+                // A history key never stored an unspendable or skipped script,
+                // so disconnect must not subtract one.
+                if is_hist
+                    && (skip_genesis || !crate::scripthash::history_script_pays_script(&o.script))
+                {
                     continue;
                 }
                 let value = i64::try_from(o.value)
@@ -2154,18 +2162,16 @@ impl Query {
                 if Some(tx_fk) == genesis {
                     continue;
                 }
-                let tx = self.store.get_tx(tx_fk)?;
-                let inputs = self.tx_input_run_class_a(tx_fk, &tx)?;
-                for inp in &inputs {
-                    let rbitcoin_store::InputParent::Prevout { create_fk, vout } = inp.parent
-                    else {
+                let (_meta, prevs) = self.store.get_tx_meta_and_prevouts(tx_fk)?;
+                for (create_fk, vout) in prevs {
+                    if create_fk.is_null() {
                         continue;
-                    };
+                    }
                     let parent = self.tx_output_run_class_a(create_fk)?;
                     let Some(out) = parent.get(vout as usize) else {
                         return Err(StoreError::Corrupt("scripthash history spend vout"));
                     };
-                    if crate::scripthash::electrs_skips_script(&out.script) {
+                    if !crate::scripthash::history_script_pays_script(&out.script) {
                         continue;
                     }
                     let sh = script_hash(&out.script);

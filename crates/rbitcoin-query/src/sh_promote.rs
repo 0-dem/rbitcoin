@@ -4,6 +4,7 @@
 //! transaction outputs and their spend slots, not one walk per key.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_store::scripthash::PackedExtent;
@@ -13,6 +14,9 @@ use rbitcoin_store::{script_hash, Store, StoreError};
 
 use crate::scripthash::electrs_skips_script;
 use crate::{Query, QueryError};
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
 #[derive(Default)]
 struct Acc {
@@ -68,6 +72,16 @@ impl Query {
     /// again to catch up a block that landed during the scan and to install.
     /// A deep reorg of the pinned block rescans under that lock.
     pub fn index_sh_spends(&self) -> Result<(), QueryError> {
+        self.index_sh_spends_until(&AtomicBool::new(false))
+    }
+
+    /// [`Self::index_sh_spends`], returning once `stop` is set. A stopped pass
+    /// installs nothing. The next start resumes from the pages already written.
+    #[doc(hidden)]
+    pub fn index_sh_spends_until(&self, stop: &AtomicBool) -> Result<(), QueryError> {
+        if self.sh_degraded() || stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let mut keys = Vec::new();
         self.store.scripthash.for_each_head(|key, _val| {
             keys.push(*key);
@@ -83,14 +97,19 @@ impl Query {
         let mut already = false;
         let mut candidates: HashMap<[u8; 16], [u8; 32]> = HashMap::new();
         for key in keys {
-            if self.store.scripthash.history_stats(&key)?.is_some() {
+            if self
+                .sh_read_latching(|| self.store.scripthash.history_stats(&key))?
+                .is_some()
+            {
                 already = true;
                 continue;
             }
-            if self.store.scripthash.create_count(&key)? < SH_MEGAKEY_MIN_FKS {
+            if self.sh_read_latching(|| self.store.scripthash.create_count(&key))?
+                < SH_MEGAKEY_MIN_FKS
+            {
                 continue;
             }
-            if electrs_key(&self.store, &key)? {
+            if self.sh_read_latching(|| electrs_key(&self.store, &key))? {
                 continue;
             }
             let mut prefix = [0u8; 16];
@@ -102,14 +121,16 @@ impl Query {
                 already = true;
                 continue;
             }
-            let Some(key) = packed_key(&self.store, &ext)? else {
+            let Some(key) = self.sh_read_latching(|| packed_key(&self.store, &ext))? else {
                 continue;
             };
-            if electrs_key(&self.store, &key)? {
+            if self.sh_read_latching(|| electrs_key(&self.store, &key))? {
                 continue;
             }
             // Byte 20 can be unstamped. `create_count` recounts that page.
-            if self.store.scripthash.create_count(&key)? < SH_MEGAKEY_MIN_FKS {
+            if self.sh_read_latching(|| self.store.scripthash.create_count(&key))?
+                < SH_MEGAKEY_MIN_FKS
+            {
                 continue;
             }
             let mut prefix = [0u8; 16];
@@ -118,6 +139,10 @@ impl Query {
         }
         if candidates.is_empty() {
             if already {
+                // Same gate as install: do not publish meta 32 onto a wipe.
+                let Some(_build) = self.history_write_owner(stop)? else {
+                    return Ok(());
+                };
                 let _appender = self.sh.appender.lock().unwrap();
                 self.store.scripthash.note_history_live();
                 self.store.publish_sh_history_schema()?;
@@ -136,19 +161,44 @@ impl Query {
         // under the lock. A candidate that write-behind plain-appended during
         // the scan is replaced by this install, so the suffix has to include
         // those blocks. A reorg of the pinned block discards the scan.
-        let pin = self.history_anchor()?;
+        let pin = match self.history_anchor(stop) {
+            Ok(pin) => pin,
+            Err(StoreError::Cancelled(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         let last = pin.as_ref().map(|pin| pin.last).unwrap_or(0);
-        self.scan_history_accs(&candidates, &mut accs, 1, last)?;
+        if !self.scan_history_accs(&candidates, &mut accs, 1, last, stop)? {
+            return Ok(());
+        }
+        // Rebuild takes this owner before the appender. Taking it first keeps
+        // the install off a wipe.
+        let Some(_build) = self.history_write_owner(stop)? else {
+            return Ok(());
+        };
         let _appender = self.sh.appender.lock().unwrap();
-        let now = self.history_anchor()?;
+        let now = match self.history_anchor(stop) {
+            Ok(pin) => pin,
+            Err(StoreError::Cancelled(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         if !history_anchor_holds(&self.store, pin.as_ref(), now.as_ref())? {
             accs.clear();
             let end = now.as_ref().map(|pin| pin.last).unwrap_or(0);
-            self.scan_history_accs(&candidates, &mut accs, 1, end)?;
+            if !self.scan_history_accs(&candidates, &mut accs, 1, end, stop)? {
+                return Ok(());
+            }
         } else {
             let end = now.as_ref().map(|pin| pin.last).unwrap_or(0);
-            if end > last {
-                self.scan_history_accs(&candidates, &mut accs, last.saturating_add(1), end)?;
+            if end > last
+                && !self.scan_history_accs(
+                    &candidates,
+                    &mut accs,
+                    last.saturating_add(1),
+                    end,
+                    stop,
+                )?
+            {
+                return Ok(());
             }
         }
         let mut published = false;
@@ -184,56 +234,92 @@ impl Query {
         Ok(())
     }
 
-    /// Indexed height, its header, and the last tx fk of that block.
-    fn history_anchor(&self) -> Result<Option<HistoryAnchor>, QueryError> {
-        let Some(height) = self.sh_indexed_through_height() else {
-            return Ok(None);
-        };
-        let Some(header_fk) = self.store.confirmed.get(Height(height))? else {
-            return Err(StoreError::Corrupt(
-                "scripthash history upgrade height has no header",
-            ));
-        };
-        let Some((first, n)) = self.store.header_txs.get_range(header_fk)? else {
-            return Err(StoreError::Corrupt(
-                "scripthash history upgrade height has no txs",
-            ));
-        };
-        if n == 0 {
+    /// `None` when this pass must not write. The guard owns the SH build.
+    fn history_write_owner(
+        &self,
+        stop: &AtomicBool,
+    ) -> Result<Option<crate::sh_degraded::ShBuildGuard<'_>>, QueryError> {
+        if self.sh_degraded() || stop.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        Ok(Some(HistoryAnchor {
-            height,
-            header_fk,
-            last: first.0.saturating_add(u64::from(n - 1)),
-        }))
+        let guard = match self.sh_build_acquire(Some(stop)) {
+            Ok(guard) => guard,
+            Err(StoreError::Cancelled(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if self.sh_degraded() || stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        Ok(Some(guard))
     }
 
-    /// Outputs and spends of candidate keys for create fks `from..=last`.
+    /// Indexed height, its header, and the last tx fk of that block.
     ///
-    /// A spender past `last` is a later block. It may already be
-    /// confirmed-strong while its scripthash job is still queued. Recording
-    /// it here makes the later append overlap this list.
+    /// Disconnect removes the header before it lowers the watermark, and it
+    /// holds the appender across that window. This pass does not, so a
+    /// missing header is waited out. `stop` ends the wait. A missing tx
+    /// range is still corrupt.
+    fn history_anchor(&self, stop: &AtomicBool) -> Result<Option<HistoryAnchor>, QueryError> {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(StoreError::Cancelled("scripthash history upgrade stopped"));
+            }
+            let Some(height) = self.sh_indexed_through_height() else {
+                return Ok(None);
+            };
+            let Some(header_fk) = self.store.confirmed.get(Height(height))? else {
+                if self.sh_indexed_through_height() != Some(height) {
+                    continue;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                continue;
+            };
+            let Some((first, n)) = self.store.header_txs.get_range(header_fk)? else {
+                return Err(StoreError::Corrupt(
+                    "scripthash history upgrade height has no txs",
+                ));
+            };
+            if n == 0 {
+                return Ok(None);
+            }
+            return Ok(Some(HistoryAnchor {
+                height,
+                header_fk,
+                last: first.0.saturating_add(u64::from(n - 1)),
+            }));
+        }
+    }
+
+    /// Outputs and spends of candidate keys for txs `from..=last`.
+    ///
+    /// Spends are the inputs of those txs, including a spend of an output
+    /// created before `from`. A later block's spender is outside this range,
+    /// so connect appends it. `false` means `stop` was set and the caller
+    /// must not install.
     fn scan_history_accs(
         &self,
         candidates: &HashMap<[u8; 16], [u8; 32]>,
         accs: &mut HashMap<[u8; 16], Acc>,
         from: u64,
         last: u64,
-    ) -> Result<(), QueryError> {
+        stop: &AtomicBool,
+    ) -> Result<bool, QueryError> {
         if from == 0 || from > last {
-            return Ok(());
+            return Ok(true);
         }
         let genesis = self.genesis_coinbase_fk()?;
         for i in from..=last {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
             let fk = Fk(i);
             if !self.store.is_confirmed_strong(fk)? {
                 continue;
             }
             let (_tx, outs) = self.store.get_tx_meta_and_outputs(fk)?;
             let is_genesis = Some(fk) == genesis;
-            for (vout, out) in outs.iter().enumerate() {
-                if electrs_skips_script(&out.script) {
+            for out in &outs {
+                if !crate::scripthash::history_script_pays_script(&out.script) {
                     continue;
                 }
                 let hash = script_hash(&out.script);
@@ -242,22 +328,35 @@ impl Query {
                 if !candidates.contains_key(&prefix) {
                     continue;
                 }
-                let acc = accs.entry(prefix).or_default();
                 if !is_genesis {
-                    acc.note_fund(fk, out.value)?;
-                }
-                for spender in self.store.spenders_create(fk, vout as u32)? {
-                    if Some(spender) == genesis
-                        || spender.0 > last
-                        || !self.store.is_confirmed_strong(spender)?
-                    {
-                        continue;
-                    }
-                    acc.note_spend(spender, out.value)?;
+                    accs.entry(prefix).or_default().note_fund(fk, out.value)?;
                 }
             }
+            if is_genesis {
+                continue;
+            }
+            let (_meta, prevs) = self.store.get_tx_meta_and_prevouts(fk)?;
+            for (create_fk, vout) in prevs {
+                if create_fk.is_null() {
+                    continue;
+                }
+                let parent = self.tx_output_run_class_a(create_fk)?;
+                let Some(out) = parent.get(vout as usize) else {
+                    return Err(StoreError::Corrupt("scripthash history spend vout"));
+                };
+                if !crate::scripthash::history_script_pays_script(&out.script) {
+                    continue;
+                }
+                let hash = script_hash(&out.script);
+                let mut prefix = [0u8; 16];
+                prefix.copy_from_slice(&hash[..16]);
+                if !candidates.contains_key(&prefix) {
+                    continue;
+                }
+                accs.entry(prefix).or_default().note_spend(fk, out.value)?;
+            }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -316,4 +415,182 @@ fn electrs_key(store: &Store, key: &[u8; 32]) -> Result<bool, StoreError> {
         return Ok(true);
     };
     Ok(electrs_skips_script(script))
+}
+
+/// The library target disables unit tests. The suite calls this to prove a
+/// suffix scan records a spend of an output created before that suffix.
+#[cfg(all(debug_assertions, feature = "testutil"))]
+#[doc(hidden)]
+pub fn prove_history_suffix_keeps_an_earlier_spend() {
+    use crate::testutil::{tiny_query_labeled, FixtureChain};
+
+    const COIN: u64 = 50_0000_0000;
+    let script_a = vec![0x51];
+    let script_f = vec![0x53];
+    let script_other = vec![0x55];
+    let (dir, q) = tiny_query_labeled("sh-history-suffix-scan");
+    let _keep = dir;
+
+    let header0 = suffix_header(0, Fk::NULL, None);
+    let genesis = suffix_tx(
+        0,
+        0xcb,
+        vec![suffix_coinbase(0)],
+        vec![OutputRecord::unspent(COIN, script_a.clone())],
+    );
+    q.set_genesis_coinbase_txid(genesis.tx.txid);
+    let prev0 = q
+        .connect_block(Height(0), &header0, &[genesis])
+        .expect("genesis");
+
+    let fund = suffix_tx(
+        0,
+        0xcc,
+        vec![suffix_coinbase(1)],
+        vec![OutputRecord::unspent(COIN, script_f.clone())],
+    );
+    let fund_txid = fund.tx.txid;
+    let payer = suffix_tx(
+        1,
+        0xcc,
+        vec![InputRecord {
+            prev_txid: fund_txid,
+            parent: rbitcoin_store::InputParent::Prevout {
+                create_fk: Fk(1),
+                vout: 0,
+            },
+            sequence: u32::MAX,
+            script_sig: vec![1],
+            witness: vec![],
+        }],
+        vec![OutputRecord::unspent(COIN, script_a.clone())],
+    );
+    let payer_txid = payer.tx.txid;
+    let header1 = suffix_header(1, prev0, Some(header0.hash));
+    let prev1 = q
+        .connect_block(Height(1), &header1, &[fund, payer])
+        .expect("payer");
+
+    let spend = suffix_tx(
+        2,
+        0xcd,
+        vec![InputRecord {
+            prev_txid: payer_txid,
+            parent: rbitcoin_store::InputParent::Prevout {
+                create_fk: Fk(1),
+                vout: 0,
+            },
+            sequence: u32::MAX,
+            script_sig: vec![2],
+            witness: vec![],
+        }],
+        vec![OutputRecord::unspent(COIN, script_other)],
+    );
+    let spend_txid = spend.tx.txid;
+    let header2 = suffix_header(2, prev1, Some(header1.hash));
+    q.connect_block(
+        Height(2),
+        &header2,
+        &[
+            suffix_tx(
+                0,
+                0xcd,
+                vec![suffix_coinbase(2)],
+                vec![OutputRecord::unspent(COIN, script_f)],
+            ),
+            spend,
+        ],
+    )
+    .expect("spend");
+
+    let spend_fk = q
+        .store
+        .get_fk_by_txid_tip(&spend_txid)
+        .unwrap()
+        .expect("spend confirmed");
+    let end = q
+        .history_anchor(&AtomicBool::new(false))
+        .expect("anchor")
+        .expect("indexed height")
+        .last;
+    assert_eq!(spend_fk.0, end, "the spend is the last tx of the pin");
+
+    let hash = script_hash(&script_a);
+    let mut prefix = [0u8; 16];
+    prefix.copy_from_slice(&hash[..16]);
+    let mut candidates = HashMap::new();
+    candidates.insert(prefix, hash);
+    let mut accs = HashMap::new();
+    let stop = AtomicBool::new(false);
+    assert!(q
+        .scan_history_accs(&candidates, &mut accs, 1, end - 1, &stop)
+        .expect("prefix"));
+    let prefix_acc = accs.get(&prefix).expect("the payer is a candidate row");
+    assert!(
+        !prefix_acc.rows.contains_key(&spend_fk.0),
+        "the prefix ends before the spend"
+    );
+    assert_eq!(prefix_acc.spent_n, 0);
+    assert!(q
+        .scan_history_accs(&candidates, &mut accs, end, end, &stop)
+        .expect("suffix"));
+    let acc = accs.get(&prefix).expect("suffix keeps the candidate");
+    assert_eq!(acc.rows.get(&spend_fk.0), Some(&false));
+    assert_eq!(acc.spent_n, 1);
+}
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+fn suffix_tx(
+    i: u32,
+    mark: u8,
+    inputs: Vec<InputRecord>,
+    outputs: Vec<OutputRecord>,
+) -> crate::TxApply {
+    let mut txid = [0u8; 32];
+    txid[0..4].copy_from_slice(&i.to_le_bytes());
+    txid[31] = mark;
+    crate::TxApply {
+        tx: TxRecord {
+            txid,
+            version: 1,
+            locktime: 0,
+            input_count: inputs.len() as u32,
+            output_count: outputs.len() as u32,
+        },
+        inputs,
+        outputs,
+    }
+}
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+fn suffix_header(h: u32, prev: Fk, parent_hash: Option<[u8; 32]>) -> HeaderRecord {
+    let mut merkle = [0u8; 32];
+    merkle[0..4].copy_from_slice(&h.to_le_bytes());
+    merkle[4] = 0xcd;
+    let hash = match parent_hash {
+        None => merkle,
+        Some(ph) => rbitcoin_store::block_header_hash(1, &ph, &merkle, h + 1, 0x207f_ffff, h),
+    };
+    HeaderRecord {
+        prev_fk: prev,
+        version: 1,
+        timestamp: h + 1,
+        bits: 0x207f_ffff,
+        nonce: h,
+        merkle_root: merkle,
+        hash,
+        size: 0,
+        weight: 0,
+    }
+}
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+fn suffix_coinbase(h: u32) -> InputRecord {
+    InputRecord {
+        prev_txid: [0u8; 32],
+        parent: rbitcoin_store::InputParent::Coinbase,
+        sequence: u32::MAX,
+        script_sig: vec![h as u8],
+        witness: vec![],
+    }
 }
