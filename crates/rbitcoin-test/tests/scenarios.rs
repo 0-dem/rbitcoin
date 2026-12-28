@@ -3046,6 +3046,8 @@ fn block_cache_and_mempool_hub_surface() {
         (tip_h - 3..=tip_h).collect::<Vec<_>>(),
         "body window after the tip is replaced"
     );
+    assert!(!cache.has_body(&tip), "the replaced tip's body is gone");
+    assert_eq!(cache.stored_bodies(), 4, "no body outside the window stays");
     let genesis_hash = cache.hash_at_height(0).unwrap();
     let stop = BlockHash::from_byte_array([0u8; 32]);
     let hdrs = cache.headers_after_locator(&[genesis_hash], stop);

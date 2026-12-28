@@ -20,7 +20,9 @@ pub const DEFAULT_BODY_DEPTH: usize = 16;
 pub struct BlockCache {
     pub inner: RwLock<Inner>,
     /// Max full bodies in `by_hash` (hashes in `chain` are always kept).
-    pub body_depth: usize,
+    /// Fixed by [`Self::with_body_depth`]: [`Self::push_best`] drops only
+    /// the one body that leaves the window, so the window must not shrink.
+    body_depth: usize,
     /// Wakes a full-block `getdata` that waits for a staged body's verdict.
     verdicts: tokio::sync::Notify,
     /// Times a serve path entered a full-body read. One getdata must not
