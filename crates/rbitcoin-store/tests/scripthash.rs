@@ -33,8 +33,11 @@ use rbitcoin_store::scripthash_materialize::{
 };
 
 use rbitcoin_store::scripthash_pages::{
-    sh_page_pack_extent_last_fks, sh_page_set_extent, sh_page_set_extent_creates,
-    SH_PAGE_EXTENT_STREAM_MAX, SH_PAGE_OFF_N_FKS,
+    sh_page_entries, sh_page_extent_creates, sh_page_history_stats, sh_page_next,
+    sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_pack_history_last_fks,
+    sh_page_set_extent, sh_page_set_extent_creates, sh_page_set_history, ShHistoryStats,
+    SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_EXTENT_STREAM_MAX, SH_PAGE_EXTENT_VER,
+    SH_PAGE_HISTORY_STREAM_MAX, SH_PAGE_HISTORY_VER, SH_PAGE_OFF_N_FKS, SH_PAGE_OFF_VER,
 };
 
 fn tmp() -> rbitcoin_store::testutil::TempDir {
@@ -4957,6 +4960,164 @@ fn check_plan_extent_suffix_and_predecessor() {
     sh_page_init_empty(&mut at_one);
     short.write_at(1, &at_one).unwrap();
     assert!(predecessor(&short, 1, 1, 1 + page * 2).is_err());
+
+    let stats = ShHistoryStats {
+        tx_count: 2,
+        funded_txo_count: 1,
+        funded_txo_sum: 10,
+        spent_txo_count: 1,
+        spent_txo_sum: 4,
+    };
+    let hist = TableFile::create(dir.join("history.body"), TableKind::ScriptHash).unwrap();
+    hist.set_logical_len(page * 2).unwrap();
+    let mut hpage = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut hpage, &[10, 30], page, 1, 0, &stats).unwrap();
+    hist.write_at(page, &hpage).unwrap();
+    match plan_extent_suffix(&hist, page, &BTreeSet::from([30])) {
+        Err(StoreError::Corrupt(m)) => assert_eq!(m, SH_HISTORY_REPACK_NEEDS_DELTA),
+        Ok(_) => panic!("history unlink must refuse"),
+        Err(e) => panic!("history unlink must name the stat delta, got {e}"),
+    }
+    let mut unchanged = [0u8; SH_PAGE_SIZE];
+    hist.read_at(page, &mut unchanged).unwrap();
+    assert_eq!(unchanged, hpage);
+
+    // base 0 skips the walk, so the geometric neighbour is accepted only
+    // when ver=3 still counts as a live page.
+    let hist_link =
+        TableFile::create(dir.join("history-link.body"), TableKind::ScriptHash).unwrap();
+    hist_link.set_logical_len(page * 3).unwrap();
+    let mut pred = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut pred, &[1, 2], page, 1, page * 2, &stats).unwrap();
+    let mut nxt = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_fks(&mut nxt, &[3], 0).unwrap();
+    hist_link.write_at(page, &pred).unwrap();
+    hist_link.write_at(page * 2, &nxt).unwrap();
+    assert_eq!(predecessor(&hist_link, 0, 1, page * 2).unwrap(), Some(page));
+}
+
+#[test]
+fn history_tail_append_keeps_stats_and_ver2_stays_create_only() {
+    let n = SH_PAGE_HISTORY_STREAM_MAX as u64;
+    let fks: Vec<u64> = (1..=n).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: 11,
+        funded_txo_sum: 1100,
+        spent_txo_count: 7,
+        spent_txo_sum: -3,
+    };
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let body = &t.bodies[0];
+    let mut alloc = t.allocs[0].lock().unwrap();
+    let page_off = alloc.bump;
+    assert_eq!(page_off, SH_PREFIX_PAGE as u64);
+    let mut page = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut page, &fks, page_off, 1, 0, &stats).unwrap();
+    sh_page_set_extent_creates(&mut page, n as u32);
+    body.write_at(page_off, &page).unwrap();
+    alloc.bump = page_off + SH_PAGE_SIZE as u64;
+    let mut staged = StagedSlabs::default();
+    let new_last = t
+        .append_fks_to_pages(body, &mut alloc, page_off, &[Fk(n + 1)], &mut staged)
+        .unwrap();
+    assert_eq!(new_last, page_off + SH_PAGE_SIZE as u64);
+    let old = staged.staged_page(page_off).unwrap();
+    assert_eq!(old[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
+    assert_eq!(sh_page_history_stats(&old).unwrap(), stats);
+    assert_eq!(sh_page_next(&old).unwrap(), new_last);
+    let fresh = staged.staged_page(new_last).unwrap();
+    assert_eq!(fresh[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
+    assert_eq!(sh_page_entries(&fresh).unwrap(), vec![Fk(n + 1)]);
+    let got = sh_page_history_stats(&fresh).unwrap();
+    assert_eq!(got.tx_count, stats.tx_count + 1);
+    assert_eq!(got.funded_txo_count, stats.funded_txo_count);
+    assert_eq!(got.funded_txo_sum, stats.funded_txo_sum);
+    assert_eq!(got.spent_txo_count, stats.spent_txo_count);
+    assert_eq!(got.spent_txo_sum, stats.spent_txo_sum);
+    assert_eq!(sh_page_extent(&fresh).unwrap(), Some((page_off, 2)));
+    assert_eq!(sh_page_extent_creates(&fresh), (n as u32) + 1);
+
+    drop(alloc);
+    let dir2 = tmp();
+    let t2 = ScriptHashTable::create_tiny(&dir2).unwrap();
+    let body2 = &t2.bodies[0];
+    let mut alloc2 = t2.allocs[0].lock().unwrap();
+    let off2 = alloc2.bump;
+    let wide: Vec<u64> = (1..=SH_PAGE_EXTENT_STREAM_MAX as u64).collect();
+    let mut create_only = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_extent_last_fks(&mut create_only, &wide, off2, 1, 0).unwrap();
+    sh_page_set_extent_creates(&mut create_only, wide.len() as u32);
+    body2.write_at(off2, &create_only).unwrap();
+    alloc2.bump = off2 + SH_PAGE_SIZE as u64;
+    let mut staged2 = StagedSlabs::default();
+    let last2 = t2
+        .append_fks_to_pages(
+            body2,
+            &mut alloc2,
+            off2,
+            &[Fk(SH_PAGE_EXTENT_STREAM_MAX as u64 + 1)],
+            &mut staged2,
+        )
+        .unwrap();
+    let created = staged2.staged_page(last2).unwrap();
+    assert_eq!(created[SH_PAGE_OFF_VER], SH_PAGE_EXTENT_VER);
+    assert_eq!(sh_page_history_stats(&created), None);
+    assert_eq!(
+        sh_page_entries(&created).unwrap(),
+        vec![Fk(SH_PAGE_EXTENT_STREAM_MAX as u64 + 1)]
+    );
+}
+
+#[test]
+fn history_extent_refuses_out_of_order_repack_and_appends_forward() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x31]);
+    let n = SH_MEGAKEY_MIN_FKS as u64;
+    let recs: Vec<_> = (1..=n).map(|i| rec(sh, i * 2, 0)).collect();
+    put_create_batch(&t, &recs);
+    let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("257 creates must be an extent");
+    };
+    let mut page = [0u8; SH_PAGE_SIZE];
+    t.ovf_file().read_at(last_page, &mut page).unwrap();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: 3,
+        funded_txo_sum: 30,
+        spent_txo_count: 1,
+        spent_txo_sum: 4,
+    };
+    sh_page_set_history(&mut page, &stats).unwrap();
+    t.ovf_file().write_at(last_page, &page).unwrap();
+    let err = t
+        .put_create_batch_append(&[rec(sh, 1, 0)])
+        .expect_err("a lower fk must not repack history");
+    match err {
+        StoreError::Corrupt(m) => assert_eq!(m, SH_HISTORY_REPACK_NEEDS_DELTA),
+        other => panic!("expected stat-delta Corrupt, got {other}"),
+    }
+    let mut kept = [0u8; SH_PAGE_SIZE];
+    t.ovf_file().read_at(last_page, &mut kept).unwrap();
+    assert_eq!(kept, page);
+    put_create(&t, rec(sh, n * 2 + 2, 0));
+    let ShHeadValue::Extent { last_page: tail } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("forward append must stay an extent");
+    };
+    let mut after = [0u8; SH_PAGE_SIZE];
+    t.ovf_file().read_at(tail, &mut after).unwrap();
+    assert_eq!(after[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
+    let got = sh_page_history_stats(&after).unwrap();
+    assert_eq!(got.tx_count, stats.tx_count + 1);
+    assert_eq!(got.funded_txo_sum, stats.funded_txo_sum);
+    assert_eq!(got.spent_txo_sum, stats.spent_txo_sum);
+    assert_eq!(
+        sh_page_entries(&after).unwrap().last().copied(),
+        Some(Fk(n * 2 + 2))
+    );
 }
 
 /// Page at `off` linking to `next` (0 ends the list).

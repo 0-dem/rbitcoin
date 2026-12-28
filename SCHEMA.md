@@ -872,8 +872,20 @@ compact still merges **heads only** — all ovf keys share
 - Megakey **pages** (4 KiB): `ver=1` header is 8 B `ver:u8 | n_fks:u16 | LAST|page_index u40`
   then ULEB128 `fk0` + ULEB128 gaps. LAST=1 → index is **first** page; LAST=0 →
   **next**. `ver=2` last-in-extent / chain-last adds 16 B: `extent_base:u64` +
-  `extent_n:u32` + reserved (stream starts at 24, max 4072 B). Last-page chunks
-  use that cap; `ver=1` intermediates still fill 4088 B. Mode 11 pack8 stores **last**
+  `extent_n:u32` + create count u32 (`0` = unknown; stream starts at 24, max
+  4072 B). `ver=3` is that same 24 B prefix plus 28 B of chain stats at byte 24:
+  `tx_count:u32`, `funded_txo_count:u32`, `funded_txo_sum:i64`,
+  `spent_txo_count:u32`, `spent_txo_sum:i64`. Its stream starts at 52 (max
+  4044 B) and is one fk per transaction, create or spend, with no per-entry
+  tag. Bit 63 stays clear. A `ver=3` page is history; `ver=2` stays create-only.
+  Connect and bulk pack still emit `ver=2`. An unlink or an out-of-order
+  create that would repack a `ver=3` tail refuses
+  (`scripthash history extent repack needs a stat delta`) instead of writing
+  `ver=2` and dropping the sums. A forward append keeps `ver=3`. This page version does not bump
+  the store schema: the change that first writes a `ver=3` page bumps it in
+  that same change, so an older binary refuses the directory instead of reading
+  the history stream at the `ver=1` offset. Last-page chunks
+  use the ver=2 cap; a history chain uses the 4044 B cap. `ver=1` intermediates still fill 4088 B. Mode 11 pack8 stores **last**
   page off; that page holds `(extent_base, extent_n)`. Query span-reads `extent_n`
   pages then linked-walks a 4 KiB tail. Span pread is capped at 64 MiB; a larger
   or past-EOF `extent_n` falls back to the linked walk so disconnect/unlink can

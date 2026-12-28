@@ -23,9 +23,10 @@ use crate::scripthash_mphf::MphfHead;
 use crate::scripthash_overflow::wipe_legacy_fullsize_overflow;
 use crate::scripthash_pages::{
     sh_page_as_array, sh_page_chunk_ranges, sh_page_decode_slice_into, sh_page_entries_into,
-    sh_page_extent, sh_page_first_off, sh_page_is_last, sh_page_last_fk, sh_page_next,
-    sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_set_next, sh_page_try_append,
-    SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
+    sh_page_extent, sh_page_first_off, sh_page_history_stats, sh_page_is_last, sh_page_last_fk,
+    sh_page_next, sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_pack_history_last_fks,
+    sh_page_set_next, sh_page_try_append, SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_SIZE,
+    SH_PAGE_STREAM_MAX,
 };
 use crate::scripthash_slabs::{
     decode_slab_payload_into, encode_slab_payload_into, slab_class_for_n_fks_with_slack,
@@ -403,6 +404,22 @@ impl StagedSlabs {
     pub fn write(&mut self, off: u64, bytes: &[u8]) {
         self.writes.push((off, bytes.len()));
         self.bytes.extend_from_slice(bytes);
+    }
+
+    /// Last staged image at `off`, when one was staged at this length.
+    #[doc(hidden)]
+    pub fn staged_page(&self, off: u64) -> Option<[u8; SH_PAGE_SIZE]> {
+        let mut at = 0usize;
+        let mut found = None;
+        for &(write_off, len) in &self.writes {
+            if write_off == off && len == SH_PAGE_SIZE {
+                let mut page = [0u8; SH_PAGE_SIZE];
+                page.copy_from_slice(&self.bytes[at..at + len]);
+                found = Some(page);
+            }
+            at += len;
+        }
+        found
     }
 
     #[doc(hidden)]
@@ -2419,6 +2436,17 @@ impl ScriptHashTable {
         Ok(())
     }
 
+    /// A history tail's sums are not recoverable from the fk list. Repacking
+    /// it as ver=2 would drop them.
+    fn refuse_history_repack(&self, body: &TableFile, last_page: u64) -> Result<(), StoreError> {
+        let mut page = [0u8; SH_PAGE_SIZE];
+        body.read_at(last_page, &mut page)?;
+        if sh_page_history_stats(sh_page_as_array(&page)?).is_some() {
+            return Err(StoreError::Corrupt(SH_HISTORY_REPACK_NEEDS_DELTA));
+        }
+        Ok(())
+    }
+
     fn plan_key_creates(
         &self,
         body: &TableFile,
@@ -2451,6 +2479,9 @@ impl ScriptHashTable {
                 merged.extend_from_slice(&above);
                 merged.sort_unstable_by_key(|fk| fk.0);
                 let old_frees = Self::collect_old_slabs(body, cur)?;
+                if let ShHeadValue::Extent { last_page } = cur {
+                    self.refuse_history_repack(body, *last_page)?;
+                }
                 return Ok(Some(KeyCreateWork::Rewrite {
                     merged,
                     added,
@@ -3306,9 +3337,10 @@ impl ScriptHashTable {
 
     /// Append `tail` FKs onto an existing chain ending at `last_page`.
     ///
-    /// The last page is ver=2 with no successor. A zero creates counter is
-    /// recounted from the pages. A ver=1 tail is not produced here: the
-    /// extent check already rejected it.
+    /// The last page is ver=2 or ver=3 with no successor. A zero creates
+    /// counter is recounted from the pages. A ver=1 tail is not produced
+    /// here: the extent check already rejected it. A ver=3 page that overflows
+    /// stays ver=3: the new last page carries the same sums and one more row.
     #[doc(hidden)]
     pub fn append_fks_to_pages(
         &self,
@@ -3340,6 +3372,9 @@ impl ScriptHashTable {
             creates = u32::try_from(existing.len()).unwrap_or(u32::MAX);
         }
         for fk in tail {
+            // Captured before try_append. A full ver=3 page is unchanged on
+            // `false`, so this is the stats the new last page must carry.
+            let carried = sh_page_history_stats(&page);
             if !sh_page_try_append(&mut page, *fk)? {
                 let new_off = self.alloc_page(body, alloc, &mut staged.gaps)?;
                 sh_page_set_next(&mut page, new_off)?;
@@ -3354,7 +3389,15 @@ impl ScriptHashTable {
                 let glued = last == extent_last
                     && new_off == base.saturating_add(u64::from(n) * SH_PAGE_SIZE as u64);
                 n = if glued { n.saturating_add(1) } else { n };
-                sh_page_pack_extent_last_fks(&mut page, &[fk.0], base, n, 0)?;
+                if let Some(mut stats) = carried {
+                    stats.tx_count = stats
+                        .tx_count
+                        .checked_add(1)
+                        .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+                    sh_page_pack_history_last_fks(&mut page, &[fk.0], base, n, 0, &stats)?;
+                } else {
+                    sh_page_pack_extent_last_fks(&mut page, &[fk.0], base, n, 0)?;
+                }
                 if creates > 0 {
                     creates = creates.saturating_add(1);
                     crate::scripthash_pages::sh_page_set_extent_creates(&mut page, creates);
