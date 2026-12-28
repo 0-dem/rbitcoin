@@ -8,6 +8,49 @@ use super::*;
 use rbitcoin_store::{output_flags, script_hash, spent_abs, IdxBodyMode, SpendSlotRun};
 use std::sync::Arc;
 
+fn history_script_pays(scripthash: &[u8; 32], script: &[u8]) -> bool {
+    script_hash(script) == *scripthash
+        && !electrs_skips_script(script)
+        && !rbitcoin_consensus::policy::is_unspendable(script)
+}
+
+fn sats_i64(value: u64) -> Result<i64, QueryError> {
+    i64::try_from(value).map_err(|_| StoreError::Corrupt("output value too large"))
+}
+
+fn balance_from_totals(stats: &ScriptHashChainStats) -> ScriptHashBalance {
+    ScriptHashBalance {
+        confirmed: stats.funded_txo_sum.saturating_sub(stats.spent_txo_sum),
+        unconfirmed: 0,
+    }
+}
+
+fn chain_stats_from_header(
+    stats: &rbitcoin_store::scripthash_pages::ShHistoryStats,
+) -> ScriptHashChainStats {
+    ScriptHashChainStats {
+        tx_count: stats.tx_count,
+        funded_txo_count: stats.funded_txo_count,
+        funded_txo_sum: stats.funded_txo_sum,
+        spent_txo_count: stats.spent_txo_count,
+        spent_txo_sum: stats.spent_txo_sum,
+    }
+}
+
+/// Fks of one history page, already in [`HistoryFilter`] order.
+struct HistoryFkPage {
+    fks: Vec<Fk>,
+    cursor_missing: bool,
+}
+
+/// A limited page with no height window and no cursor reads only its edge.
+fn history_filter_is_edge(filter: &HistoryFilter) -> bool {
+    filter.limit.is_some()
+        && filter.from_height == 0
+        && filter.to_height.is_none()
+        && filter.after_txid.is_none()
+}
+
 /// Whether mempool/electrs, run without `--index-unspendables`, leaves an
 /// output paying `script` out of every scripthash view: its first opcode is
 /// of class `ReturnOp` or `IllegalOp` in the legacy context (mempool/electrs
@@ -2480,6 +2523,9 @@ impl Query {
         filter: &HistoryFilter,
         view: &ChainView,
     ) -> Result<FilteredHistory<ScriptHashHistoryItem>, QueryError> {
+        if let Some(page) = self.history_page(scripthash, filter, view)? {
+            return Ok(page);
+        }
         if self.newest_limited_page(filter) {
             let page = self.newest_limited_summaries(scripthash, filter, view)?;
             return Ok(FilteredHistory {
@@ -2572,6 +2618,9 @@ impl Query {
         ) -> Result<FilteredHistory<T>, QueryError>,
         project: impl Fn(&[ShJoinedOut], &HistoryFilter) -> FilteredHistory<T>,
     ) -> Result<FilteredHistory<T>, QueryError> {
+        if self.history_stats_of(scripthash)?.is_some() {
+            return limited(self, scripthash, filter, view);
+        }
         if self.page_without_full_slot(scripthash, filter, slot, view)? {
             return limited(self, scripthash, filter, view);
         }
@@ -2591,6 +2640,23 @@ impl Query {
         filter: &HistoryFilter,
         view: &ChainView,
     ) -> Result<FilteredHistory<ScriptHashTxSummary>, QueryError> {
+        if self.history_stats_of(scripthash)?.is_some() {
+            let _admit = self.history_read_admit(scripthash, filter)?;
+            let page = self.finish_history_page(scripthash, filter, view)?;
+            let mut rows = Vec::with_capacity(page.rows.len());
+            for item in page.rows {
+                rows.push(ScriptHashTxSummary {
+                    txid: item.txid,
+                    value: self.history_tx_net(scripthash, item.tx_fk)?,
+                    height: item.height,
+                    tx_fk: item.tx_fk,
+                });
+            }
+            return Ok(FilteredHistory {
+                rows,
+                cursor_missing: page.cursor_missing,
+            });
+        }
         if self.newest_limited_page(filter) {
             return self.newest_limited_summaries(scripthash, filter, view);
         }
@@ -2726,6 +2792,11 @@ impl Query {
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<ScriptHashBalance, QueryError> {
+        if self.history_stats_of(scripthash)?.is_some() {
+            return Ok(balance_from_totals(
+                &self.history_totals_in(scripthash, view)?,
+            ));
+        }
         let joined = self.sh_join(scripthash, ShJoinNeed::BALANCE, None, view)?;
         self.balance_from_joined(&joined)
     }
@@ -2736,8 +2807,11 @@ impl Query {
         scripthash: &[u8; 32],
         slot: &mut Option<Arc<ShJoinSlot>>,
     ) -> Result<ScriptHashBalance, QueryError> {
-        self.ensure_sh_join_slot(scripthash, slot)?;
-        self.scripthash_balance_from_slot(slot)
+        let Some(view) = self.pin_sh_chain_view()? else {
+            *slot = None;
+            return Ok(ScriptHashBalance::default());
+        };
+        self.scripthash_balance_slot_in(scripthash, slot, &view)
     }
 
     /// Slot-aware [`Self::scripthash_balance`] at a caller-pinned view.
@@ -2747,6 +2821,11 @@ impl Query {
         slot: &mut Option<Arc<ShJoinSlot>>,
         view: &ChainView,
     ) -> Result<ScriptHashBalance, QueryError> {
+        if self.history_stats_of(scripthash)?.is_some() {
+            return Ok(balance_from_totals(
+                &self.history_totals_in(scripthash, view)?,
+            ));
+        }
         self.ensure_sh_join_slot_in(scripthash, slot, view)?;
         self.scripthash_balance_from_slot(slot)
     }
@@ -2831,6 +2910,9 @@ impl Query {
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
+        if self.history_stats_of(scripthash)?.is_some() {
+            return self.history_listunspent(scripthash, view);
+        }
         let mut joined = self.sh_join(scripthash, ShJoinNeed::LISTUNSPENT, None, view)?;
         self.fill_create_txids(&mut joined, true)?;
         self.listunspent_from_joined(&joined)
@@ -2842,8 +2924,11 @@ impl Query {
         scripthash: &[u8; 32],
         slot: &mut Option<Arc<ShJoinSlot>>,
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
-        self.ensure_sh_join_slot(scripthash, slot)?;
-        self.scripthash_listunspent_from_slot(slot)
+        let Some(view) = self.pin_sh_chain_view()? else {
+            *slot = None;
+            return Ok(Vec::new());
+        };
+        self.scripthash_listunspent_slot_in(scripthash, slot, &view)
     }
 
     /// Slot-aware [`Self::scripthash_listunspent`] at a caller-pinned view.
@@ -2853,6 +2938,9 @@ impl Query {
         slot: &mut Option<Arc<ShJoinSlot>>,
         view: &ChainView,
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
+        if self.history_stats_of(scripthash)?.is_some() {
+            return self.history_listunspent(scripthash, view);
+        }
         self.ensure_sh_join_slot_in(scripthash, slot, view)?;
         self.scripthash_listunspent_from_slot(slot)
     }
@@ -2893,6 +2981,7 @@ impl Query {
     /// Confirmed chain_stats for Esplora address/scripthash routes.
     ///
     /// One expand+spend join (same walk as history / balance / listunspent).
+    /// A history key returns the last-page header and does not join.
     pub fn scripthash_chain_stats(
         &self,
         scripthash: &[u8; 32],
@@ -2909,8 +2998,456 @@ impl Query {
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<ScriptHashChainStats, QueryError> {
+        if self.history_stats_of(scripthash)?.is_some() {
+            return self.history_totals_in(scripthash, view);
+        }
         let joined = self.sh_join(scripthash, ShJoinNeed::CHAIN_STATS, None, view)?;
         self.chain_stats_from_joined(&joined)
+    }
+
+    fn history_stats_of(
+        &self,
+        scripthash: &[u8; 32],
+    ) -> Result<Option<rbitcoin_store::scripthash_pages::ShHistoryStats>, QueryError> {
+        self.sh_read_latching(|| self.store.scripthash.history_stats(scripthash))
+    }
+
+    /// Create count on a history key: the last-page counter, plus pending
+    /// creates. Does not load the newest row. That row may be a spend.
+    fn history_create_count(&self, scripthash: &[u8; 32]) -> Result<u32, QueryError> {
+        let durable = self.sh_create_count(scripthash)?;
+        let pending =
+            u32::try_from(self.pending_sh_create_fks(scripthash).len()).unwrap_or(u32::MAX);
+        Ok(durable.saturating_add(pending))
+    }
+
+    /// Rows a history read may have to walk: the longer of the create count
+    /// and the history `tx_count`. A spend-heavy key is not a one-create key.
+    fn history_admit_count(&self, scripthash: &[u8; 32]) -> Result<u32, QueryError> {
+        let creates = self.history_create_count(scripthash)?;
+        let tx_count = self
+            .history_stats_of(scripthash)?
+            .map(|stats| stats.tx_count)
+            .unwrap_or(0);
+        Ok(creates.max(tx_count))
+    }
+
+    /// The stored header matches `view` when the index has not applied a
+    /// later block. An older pin recomputes from the rows that view confirms.
+    fn history_header_covers(&self, view: &ChainView) -> bool {
+        self.sh_visible_through_height()
+            .is_some_and(|through| view.height.0 >= through)
+    }
+
+    fn history_totals_in(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<ScriptHashChainStats, QueryError> {
+        if self.history_header_covers(view) {
+            let stats = self
+                .history_stats_of(scripthash)?
+                .ok_or(StoreError::Corrupt("invariant: SH history header missing"))?;
+            return Ok(chain_stats_from_header(&stats));
+        }
+        let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
+        self.history_stats_from_rows(scripthash, view)
+    }
+
+    fn history_stats_from_rows(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<ScriptHashChainStats, QueryError> {
+        let items = self.history_confirmed_items(scripthash, view)?;
+        let mut stats = ScriptHashChainStats {
+            tx_count: u32::try_from(items.len()).unwrap_or(u32::MAX),
+            ..ScriptHashChainStats::default()
+        };
+        for item in &items {
+            self.accumulate_history_row(scripthash, item.tx_fk, &mut stats)?;
+        }
+        Ok(stats)
+    }
+
+    fn accumulate_history_row(
+        &self,
+        scripthash: &[u8; 32],
+        fk: Fk,
+        stats: &mut ScriptHashChainStats,
+    ) -> Result<(), QueryError> {
+        let (_tx, outputs) = self.store.get_tx_meta_and_outputs(fk)?;
+        for out in &outputs {
+            if !history_script_pays(scripthash, &out.script) {
+                continue;
+            }
+            stats.funded_txo_count = stats.funded_txo_count.saturating_add(1);
+            stats.funded_txo_sum = stats.funded_txo_sum.saturating_add(sats_i64(out.value)?);
+        }
+        for (create_fk, vout) in self.tx_prevouts_for_fk(fk)? {
+            if create_fk.is_null() {
+                continue;
+            }
+            self.accumulate_history_spend(scripthash, create_fk, vout, stats)?;
+        }
+        Ok(())
+    }
+
+    fn accumulate_history_spend(
+        &self,
+        scripthash: &[u8; 32],
+        create_fk: Fk,
+        vout: u32,
+        stats: &mut ScriptHashChainStats,
+    ) -> Result<(), QueryError> {
+        let prevs = self.store.get_tx_outputs_at(create_fk, &[vout])?;
+        let Some((_, prev)) = prevs.into_iter().find(|(v, _)| *v == vout) else {
+            return Ok(());
+        };
+        if !history_script_pays(scripthash, &prev.script) {
+            return Ok(());
+        }
+        stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
+        stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(sats_i64(prev.value)?);
+        Ok(())
+    }
+
+    /// Confirmed rows of a history list, in list order. Rows that are not on
+    /// the best chain are left out. The caller has already seen a ver=3 tail.
+    fn history_confirmed_items(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Vec<ScriptHashHistoryItem>, QueryError> {
+        let fks = self.sh_create_fks(scripthash)?;
+        let strong = self.history_strong_prefix(&fks, view, None)?;
+        self.history_items_of(&strong)
+    }
+
+    /// `Some` when `scripthash` is a history key: the page comes from the list.
+    /// An unpaged read still takes the create cap. A limited page does not,
+    /// and it loads txids only for the rows it returns.
+    fn history_page(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        view: &ChainView,
+    ) -> Result<Option<FilteredHistory<ScriptHashHistoryItem>>, QueryError> {
+        if self.history_stats_of(scripthash)?.is_none() {
+            return Ok(None);
+        }
+        let _admit = self.history_read_admit(scripthash, filter)?;
+        Ok(Some(self.finish_history_page(scripthash, filter, view)?))
+    }
+
+    /// Cap an unpaged history read. A limited page skips the cap and takes
+    /// the heavy turn when the list is longer than one Esplora page.
+    fn history_read_admit(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+    ) -> Result<JoinAdmit, QueryError> {
+        let creates = self.history_admit_count(scripthash)?;
+        let Some(limit) = filter.limit else {
+            return self.creates_admit(creates);
+        };
+        let over = usize::try_from(creates).map_or(true, |n| Self::longer_than_page(n, limit));
+        if over {
+            return self.heavy_turn(creates);
+        }
+        Ok(JoinAdmit {
+            heavy: false,
+            _turn: None,
+        })
+    }
+
+    fn finish_history_page(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        view: &ChainView,
+    ) -> Result<FilteredHistory<ScriptHashHistoryItem>, QueryError> {
+        let mut owned = filter.clone();
+        if owned.after_at.is_none() && owned.after_txid.is_some() {
+            let Some(scan) = self.newest_page_scan(&owned, view)? else {
+                return Ok(FilteredHistory {
+                    rows: Vec::new(),
+                    cursor_missing: true,
+                });
+            };
+            owned.after_at = scan.after.map(|fk| (i64::from(scan.high), fk));
+        }
+        let fks = self.sh_create_fks(scripthash)?;
+        let page = self.pick_history_fks(&fks, &owned, view)?;
+        Ok(FilteredHistory {
+            rows: self.history_items_of(&page.fks)?,
+            cursor_missing: page.cursor_missing,
+        })
+    }
+
+    /// Confirmed fks from the start of `fks`, in list order. `stop` ends the
+    /// scan once that many are kept.
+    fn history_strong_prefix(
+        &self,
+        fks: &[Fk],
+        view: &ChainView,
+        stop: Option<usize>,
+    ) -> Result<Vec<Fk>, QueryError> {
+        let mut strong = Vec::new();
+        for fk in fks {
+            if !self.confirmed_strong_in(*fk, view)? {
+                continue;
+            }
+            strong.push(*fk);
+            if stop.is_some_and(|n| strong.len() == n) {
+                break;
+            }
+        }
+        Ok(strong)
+    }
+
+    /// Confirmed fks from the end of `fks`, newest first, at most `stop`.
+    fn history_strong_suffix(
+        &self,
+        fks: &[Fk],
+        view: &ChainView,
+        stop: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        let mut strong = Vec::new();
+        for fk in fks.iter().rev() {
+            if !self.confirmed_strong_in(*fk, view)? {
+                continue;
+            }
+            strong.push(*fk);
+            if strong.len() == stop {
+                break;
+            }
+        }
+        Ok(strong)
+    }
+
+    /// The edge of a limited page: list order is chain order, so the page is
+    /// a prefix or a suffix of the confirmed rows.
+    fn history_edge_fks(
+        &self,
+        fks: &[Fk],
+        filter: &HistoryFilter,
+        view: &ChainView,
+    ) -> Result<Vec<Fk>, QueryError> {
+        let Some(limit) = filter.limit else {
+            return self.history_strong_prefix(fks, view, None);
+        };
+        match filter.order {
+            HistoryOrder::HeightAsc => self.history_strong_prefix(fks, view, Some(limit)),
+            HistoryOrder::NewestFirst => {
+                let mut page = self.history_strong_suffix(fks, view, limit)?;
+                page.reverse();
+                Ok(page)
+            }
+        }
+    }
+
+    /// Confirmed fks inside the filter's height window. No window clones
+    /// `fks`. List order stays list order.
+    fn history_in_window(&self, fks: &[Fk], filter: &HistoryFilter) -> Result<Vec<Fk>, QueryError> {
+        if filter.from_height == 0 && filter.to_height.is_none() {
+            return Ok(fks.to_vec());
+        }
+        let heights = self.tx_heights_checked(fks)?;
+        let from = i64::from(filter.from_height);
+        let mut out = Vec::new();
+        for (fk, height) in fks.iter().zip(heights) {
+            let Some(height) = height else {
+                return Err(StoreError::Corrupt(
+                    "invariant: SH history row missing height",
+                ));
+            };
+            let height = i64::from(height);
+            if height < from {
+                continue;
+            }
+            if filter.to_height.is_some_and(|to| height >= to) {
+                continue;
+            }
+            out.push(*fk);
+        }
+        Ok(out)
+    }
+
+    fn pick_history_fks(
+        &self,
+        fks: &[Fk],
+        filter: &HistoryFilter,
+        view: &ChainView,
+    ) -> Result<HistoryFkPage, QueryError> {
+        let oldest = if history_filter_is_edge(filter) {
+            self.history_edge_fks(fks, filter, view)?
+        } else {
+            let strong = self.history_strong_prefix(fks, view, None)?;
+            self.history_in_window(&strong, filter)?
+        };
+        self.cut_history_page(oldest, filter)
+    }
+
+    /// `oldest` is chain order. The result is filter order, after the cursor,
+    /// truncated to `limit`. The cursor is an fk, so the cut does not load txids.
+    fn cut_history_page(
+        &self,
+        mut oldest: Vec<Fk>,
+        filter: &HistoryFilter,
+    ) -> Result<HistoryFkPage, QueryError> {
+        let mut cursor_missing = false;
+        if filter.after_txid.is_some() {
+            let (kept, missing) = self.drop_history_cursor(&oldest, filter)?;
+            oldest = kept;
+            cursor_missing = missing;
+        }
+        if filter.order == HistoryOrder::NewestFirst {
+            oldest.reverse();
+        }
+        if let Some(limit) = filter.limit {
+            oldest.truncate(limit);
+        }
+        Ok(HistoryFkPage {
+            fks: oldest,
+            cursor_missing,
+        })
+    }
+
+    /// `oldest` is increasing fk order. A cursor in the list drops that row
+    /// and keeps the side the order still wants. A missing cursor keeps older
+    /// rows only when the filter says so.
+    fn drop_history_cursor(
+        &self,
+        oldest: &[Fk],
+        filter: &HistoryFilter,
+    ) -> Result<(Vec<Fk>, bool), QueryError> {
+        let Some((_, cursor)) = filter.after_at else {
+            return self.history_cursor_absent(oldest, filter);
+        };
+        if oldest.binary_search_by_key(&cursor.0, |fk| fk.0).is_err() {
+            return self.history_cursor_absent(oldest, filter);
+        }
+        let kept = match filter.order {
+            HistoryOrder::HeightAsc => oldest
+                .iter()
+                .copied()
+                .filter(|fk| fk.0 > cursor.0)
+                .collect(),
+            HistoryOrder::NewestFirst => oldest
+                .iter()
+                .copied()
+                .filter(|fk| fk.0 < cursor.0)
+                .collect(),
+        };
+        Ok((kept, false))
+    }
+
+    /// `after_txid` is not in this list. A merged page may keep older rows.
+    /// Fk order is chain order, so an older row has the smaller fk.
+    fn history_cursor_absent(
+        &self,
+        ordered: &[Fk],
+        filter: &HistoryFilter,
+    ) -> Result<(Vec<Fk>, bool), QueryError> {
+        if !filter.after_absent_keeps_older {
+            return Ok((Vec::new(), true));
+        }
+        let Some((_, fk)) = filter.after_at else {
+            return Ok((ordered.to_vec(), true));
+        };
+        let kept = ordered.iter().copied().filter(|row| row.0 < fk.0).collect();
+        Ok((kept, true))
+    }
+
+    fn history_items_of(&self, fks: &[Fk]) -> Result<Vec<ScriptHashHistoryItem>, QueryError> {
+        if fks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let heights = self.tx_heights_checked(fks)?;
+        let txids = self.txids_checked(fks)?;
+        let mut items = Vec::with_capacity(fks.len());
+        for (i, fk) in fks.iter().enumerate() {
+            let Some(height) = heights[i] else {
+                return Err(StoreError::Corrupt(
+                    "invariant: SH history row missing height",
+                ));
+            };
+            items.push(ScriptHashHistoryItem {
+                height: i64::from(height),
+                txid: txids[i],
+                tx_fk: *fk,
+                fee: None,
+            });
+        }
+        Ok(items)
+    }
+
+    /// Net sats this transaction moved for `scripthash`: outputs it pays,
+    /// minus prevouts it spends. Unspendable and electrs-skipped scripts
+    /// are not coins.
+    fn history_tx_net(&self, scripthash: &[u8; 32], fk: Fk) -> Result<i64, QueryError> {
+        let (_tx, outputs) = self.store.get_tx_meta_and_outputs(fk)?;
+        let mut net = 0i64;
+        for out in &outputs {
+            if !history_script_pays(scripthash, &out.script) {
+                continue;
+            }
+            net = net.saturating_add(sats_i64(out.value)?);
+        }
+        for (create_fk, vout) in self.tx_prevouts_for_fk(fk)? {
+            if create_fk.is_null() {
+                continue;
+            }
+            let prevs = self.store.get_tx_outputs_at(create_fk, &[vout])?;
+            let Some((_, prev)) = prevs.into_iter().find(|(v, _)| *v == vout) else {
+                continue;
+            };
+            if !history_script_pays(scripthash, &prev.script) {
+                continue;
+            }
+            net = net.saturating_sub(sats_i64(prev.value)?);
+        }
+        Ok(net)
+    }
+
+    /// Unspent outputs of a history key. The create cap still applies: this
+    /// reads every confirmed row. A limited history page does not.
+    fn history_listunspent(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
+        let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
+        let items = self.history_confirmed_items(scripthash, view)?;
+        let mut out = Vec::new();
+        for item in &items {
+            let (_tx, outputs) = self.store.get_tx_meta_and_outputs(item.tx_fk)?;
+            for (vout, output) in outputs.into_iter().enumerate() {
+                if !history_script_pays(scripthash, &output.script) {
+                    continue;
+                }
+                let vout = u32::try_from(vout).unwrap_or(u32::MAX);
+                let spent = self.store.has_confirmed_strong_spender_create_at(
+                    item.tx_fk,
+                    vout,
+                    None,
+                    Some(view.height.0),
+                )?;
+                if spent {
+                    continue;
+                }
+                out.push(ScriptHashUtxo {
+                    tx_hash: item.txid,
+                    tx_pos: vout,
+                    height: item.height,
+                    value: sats_i64(output.value)?,
+                    create_tx_fk: item.tx_fk,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.height.cmp(&b.height).then(a.tx_pos.cmp(&b.tx_pos)));
+        Ok(out)
     }
 
     /// Slot-aware [`Self::scripthash_chain_stats`].
@@ -2919,11 +3456,11 @@ impl Query {
         scripthash: &[u8; 32],
         slot: &mut Option<Arc<ShJoinSlot>>,
     ) -> Result<ScriptHashChainStats, QueryError> {
-        self.ensure_sh_join_slot(scripthash, slot)?;
-        let Some(recs) = slot.as_ref() else {
+        let Some(view) = self.pin_sh_chain_view()? else {
+            *slot = None;
             return Ok(ScriptHashChainStats::default());
         };
-        self.chain_stats_from_joined(&recs.joined)
+        self.scripthash_chain_stats_slot_in(scripthash, slot, &view)
     }
 
     /// Slot-aware [`Self::scripthash_chain_stats`] at a caller-pinned view.
@@ -2933,6 +3470,9 @@ impl Query {
         slot: &mut Option<Arc<ShJoinSlot>>,
         view: &ChainView,
     ) -> Result<ScriptHashChainStats, QueryError> {
+        if self.history_stats_of(scripthash)?.is_some() {
+            return self.history_totals_in(scripthash, view);
+        }
         self.ensure_sh_join_slot_in(scripthash, slot, view)?;
         let Some(recs) = slot.as_ref() else {
             return Ok(ScriptHashChainStats::default());
@@ -2964,6 +3504,11 @@ pub struct ShHistoryWalk {
     decoded_outputs: u64,
     held: BTreeMap<(u32, u64), [u8; 32]>,
     done: bool,
+    /// Set once. A history key streams its list and does not join.
+    classified: bool,
+    from_history: bool,
+    loaded: bool,
+    history_fks: Vec<Fk>,
 }
 
 impl ShHistoryWalk {
@@ -2978,6 +3523,10 @@ impl ShHistoryWalk {
             decoded_outputs: 0,
             held: BTreeMap::new(),
             done: false,
+            classified: false,
+            from_history: false,
+            loaded: false,
+            history_fks: Vec::new(),
         }
     }
 
@@ -2989,6 +3538,15 @@ impl ShHistoryWalk {
     ) -> Result<Option<Vec<ScriptHashHistoryItem>>, QueryError> {
         if self.done {
             return Ok(None);
+        }
+        if !self.classified {
+            self.classified = true;
+            if q.history_stats_of(&self.scripthash)?.is_some() {
+                self.from_history = true;
+            }
+        }
+        if self.from_history {
+            return self.next_history_rows(q);
         }
         let mut scan = ShWaveScan::uncapped_heavy(q, &self.scripthash, &self.view)?;
         if self.creates.is_none() {
@@ -3053,6 +3611,38 @@ impl ShHistoryWalk {
                 })
                 .collect(),
         ))
+    }
+
+    fn next_history_rows(
+        &mut self,
+        q: &Query,
+    ) -> Result<Option<Vec<ScriptHashHistoryItem>>, QueryError> {
+        let _admit = q.heavy_turn(q.history_admit_count(&self.scripthash)?)?;
+        if !self.loaded {
+            let fks = q.sh_create_fks(&self.scripthash)?;
+            self.history_fks = q.history_strong_prefix(&fks, &self.view, None)?;
+            self.loaded = true;
+        }
+        if self.next >= self.history_fks.len() {
+            if !self.view.still_live(q)? {
+                return Err(StoreError::Stale("chain view moved"));
+            }
+            self.done = true;
+            return Ok(None);
+        }
+        let end = self
+            .next
+            .saturating_add(self.wave)
+            .min(self.history_fks.len());
+        let rows = q.history_items_of(&self.history_fks[self.next..end])?;
+        self.next = end;
+        if self.next >= self.history_fks.len() {
+            self.done = true;
+        }
+        if !self.view.still_live(q)? {
+            return Err(StoreError::Stale("chain view moved"));
+        }
+        Ok(Some(rows))
     }
 
     fn creates_by_height(
