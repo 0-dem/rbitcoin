@@ -135,6 +135,21 @@ fn advertise_then_self_announce(hub: &Arc<PeerHub>) {
     }
 }
 
+/// `hidden` is `book` after a net that `dropped` sits on was turned off.
+fn assert_drop_keeps_order_and_takes_source(
+    book: &rbitcoin_net::seeds::AddrMan,
+    hidden: &rbitcoin_net::seeds::AddrMan,
+    dropped: rbitcoin_net::NetAddr,
+) {
+    let kept: Vec<_> = book.order.iter().copied().filter(|a| *a != dropped).collect();
+    assert_eq!(hidden.order, kept, "turning a net off keeps the other rows in order");
+    assert_eq!(
+        hidden.source_tally().0,
+        book.source_tally().0 - 1,
+        "the dropped row takes its source"
+    );
+}
+
 fn only_net_dials_and_peers_file(am: &Mutex<rbitcoin_net::seeds::AddrMan>, overlays: [rbitcoin_net::NetAddr; 3]) {
     use rbitcoin_net::netaddr::OnlyNet;
     let [onion, i2p, cjdns] = overlays;
@@ -161,6 +176,7 @@ fn only_net_dials_and_peers_file(am: &Mutex<rbitcoin_net::seeds::AddrMan>, overl
         hidden.entries().iter().all(|e| e.addr != cjdns),
         "turning CJDNS off drops the row"
     );
+    assert_drop_keeps_order_and_takes_source(&book, &hidden, cjdns);
 
     let mut only = book.clone();
     only.set_only_net(vec![OnlyNet::Onion]);

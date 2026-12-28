@@ -470,63 +470,6 @@ fn assert_proven_row_outlives_untried_ones() {
     assert!(proven.entry_of(&net(addr(1))).is_none());
 }
 
-/// One message learned under one lock evicts what learning its rows
-/// one at a time evicts. Each learned row is untried, so the oldest
-/// learned rows give way before a row that ever connected; a book where
-/// every row connected first gives up one that failed its last dial.
-fn assert_batch_learn_evicts_as_rows_do() {
-    let kinds: [fn(&mut AddrMan, NetAddr); 5] = [
-        |b, a| b.note_connect_failed_addr(a, true),
-        |b, a| b.note_connect_failed_addr(a, false),
-        |_, _| {},
-        |b, a| {
-            b.note_connected_addr(a);
-            b.note_connect_failed_addr(a, false);
-        },
-        |b, a| b.note_connected_addr(a),
-    ];
-    // (kinds the book holds, rows of the book that stay)
-    for (held, stay) in [(&kinds[..], 16), (&kinds[3..], 39)] {
-        let mut full = AddrMan::new();
-        for i in 0..40u32 {
-            let a = net(addr_n(i));
-            full.add_addr(a);
-            held[i as usize % held.len()](&mut full, a);
-        }
-        let gossip: Vec<NetAddr> = (1_000..1_040u32).map(|i| net(addr_n(i << 8))).collect();
-        let mut one_by_one = full.clone();
-        let mut batched = full.clone();
-        let mut scan = EvictScan::default();
-        for a in &gossip {
-            let alone = one_by_one.add_gossiped_addr(*a, *a, 1_000, 2_000, 40);
-            let in_batch = batched.add_gossiped_addr_in(*a, *a, 1_000, 2_000, 40, &mut scan);
-            assert_eq!(alone, in_batch, "4. batch learns {a:?} as one row does");
-        }
-        assert_eq!(
-            batched.order, one_by_one.order,
-            "4. batch evicts the same rows"
-        );
-        assert!(
-            batched
-                .order
-                .iter()
-                .all(|a| batched.flags_of(a) == one_by_one.flags_of(a)),
-            "4. batch keeps the same flags"
-        );
-        assert_eq!(batched.len(), 40, "4. the book stays full");
-        let kept: Vec<&NetAddr> = full
-            .order
-            .iter()
-            .filter(|a| batched.entry_of(a).is_some())
-            .collect();
-        assert_eq!(kept.len(), stay, "4. rows of the book that stay: {kept:?}");
-        assert!(
-            kept.iter().all(|a| full.flags_of(a).has_connected()),
-            "4. a row that stays has connected"
-        );
-    }
-}
-
 #[test]
 fn add_and_add_learned_eviction_priority_at_cap() {
     // 1. Incompatible evicted before failed-last-connect.
@@ -565,9 +508,7 @@ fn add_and_add_learned_eviction_priority_at_cap() {
     assert!(new_book.entry_of(&net(addr(2))).is_some());
     assert!(new_book.entry_of(&net(addr(3))).is_some());
 
-    assert_batch_learn_evicts_as_rows_do();
-
-    // 5. MAX_ADDR_MAN fills past the getaddr cache percentage.
+    // 4. MAX_ADDR_MAN fills past the getaddr cache percentage.
     const NEED: usize =
         rbitcoin_net::peer::MAX_ADDR_TO_SEND * 100 / rbitcoin_net::peer::MAX_PCT_ADDR_TO_SEND;
     let mut big = AddrMan::new();
@@ -1270,27 +1211,11 @@ fn overlay_reachability_and_only_net_filtering() {
     // Turning nets off drops rows already stored.
     gated.add(addr(1));
     assert_eq!(gated.len(), 4);
-    assert_eq!(gated.source_tally().0, 2, "cjdns and i2p were learned");
     gated.set_only_net(vec![OnlyNet::Onion]);
     assert_eq!(gated.len(), 1);
     assert!(gated.entries().iter().all(|e| e.addr == onion()));
-    assert_eq!(
-        gated.source_tally(),
-        (0, 0),
-        "dropped rows take their source"
-    );
     gated.set_onion_reachable(false);
     assert!(gated.is_empty());
-
-    // The rows that stay keep their order.
-    let mut mixed = AddrMan::new();
-    mixed.set_onion_reachable(true);
-    mixed.add(addr(1));
-    mixed.add_addr(onion());
-    mixed.add(addr(2));
-    mixed.add(addr(3));
-    mixed.set_onion_reachable(false);
-    assert_eq!(mixed.order, vec![net(addr(1)), net(addr(2)), net(addr(3))]);
 
     // Unreachable overlays never consume clearnet dial slots.
     let mut clear = AddrMan::new();

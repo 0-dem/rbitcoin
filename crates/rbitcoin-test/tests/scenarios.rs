@@ -3017,6 +3017,35 @@ fn block_cache_and_mempool_hub_surface() {
     );
     assert!(!cache.has_body(&blocks[0].block_hash()));
     assert!(cache.hash_at_height(0).is_some(), "hash chain retained");
+    // Exactly the last 4 heights keep a body, also after the tip is replaced.
+    let tip_h = maturity + 1;
+    let bodies_at = |cache: &BlockCache| -> Vec<u32> {
+        (0..=tip_h)
+            .filter(|&h| {
+                cache
+                    .hash_at_height(h)
+                    .is_some_and(|hash| cache.has_body(&hash))
+            })
+            .collect()
+    };
+    assert_eq!(
+        bodies_at(&cache),
+        (tip_h - 3..=tip_h).collect::<Vec<_>>(),
+        "body window"
+    );
+    let sibling = mine_regtest_block(
+        blocks[blocks.len() - 2].block_hash(),
+        tip_time + 601,
+        tip_h,
+        vec![],
+    );
+    cache.push_best(tip_h, sibling.clone());
+    assert_eq!(cache.tip_hash(), Some(sibling.block_hash()));
+    assert_eq!(
+        bodies_at(&cache),
+        (tip_h - 3..=tip_h).collect::<Vec<_>>(),
+        "body window after the tip is replaced"
+    );
     let genesis_hash = cache.hash_at_height(0).unwrap();
     let stop = BlockHash::from_byte_array([0u8; 32]);
     let hdrs = cache.headers_after_locator(&[genesis_hash], stop);

@@ -36,30 +36,6 @@ fn replacing_the_tip_drops_the_block_already_at_that_height() {
     assert_eq!(cache.hash_at_height(0), Some(genesis.block_hash()));
     assert_eq!(cache.hash_at_height(1), Some(replacement.block_hash()));
     assert_eq!(cache.hash_at_height(2), None);
-
-    // Past the window, bodies stay for exactly the last `body_depth` hashes,
-    // also after the tip is replaced.
-    let window = |cache: &BlockCache| {
-        let g = cache.inner.read().unwrap();
-        let mut bodies: Vec<BlockHash> = g.by_hash.keys().copied().collect();
-        let mut last: Vec<BlockHash> = g.chain[g.chain.len().saturating_sub(16)..].to_vec();
-        bodies.sort();
-        last.sort();
-        (bodies, last)
-    };
-    let mut prev = replacement.block_hash();
-    for height in 2..=40u32 {
-        let block = block_at(prev, height + 100);
-        prev = block.block_hash();
-        cache.push_best(height, block);
-        let (bodies, last) = window(&cache);
-        assert_eq!(bodies, last, "bodies at height {height}");
-    }
-    let parent = cache.hash_at_height(39).unwrap();
-    cache.push_best(40, block_at(parent, 999));
-    let (bodies, last) = window(&cache);
-    assert_eq!(bodies.len(), 16, "a replaced tip keeps the window full");
-    assert_eq!(bodies, last, "bodies after the tip is replaced");
 }
 
 /// Each `stage_servable` adds an owner. `release_servable` gives one up and
