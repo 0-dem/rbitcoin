@@ -412,6 +412,18 @@ pub mod crypto {
         pub static SECP: Secp256k1<VerifyOnly> = Secp256k1::verification_only();
     }
 
+    #[cfg(debug_assertions)]
+    thread_local! {
+        /// Legacy signature hashes this thread computed.
+        static LEGACY_HASHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn legacy_hashes() -> u64 {
+        LEGACY_HASHES.get()
+    }
+
     /// Parse DER signature + **raw** sighash type byte (as `u32`).
     ///
     /// Important: do **not** run the type through `EcdsaSighashType::from_consensus`
@@ -883,6 +895,8 @@ pub mod crypto {
         script_code: &bitcoin::Script,
         raw_ty: u32,
     ) -> Option<[u8; 32]> {
+        #[cfg(debug_assertions)]
+        LEGACY_HASHES.set(LEGACY_HASHES.get() + 1);
         let mut eng = bitcoin::io::FromStd::new(Sha256Engine::new());
         let single_bug = cache
             .legacy_encode_signing_data_to(&mut eng, input_index, script_code, raw_ty)
