@@ -453,6 +453,163 @@ fn history_page_without_the_schema_refuses_the_disconnect() {
     assert_eq!(stats.spent_txo_count, 0);
 }
 
+/// The same window, when the block only spends the history key. That spend
+/// is not a create record, so the plain append would succeed and the
+/// watermark would move. The spend still has to refuse.
+#[test]
+fn history_page_without_the_schema_refuses_a_spend_only_block() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-crash-spend");
+    let _keep = dir;
+    let built = connect_floor(&q);
+    let fks: Vec<Fk> = built.payer_txids.iter().map(|id| fk_of(&q, id)).collect();
+    let n = fks.len() as u32;
+    let coin = i64::try_from(COIN).unwrap();
+    q.store
+        .scripthash
+        .install_history(
+            &built.sh_a,
+            &fks,
+            n,
+            &rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: n,
+                funded_txo_sum: coin * i64::from(n),
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+        )
+        .expect("history page without a schema publish");
+    assert!(
+        q.store.scripthash.history_marked(),
+        "the install leaves a mark for the next process"
+    );
+    q.store.scripthash.forget_history_live();
+    let spend = tx_at(
+        9,
+        0xce,
+        vec![InputRecord {
+            prev_txid: *built.payer_txids.last().expect("a payer"),
+            parent: rbitcoin_store::InputParent::Prevout {
+                create_fk: Fk(1),
+                vout: 0,
+            },
+            sequence: u32::MAX,
+            script_sig: vec![0xce],
+            witness: vec![],
+        }],
+        vec![OutputRecord::unspent(COIN, vec![0x55])],
+    );
+    let header2 = header_at(2, built.tip_fk, Some(built.tip_hash));
+    let coinbase = tx_at(
+        0,
+        0xce,
+        vec![coinbase_in(2)],
+        vec![OutputRecord::unspent(COIN, vec![0x55])],
+    );
+    let res = q.connect_block(Height(2), &header2, &[coinbase, spend]);
+    let reason = q.sh_degraded_reason().unwrap_or_default();
+    let err = res.err().map(|e| e.to_string()).unwrap_or_default();
+    let needle = rbitcoin_store::scripthash_pages::SH_HISTORY_APPEND_NEEDS_DELTA;
+    assert!(
+        reason.contains(needle) || err.contains(needle),
+        "a spend-only block refuses the history key: reason={reason} err={err}"
+    );
+    assert_eq!(
+        q.sh_indexed_through_height(),
+        Some(1),
+        "the watermark does not move past the refused spend"
+    );
+    let stats = q
+        .store
+        .scripthash
+        .history_stats(&built.sh_a)
+        .unwrap()
+        .expect("the history page is unchanged");
+    assert_eq!(stats.tx_count, n);
+    assert_eq!(stats.spent_txo_count, 0);
+}
+
+/// A promoted key stays a history list after a reorg leaves it under the
+/// extent floor. A key that was never promoted still cannot be installed short.
+#[test]
+fn history_install_rewrites_a_promoted_key_below_the_floor() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-short");
+    let _keep = dir;
+    let built = connect_floor(&q);
+    let fks: Vec<Fk> = built.payer_txids.iter().map(|id| fk_of(&q, id)).collect();
+    let n = fks.len() as u32;
+    let coin = i64::try_from(COIN).unwrap();
+    q.store
+        .scripthash
+        .install_history(
+            &built.sh_a,
+            &fks,
+            n,
+            &rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: n,
+                funded_txo_sum: coin * i64::from(n),
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+        )
+        .expect("promoted list");
+    let one = vec![fks[0]];
+    q.store
+        .scripthash
+        .install_history(
+            &built.sh_a,
+            &one,
+            1,
+            &rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: 1,
+                funded_txo_count: 1,
+                funded_txo_sum: coin,
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+        )
+        .expect("a promoted key may shrink under the floor");
+    let stats = q
+        .store
+        .scripthash
+        .history_stats(&built.sh_a)
+        .unwrap()
+        .expect("still ver=3");
+    assert_eq!(stats.tx_count, 1);
+    let fresh = [0x22u8; 32];
+    let err = q
+        .store
+        .scripthash
+        .install_history(
+            &fresh,
+            &one,
+            1,
+            &rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: 1,
+                funded_txo_count: 1,
+                funded_txo_sum: coin,
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+        )
+        .expect_err("a new key stays at the floor");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("below the extent floor"),
+        "new short list is refused: {msg}"
+    );
+}
+
+/// A read that faults while a freeze rewrites pages must not mark the index
+/// degraded. The caller's guard is already stale.
+#[test]
+fn history_read_during_a_freeze_does_not_degrade() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-freeze-read");
+    let _keep = dir;
+    q.prove_sh_read_across_freeze_does_not_degrade();
+}
+
 /// A new process with a ver=3 page and meta still 31 refuses the next block
 /// instead of dropping that key's rows and moving the watermark.
 #[test]
