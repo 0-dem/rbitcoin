@@ -1515,6 +1515,9 @@ impl Query {
             }
             let mut plain = Vec::new();
             let mut history = HashMap::new();
+            // A ver=3 page with the flag off and meta still 31 is not maintained.
+            // Those creates stay on the plain append, which refuses them.
+            let maintain = self.maintains_sh_history()?;
             for r in sh_creates {
                 let is_history = match history.get(&r.scripthash) {
                     Some(known) => *known,
@@ -1528,7 +1531,7 @@ impl Query {
                         known
                     }
                 };
-                if is_history {
+                if is_history && maintain {
                     continue;
                 }
                 plain.push(ScriptHashRecord::from_fk(r.scripthash, r.create_tx_fk));
@@ -1585,40 +1588,110 @@ impl Query {
             if Some(tx_fk) == genesis {
                 continue;
             }
-            let (tx, outs) = self.store.get_tx_meta_and_outputs(tx_fk)?;
-            for out in &outs {
-                if crate::scripthash::electrs_skips_script(&out.script) {
-                    continue;
-                }
-                let sh = script_hash(&out.script);
+            for (sh, pays, value) in self.tx_history_touches(tx_fk)? {
                 if !self.history_key(&mut is_history, &sh)? {
                     continue;
                 }
-                note_history_fund(rows.entry(sh).or_default(), tx_fk, out.value)?;
-            }
-            let inputs = self.tx_input_run_class_a(tx_fk, &tx)?;
-            for inp in &inputs {
-                let rbitcoin_store::InputParent::Prevout { create_fk, vout } = inp.parent else {
-                    continue;
-                };
-                let parent = self.tx_output_run_class_a(create_fk)?;
-                let Some(out) = parent.get(vout as usize) else {
-                    return Err(StoreError::Corrupt("scripthash history spend vout"));
-                };
-                if crate::scripthash::electrs_skips_script(&out.script) {
-                    continue;
+                let row = rows.entry(sh).or_default();
+                if pays {
+                    note_history_fund(row, tx_fk, value)?;
+                } else {
+                    note_history_spend(row, tx_fk, value)?;
                 }
-                let sh = script_hash(&out.script);
-                if !self.history_key(&mut is_history, &sh)? {
-                    continue;
-                }
-                note_history_spend(rows.entry(sh).or_default(), tx_fk, out.value)?;
             }
         }
         for (sh, row) in rows {
             self.flush_history_block(&sh, &row)?;
         }
         Ok(())
+    }
+
+    /// Paying and spending outputs of one tx. The bool is true when this tx
+    /// creates the output. Parent edges come from the input table, which
+    /// prune does not drop. The witness stem does, and a `NotFound` from it
+    /// is not an index fault, so write-behind would requeue the block and halt.
+    fn tx_history_touches(&self, tx_fk: Fk) -> Result<Vec<([u8; 32], bool, u64)>, QueryError> {
+        let mut touches = Vec::new();
+        let (_tx, outs) = self.store.get_tx_meta_and_outputs(tx_fk)?;
+        for out in &outs {
+            if crate::scripthash::electrs_skips_script(&out.script) {
+                continue;
+            }
+            touches.push((script_hash(&out.script), true, out.value));
+        }
+        let (_meta, prevs) = self.store.get_tx_meta_and_prevouts(tx_fk)?;
+        for (create_fk, vout) in prevs {
+            if create_fk.is_null() {
+                continue;
+            }
+            let parent = self.tx_output_run_class_a(create_fk)?;
+            let Some(out) = parent.get(vout as usize) else {
+                return Err(StoreError::Corrupt("scripthash history spend vout"));
+            };
+            if crate::scripthash::electrs_skips_script(&out.script) {
+                continue;
+            }
+            touches.push((script_hash(&out.script), false, out.value));
+        }
+        Ok(touches)
+    }
+
+    /// History rows of `scripthash` in blocks above the watermark through
+    /// `view_height`, oldest first, plus the output totals of those rows.
+    ///
+    /// Pending create records omit a spend-only tx. The served height is the
+    /// visible tip, so those rows have to be folded in or the block is in
+    /// neither the mempool nor the index.
+    pub(crate) fn history_gap(
+        &self,
+        scripthash: &[u8; 32],
+        view_height: u32,
+    ) -> Result<(Vec<Fk>, rbitcoin_store::scripthash_pages::ShStatDelta), QueryError> {
+        let empty = rbitcoin_store::scripthash_pages::ShStatDelta::default();
+        let Some(indexed) = self.sh_indexed_through_height() else {
+            return Ok((Vec::new(), empty));
+        };
+        if view_height <= indexed {
+            return Ok((Vec::new(), empty));
+        }
+        let genesis = self.genesis_coinbase_fk()?;
+        let mut row = HistoryBlock::default();
+        for h in indexed.saturating_add(1)..=view_height {
+            let Some(header_fk) = self.store.confirmed.get(Height(h))? else {
+                return Err(StoreError::Corrupt(
+                    "scripthash history view height has no header",
+                ));
+            };
+            let Some((first, n)) = self.store.header_txs.get_range(header_fk)? else {
+                return Err(StoreError::Corrupt(
+                    "scripthash history view height has no txs",
+                ));
+            };
+            for i in 0..n {
+                let tx_fk = Fk(first.0.saturating_add(u64::from(i)));
+                if Some(tx_fk) == genesis {
+                    continue;
+                }
+                for (sh, pays, value) in self.tx_history_touches(tx_fk)? {
+                    if sh != *scripthash {
+                        continue;
+                    }
+                    if pays {
+                        note_history_fund(&mut row, tx_fk, value)?;
+                    } else {
+                        note_history_spend(&mut row, tx_fk, value)?;
+                    }
+                }
+            }
+        }
+        let fks = row.rows.keys().copied().map(Fk).collect();
+        let delta = rbitcoin_store::scripthash_pages::ShStatDelta {
+            funded_txo_count: row.funded_n,
+            funded_txo_sum: row.funded_sum,
+            spent_txo_count: row.spent_n,
+            spent_txo_sum: row.spent_sum,
+        };
+        Ok((fks, delta))
     }
 
     fn history_key(

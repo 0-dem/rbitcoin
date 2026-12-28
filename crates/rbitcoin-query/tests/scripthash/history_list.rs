@@ -603,6 +603,25 @@ fn history_list_pages_seek_instead_of_reading_the_extent() {
         assert_eq!(got.value, row_value(&want.txid));
     }
     assert!(rbitcoin_store::scripthash::sh_body_page_reads() <= 2);
+    for order in [HistoryOrder::NewestFirst, HistoryOrder::HeightAsc] {
+        let empty = summary_page(
+            &q,
+            &sh,
+            &view,
+            &HistoryFilter {
+                limit: Some(0),
+                order,
+                ..HistoryFilter::open()
+            },
+        );
+        assert!(empty.rows.is_empty(), "limit 0 is an empty page");
+        assert!(!empty.cursor_missing);
+        assert_eq!(
+            rbitcoin_store::scripthash::sh_body_page_reads(),
+            0,
+            "limit 0 does not walk the extent"
+        );
+    }
 }
 
 /// The coinbase pays the script. Every later row spends that coin and pays it

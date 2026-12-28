@@ -303,3 +303,284 @@ fn history_upgrade_resumes_and_follows_connect() {
     assert_promoted(&q, &built, &[]);
     assert!(last_page(&q, &built.sh_a) > 0);
 }
+
+/// A block that connected and then disconnected is not part of the history.
+#[test]
+fn history_upgrade_omits_an_undone_payer() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-undo");
+    let _keep = dir;
+    let built = connect_floor(&q);
+    let extra = tx_at(
+        2,
+        0xce,
+        vec![coinbase_in(2)],
+        vec![OutputRecord::unspent(COIN, vec![0x51])],
+    );
+    let header2 = header_at(2, built.tip_fk, Some(built.tip_hash));
+    q.connect_block(Height(2), &header2, &[extra])
+        .expect("extra payer connects");
+    q.disconnect_tip().expect("extra payer disconnects");
+    q.index_sh_spends().expect("promotion after the undo");
+    assert_promoted(&q, &built, &[]);
+}
+
+/// Meta moves to 32 when a ver=3 key already exists and this pass installs
+/// nobody, because every candidate stayed under the history row floor.
+#[test]
+fn history_upgrade_publishes_when_no_candidate_is_installed() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-publish");
+    let _keep = dir;
+    let script_c = vec![0x58];
+    let pays = SH_MEGAKEY_MIN_FKS - 1;
+    let header0 = header_at(0, Fk::NULL, None);
+    let genesis = tx_at(
+        0,
+        0xd0,
+        vec![coinbase_in(0)],
+        vec![OutputRecord::unspent(COIN, script_c.clone())],
+    );
+    q.set_genesis_coinbase_txid(genesis.tx.txid);
+    let prev0 = q
+        .connect_block(Height(0), &header0, &[genesis])
+        .expect("genesis connects");
+    let mut fund_outs = Vec::with_capacity(pays as usize);
+    for _ in 0..pays {
+        fund_outs.push(OutputRecord::unspent(COIN, vec![0x53]));
+    }
+    let fund = tx_at(0, 0xd1, vec![coinbase_in(1)], fund_outs);
+    let fund_txid = fund.tx.txid;
+    let mut txs = Vec::with_capacity(pays as usize + 1);
+    txs.push(fund);
+    for i in 1..=pays {
+        txs.push(tx_at(
+            i,
+            0xd1,
+            vec![InputRecord {
+                prev_txid: fund_txid,
+                parent: rbitcoin_store::InputParent::Prevout {
+                    create_fk: Fk(1),
+                    vout: i - 1,
+                },
+                sequence: u32::MAX,
+                script_sig: vec![i as u8],
+                witness: vec![],
+            }],
+            vec![OutputRecord::unspent(COIN, script_c.clone())],
+        ));
+    }
+    let header1 = header_at(1, prev0, Some(header0.hash));
+    q.connect_block(Height(1), &header1, &txs)
+        .expect("short key connects");
+    let sh_c = script_hash(&script_c);
+    assert_eq!(
+        q.store.scripthash.create_count(&sh_c).unwrap(),
+        SH_MEGAKEY_MIN_FKS,
+        "genesis plus the later pays meet the create floor"
+    );
+
+    let sh_h = script_hash(&[0x59]);
+    let fks: Vec<Fk> = (1..=u64::from(SH_MEGAKEY_MIN_FKS)).map(Fk).collect();
+    let n = fks.len() as u32;
+    q.store
+        .scripthash
+        .install_history(
+            &sh_h,
+            &fks,
+            n,
+            &rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: 0,
+                funded_txo_sum: 0,
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+        )
+        .expect("a finished key is already ver=3");
+    assert_eq!(meta_ver(&q), 31, "install does not publish the schema");
+
+    q.index_sh_spends()
+        .expect("promotion publishes the existing page");
+    assert_eq!(meta_ver(&q), 31, "a 52-byte history header does not publish schema 32");
+    assert!(
+        q.store.scripthash.history_stats(&sh_c).unwrap().is_none(),
+        "256 history rows stay create-only"
+    );
+    assert!(q.store.scripthash.history_stats(&sh_h).unwrap().is_some());
+}
+
+/// A new process with a ver=3 page and meta still 31 refuses the next block
+/// instead of dropping that key's rows and moving the watermark.
+#[test]
+fn history_page_without_the_schema_refuses_the_next_block() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-crash");
+    let _keep = dir;
+    let built = connect_floor(&q);
+    let fks: Vec<Fk> = built.payer_txids.iter().map(|id| fk_of(&q, id)).collect();
+    let n = fks.len() as u32;
+    let coin = i64::try_from(COIN).unwrap();
+    q.store
+        .scripthash
+        .install_history(
+            &built.sh_a,
+            &fks,
+            n,
+            &rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: n,
+                funded_txo_sum: coin * i64::from(n),
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+        )
+        .expect("history page without a schema publish");
+    assert_eq!(meta_ver(&q), 31);
+    q.store.scripthash.forget_history_live();
+    assert!(!q.store.scripthash.history_live());
+
+    let pay = tx_at(
+        4,
+        0xcf,
+        vec![coinbase_in(2)],
+        vec![OutputRecord::unspent(COIN, vec![0x51])],
+    );
+    let header2 = header_at(2, built.tip_fk, Some(built.tip_hash));
+    let res = q.connect_block(Height(2), &header2, &[pay]);
+    let reason = q.sh_degraded_reason().unwrap_or_default();
+    let err = res.err().map(|e| e.to_string()).unwrap_or_default();
+    let needle = rbitcoin_store::scripthash_pages::SH_HISTORY_APPEND_NEEDS_DELTA;
+    assert!(
+        reason.contains(needle) || err.contains(needle),
+        "the plain append refuses the history key: reason={reason} err={err}"
+    );
+    assert_eq!(
+        q.sh_indexed_through_height(),
+        Some(1),
+        "the watermark does not move past the refused block"
+    );
+    let stats = q
+        .store
+        .scripthash
+        .history_stats(&built.sh_a)
+        .unwrap()
+        .expect("the history page is unchanged");
+    assert_eq!(stats.tx_count, n);
+}
+
+/// Confirm a spend of A's last payer without letting write-behind apply it.
+/// The spend pays a different script, so A gains a spend-only row.
+fn queue_spend_only(q: &rbitcoin_query::Query, built: &Built) -> [u8; 32] {
+    let spend = tx_at(
+        9,
+        0xce,
+        vec![InputRecord {
+            prev_txid: *built.payer_txids.last().expect("a payer"),
+            parent: rbitcoin_store::InputParent::Prevout {
+                create_fk: Fk(1),
+                vout: 0,
+            },
+            sequence: u32::MAX,
+            script_sig: vec![0xce],
+            witness: vec![],
+        }],
+        vec![OutputRecord::unspent(COIN, vec![0x55])],
+    );
+    let spend_txid = spend.tx.txid;
+    let header2 = header_at(2, built.tip_fk, Some(built.tip_hash));
+    let coin2 = tx_at(
+        0,
+        0xce,
+        vec![coinbase_in(2)],
+        vec![OutputRecord::unspent(COIN, vec![0x55])],
+    );
+    q.commit_class_a_only(&header2, &[coin2, spend])
+        .expect("queued spend archives");
+    q.confirm_block(Height(2), &header2.hash)
+        .expect("queued spend confirms");
+    spend_txid
+}
+
+/// A spender already confirmed above the watermark stays out of the promotion
+/// scan. Connect appends it once the job runs.
+#[test]
+fn history_upgrade_leaves_a_queued_spender() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-queued-scan");
+    let _keep = dir;
+    let built = connect_floor(&q);
+    let spend_txid = queue_spend_only(&q, &built);
+    q.index_sh_spends()
+        .expect("promotion while the spend is queued");
+    let stats = q
+        .store
+        .scripthash
+        .history_stats(&built.sh_a)
+        .unwrap()
+        .expect("ver=3 header");
+    assert_eq!(stats.tx_count, SH_MEGAKEY_MIN_FKS);
+    assert_eq!(stats.spent_txo_count, 0);
+    q.apply_sh_pending().expect("queued spend applies");
+    assert!(!q.sh_degraded(), "the append is a forward suffix");
+    let spend_fk = fk_of(&q, &spend_txid);
+    let mut want: Vec<Fk> = built.payer_txids.iter().map(|id| fk_of(&q, id)).collect();
+    want.push(spend_fk);
+    assert_eq!(q.store.scripthash.create_fks(&built.sh_a).unwrap(), want);
+    let applied = q
+        .store
+        .scripthash
+        .history_stats(&built.sh_a)
+        .unwrap()
+        .expect("header after the queued spend");
+    let coin = i64::try_from(COIN).unwrap();
+    assert_eq!(applied.tx_count, SH_MEGAKEY_MIN_FKS + 1);
+    assert_eq!(applied.funded_txo_count, SH_MEGAKEY_MIN_FKS);
+    assert_eq!(applied.spent_txo_count, 1);
+    assert_eq!(applied.spent_txo_sum, coin);
+}
+
+/// Tip stats and the newest page include a spend-only row that is still queued.
+/// The durable header stays at the watermark until write-behind applies it.
+#[test]
+fn history_read_includes_a_queued_spend() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-queued-read");
+    let _keep = dir;
+    let built = connect_floor(&q);
+    q.index_sh_spends().expect("promotion");
+    let spend_txid = queue_spend_only(&q, &built);
+    let spend_fk = fk_of(&q, &spend_txid);
+    let durable = q
+        .store
+        .scripthash
+        .history_stats(&built.sh_a)
+        .unwrap()
+        .expect("durable header");
+    assert_eq!(durable.spent_txo_count, 0);
+    assert_eq!(durable.tx_count, SH_MEGAKEY_MIN_FKS);
+    let chain = q.scripthash_chain_stats(&built.sh_a).unwrap();
+    let coin = i64::try_from(COIN).unwrap();
+    assert_eq!(chain.tx_count, SH_MEGAKEY_MIN_FKS + 1);
+    assert_eq!(chain.spent_txo_count, 1);
+    assert_eq!(chain.spent_txo_sum, coin);
+    assert_eq!(
+        q.scripthash_balance(&built.sh_a).unwrap().confirmed,
+        chain.funded_txo_sum - chain.spent_txo_sum
+    );
+    let view = q.pin_sh_chain_view().unwrap().expect("visible tip");
+    assert_eq!(view.height.0, 2);
+    let mut filter = rbitcoin_query::HistoryFilter::esplora_chain_page(None);
+    filter.limit = Some(1);
+    let page = q
+        .scripthash_history_summary_filtered_in(&built.sh_a, &filter, &view)
+        .unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].tx_fk, spend_fk);
+    q.apply_sh_pending().expect("queued spend applies");
+    assert!(!q.sh_degraded());
+    let applied = q
+        .store
+        .scripthash
+        .history_stats(&built.sh_a)
+        .unwrap()
+        .expect("header caught up");
+    assert_eq!(applied.tx_count, SH_MEGAKEY_MIN_FKS + 1);
+    assert_eq!(applied.spent_txo_count, 1);
+    assert_eq!(applied.spent_txo_sum, coin);
+}

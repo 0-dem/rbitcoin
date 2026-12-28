@@ -733,7 +733,8 @@ fn note_packed_extent(
     let page = sh_page_as_array(&buf)?;
     let history = sh_page_history_stats(page).is_some();
     let creates = sh_page_extent_creates(page);
-    if !history && creates < SH_MEGAKEY_MIN_FKS {
+    // Zero means the page never stamped the count. The caller recounts.
+    if !history && creates > 0 && creates < SH_MEGAKEY_MIN_FKS {
         return Ok(());
     }
     let Some(last_fk) = sh_page_last_fk(page)? else {
@@ -1211,6 +1212,14 @@ pub struct ShExtentSpan {
     pub base: u64,
     pub n_pages: u32,
     pub(crate) last_fks: Vec<Fk>,
+}
+
+impl ShExtentSpan {
+    /// Newest fk on the last page. [`ScriptHashTable::open_extent_span`]
+    /// already read that page.
+    pub fn newest_fk(&self) -> Option<Fk> {
+        self.last_fks.last().copied()
+    }
 }
 
 /// Cap on a contiguous megakey span pread (64 MiB ≈ 16k pages).
@@ -2244,6 +2253,13 @@ impl ScriptHashTable {
     /// Remember that a history page is readable. Idempotent.
     pub fn note_history_live(&self) {
         self.history_live.store(true, Ordering::Release);
+    }
+
+    /// Drop the in-process bit. A new process that opens meta 31 does this
+    /// on its own; tests use it for that crash window.
+    #[doc(hidden)]
+    pub fn forget_history_live(&self) {
+        self.history_live.store(false, Ordering::Release);
     }
 
     /// Visit every occupied head that stores its key. The key is the 16-byte
