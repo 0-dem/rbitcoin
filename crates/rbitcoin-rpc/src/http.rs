@@ -36,16 +36,49 @@ const DEFAULT_REPLY_WAIT: Duration = Duration::from_secs(30);
 pub const DEFAULT_REPLY_CHUNK: usize = 64 * 1024;
 
 /// Bind a unix domain socket and set its permission bits directly without
-/// touching the process-wide `umask`.
+/// touching the process-wide `umask`. The socket file of a process that is
+/// gone is replaced. Any other file at `path` is an error and stays.
 #[cfg(unix)]
 pub fn bind_unix_mode(
     path: &std::path::Path,
     mode: u32,
 ) -> std::io::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt;
+    remove_stale_socket(path)?;
     let listener = tokio::net::UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     Ok(listener)
+}
+
+#[cfg(unix)]
+fn remove_stale_socket(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::FileTypeExt;
+    let file_type = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !file_type.is_socket() {
+        return Err(Error::new(
+            ErrorKind::AlreadyExists,
+            "a file that is not a socket is there",
+        ));
+    }
+    // A datagram socket cannot connect to a stream listener, so this probe
+    // takes no connection slot from one and never waits. Only a socket no
+    // process holds refuses it.
+    match std::os::unix::net::UnixDatagram::unbound()?.connect(path) {
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(path),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Err(Error::new(
+            e.kind(),
+            "another user's socket is there; remove it if no node is using it",
+        )),
+        _ => Err(Error::new(
+            ErrorKind::AddrInUse,
+            "another process is using that socket",
+        )),
+    }
 }
 
 /// Serve one accepted HTTP/1 socket with header and response-write deadlines.

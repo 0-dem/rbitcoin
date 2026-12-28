@@ -280,10 +280,12 @@ async fn unix_listen_creates_a_missing_parent_dir() {
     let _ = std::fs::remove_dir_all(&short);
     std::fs::create_dir_all(&short).unwrap();
     let sock = short.join("m").join("s.sock");
-    let cfg = EsploraConfig::with_listen(EsploraListen::Unix(sock.clone()), Network::Regtest);
-    let mut handle = run_esplora(cfg, Arc::new(q), None)
-        .await
-        .expect("nested socket parent is created");
+    let q = Arc::new(q);
+    let start = || {
+        let cfg = EsploraConfig::with_listen(EsploraListen::Unix(sock.clone()), Network::Regtest);
+        run_esplora(cfg, Arc::clone(&q), None)
+    };
+    let mut handle = start().await.expect("nested socket parent is created");
     assert!(sock.exists(), "bind did not create {}", sock.display());
     {
         use std::os::unix::fs::PermissionsExt;
@@ -297,6 +299,14 @@ async fn unix_listen_creates_a_missing_parent_dir() {
         .await
         .expect("esplora shutdown")
         .expect("serve task");
+
+    // The next start replaces the socket file this one left, and no other file.
+    drop(start().await.expect("a stale socket is replaced"));
+    std::fs::remove_file(&sock).unwrap();
+    std::fs::write(&sock, b"notes").unwrap();
+    let err = start().await.err().expect("an ordinary file is in the way");
+    assert!(err.to_string().contains(sock.to_str().unwrap()), "{err}");
+    assert_eq!(std::fs::read(&sock).unwrap(), b"notes");
     let _ = std::fs::remove_dir_all(&short);
 }
 

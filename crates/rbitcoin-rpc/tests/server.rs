@@ -256,6 +256,52 @@ async fn long_socket_path_fallback_and_bind_error() {
     }
 }
 
+/// A start replaces the socket file a stopped server left. An ordinary file
+/// and the socket of a running server stop it and stay as they are.
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_bind_replaces_only_a_stale_socket() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = rbitcoin_store::testutil::TempDir::for_socket().expect("temp dir");
+    let hub = Arc::new(open_regtest_hub(&dir.join("store")));
+    let mempool =
+        MempoolHub::open_with_weight(dir.join("mempool"), Arc::clone(&hub.query), 300_000_000)
+            .unwrap();
+    let sock = dir.path().join("s.sock");
+    let start = || {
+        let mut cfg = regtest_rpc(dir.path());
+        cfg.listen = None;
+        cfg.socket_path = Some(sock.clone());
+        let (query, mempool) = (Arc::clone(&hub.query), Arc::clone(&mempool));
+        start_rpc(
+            cfg,
+            query,
+            Some(mempool),
+            None,
+            None,
+            Some(Arc::clone(&hub)),
+            None,
+        )
+    };
+
+    std::fs::write(&sock, b"notes").unwrap();
+    let err = start().await.err().expect("an ordinary file is in the way");
+    assert!(err.contains("not a socket"), "{err}");
+    assert_eq!(std::fs::read(&sock).unwrap(), b"notes");
+    std::fs::remove_file(&sock).unwrap();
+
+    let running = start().await.unwrap();
+    let inode = std::fs::metadata(&sock).unwrap().ino();
+    let err = start().await.err().expect("a server is running there");
+    assert!(err.contains("another process"), "{err}");
+    assert_eq!(std::fs::metadata(&sock).unwrap().ino(), inode);
+    tokio::net::UnixStream::connect(&sock).await.unwrap();
+
+    running.shutdown().await;
+    assert!(sock.exists(), "the stopped server leaves its socket file");
+    start().await.unwrap().shutdown().await;
+}
+
 /// Smoke-tests TCP RPC (`getblockcount`, `help`, `getmempoolinfo`,
 /// `getblockchaininfo`), 401 auth gates, and `--rest` on vs off (200 vs 404).
 #[tokio::test]
