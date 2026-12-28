@@ -1030,13 +1030,15 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         )
     });
     // One pass. Later blocks maintain a history key with the flag unset.
-    // Joined before write-behind: the pass holds the appender lock.
+    // Joined before write-behind. The scan watches shutdown and does not
+    // hold the appender; install does, after the build owner.
     let sh_history = (config.shindex && config.sh_index_spends).then(|| {
         let query = Arc::clone(&node.hub.query);
+        let stop = Arc::clone(&shutdown.flag);
         std::thread::Builder::new()
             .name("rbtc-sh-history".into())
             .spawn(move || {
-                if let Err(e) = query.index_sh_spends() {
+                if let Err(e) = query.index_sh_spends_until(&stop) {
                     error!("scripthash history promotion failed: {e}");
                 }
             })

@@ -8,10 +8,12 @@ use super::*;
 use rbitcoin_store::{output_flags, script_hash, spent_abs, IdxBodyMode, SpendSlotRun};
 use std::sync::Arc;
 
+pub(crate) fn history_script_pays_script(script: &[u8]) -> bool {
+    !electrs_skips_script(script) && !rbitcoin_consensus::policy::is_unspendable(script)
+}
+
 fn history_script_pays(scripthash: &[u8; 32], script: &[u8]) -> bool {
-    script_hash(script) == *scripthash
-        && !electrs_skips_script(script)
-        && !rbitcoin_consensus::policy::is_unspendable(script)
+    script_hash(script) == *scripthash && history_script_pays_script(script)
 }
 
 fn sats_i64(value: u64) -> Result<i64, QueryError> {
@@ -3042,6 +3044,16 @@ impl Query {
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<ScriptHashChainStats, QueryError> {
+        // Header and watermark move under one publish sequence. A torn pair
+        // retries instead of adding the block twice or leaving it out.
+        self.read_stable_sh_publish(|q| q.history_totals_paired(scripthash, view))
+    }
+
+    fn history_totals_paired(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<ScriptHashChainStats, QueryError> {
         if self.history_indexed_covers(view) {
             let stored = self
                 .history_stats_of(scripthash)?
@@ -3125,14 +3137,16 @@ impl Query {
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<Vec<Fk>, QueryError> {
-        let mut fks = self.sh_create_fks(scripthash)?;
-        let (extra, _) = self.history_gap(scripthash, view.height.0)?;
-        for fk in extra {
-            if let Err(at) = fks.binary_search_by_key(&fk.0, |row| row.0) {
-                fks.insert(at, fk);
+        self.read_stable_sh_publish(|q| {
+            let mut fks = q.sh_create_fks(scripthash)?;
+            let (extra, _) = q.history_gap(scripthash, view.height.0)?;
+            for fk in extra {
+                if let Err(at) = fks.binary_search_by_key(&fk.0, |row| row.0) {
+                    fks.insert(at, fk);
+                }
             }
-        }
-        Ok(fks)
+            Ok(fks)
+        })
     }
 
     /// Confirmed rows of a history list, in list order. Rows that are not on
@@ -3204,9 +3218,16 @@ impl Query {
         if filter.from_height != 0 || filter.to_height.is_some() {
             return Ok(None);
         }
-        let Some(span) =
-            self.sh_read_latching(|| self.store.scripthash.open_extent_span(scripthash))?
-        else {
+        let opened = self.read_stable_sh_publish(|q| {
+            let Some(span) =
+                q.sh_read_latching(|| q.store.scripthash.open_extent_span(scripthash))?
+            else {
+                return Ok(None);
+            };
+            let (gap, _) = q.history_gap(scripthash, view.height.0)?;
+            Ok(Some((span, gap)))
+        })?;
+        let Some((span, gap)) = opened else {
             return Ok(None);
         };
         if span.n_pages == 0 {
@@ -3230,7 +3251,6 @@ impl Query {
             view,
             cache: &mut cache,
         };
-        let (gap, _) = self.history_gap(scripthash, view.height.0)?;
         let durable_max = span.newest_fk().map(|fk| fk.0).unwrap_or(0);
         let pending: Vec<Fk> = gap.into_iter().filter(|fk| fk.0 > durable_max).collect();
         let (mut fks, cursor_missing) = if pending.is_empty() {
@@ -3962,7 +3982,7 @@ impl ShHistoryWalk {
     ) -> Result<Option<Vec<ScriptHashHistoryItem>>, QueryError> {
         let _admit = q.heavy_turn(q.history_admit_count(&self.scripthash)?)?;
         if !self.loaded {
-            let fks = q.sh_create_fks(&self.scripthash)?;
+            let fks = q.history_fks_through(&self.scripthash, &self.view)?;
             self.history_fks = q.history_strong_prefix(&fks, &self.view, None)?;
             self.loaded = true;
         }
