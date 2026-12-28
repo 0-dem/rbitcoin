@@ -899,6 +899,22 @@ impl Store {
         }
     }
 
+    /// Publish meta [`rbitcoin_primitives::SCHEMA_SH_HISTORY`] once a history
+    /// page exists. A store that is already there stays there. Open does not
+    /// call this.
+    pub fn publish_sh_history_schema(&self) -> Result<(), StoreError> {
+        let ver = check_meta(self.path())?;
+        if ver >= rbitcoin_primitives::SCHEMA_SH_HISTORY {
+            return Ok(());
+        }
+        write_meta_at(self.path(), rbitcoin_primitives::SCHEMA_SH_HISTORY)
+    }
+
+    /// True once [`Self::publish_sh_history_schema`] has landed.
+    pub fn sh_history_schema_published(&self) -> Result<bool, StoreError> {
+        Ok(check_meta(self.path())? >= rbitcoin_primitives::SCHEMA_SH_HISTORY)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

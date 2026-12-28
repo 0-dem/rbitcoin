@@ -263,6 +263,7 @@ pub fn finish_operator_config(
     if let Some(on) = env.sh_auto_rebuild {
         config.sh_auto_rebuild = on;
     }
+    config.sh_index_spends |= env.sh_index_spends;
     config.rpc.package_dialect |= env.rpc_package_dialect;
     config.rpc.wait_tip_idle |= env.rpc_wait_tip_idle;
     config.rpc.wait_received_blocks |= env.rpc_wait_received_blocks;

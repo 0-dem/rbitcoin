@@ -87,7 +87,8 @@ fn schema_file_openable_is_22_through_current() {
     assert!(!schema_file_openable(13));
     assert!(schema_file_openable(22));
     assert!(schema_file_openable(SCHEMA_VERSION));
-    assert!(!schema_file_openable(SCHEMA_VERSION + 1));
+    assert!(schema_file_openable(SCHEMA_SH_HISTORY));
+    assert!(!schema_file_openable(SCHEMA_SH_HISTORY + 1));
     eprintln!(
         "schema_file_openable false below 22 (21={} 13={}) true from 22 through current {} (22={} current={})",
         schema_file_openable(21),
@@ -102,6 +103,7 @@ fn schema_file_openable_is_22_through_current() {
 fn constants_stable() {
     assert_eq!(STORE_MAGIC, *b"RBT1");
     assert_eq!(SCHEMA_VERSION, 31);
+    assert_eq!(SCHEMA_SH_HISTORY, 32);
     assert!(!VERSION.is_empty());
     assert!(schema_file_openable(26));
     assert!(schema_file_openable(25));
@@ -118,7 +120,8 @@ fn constants_stable() {
     assert!(schema_file_openable(29));
     assert!(schema_file_openable(30));
     assert!(schema_file_openable(31));
-    assert!(!schema_file_openable(32));
+    assert!(schema_file_openable(32));
+    assert!(!schema_file_openable(33));
     assert!(!schema_file_openable(0));
 }
 

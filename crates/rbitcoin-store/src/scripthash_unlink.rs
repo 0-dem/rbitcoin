@@ -120,6 +120,11 @@ pub enum SuffixPlan {
     },
 }
 
+/// One scripthash's removals. `dropped_creates` is `None` when every removed
+/// row is a create.
+#[doc(hidden)]
+pub type ShUnlinkGroup = ([u8; 32], Vec<Fk>, ShStatDelta, Option<u32>);
+
 #[doc(hidden)]
 pub struct HistoryAdjust {
     pub delta: ShStatDelta,
@@ -184,25 +189,39 @@ impl ScriptHashTable {
 
     /// Unlink creates. A history key applies `delta` and keeps its ver=3 tail.
     /// A create-only key ignores `delta` and uses the existing unlink.
-    pub fn unlink_creates_batch_delta(
-        &self,
-        groups: &[([u8; 32], Vec<Fk>, ShStatDelta)],
-    ) -> Result<(), StoreError> {
+    pub fn unlink_creates_batch_delta(&self, groups: &[ShUnlinkGroup]) -> Result<(), StoreError> {
         if groups.is_empty() {
             return Ok(());
         }
-        let mut merged: BTreeMap<[u8; 32], (Vec<Fk>, ShStatDelta)> = BTreeMap::new();
-        for (scripthash, fks, delta) in groups {
+        let mut merged: BTreeMap<[u8; 32], (Vec<Fk>, ShStatDelta, Option<u32>)> = BTreeMap::new();
+        for (scripthash, fks, delta, dropped) in groups {
             let entry = merged.entry(*scripthash).or_default();
+            let fresh = entry.0.is_empty();
             entry.0.extend_from_slice(fks);
             add_delta(&mut entry.1, delta)?;
+            entry.2 = if fresh {
+                *dropped
+            } else {
+                match (entry.2, *dropped) {
+                    (None, None) => None,
+                    (Some(a), Some(b)) => Some(
+                        a.checked_add(b)
+                            .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?,
+                    ),
+                    _ => {
+                        return Err(StoreError::Corrupt(
+                            "scripthash history unlink create count is mixed",
+                        ))
+                    }
+                }
+            };
         }
         self.dirty_write(|mark| {
             let mut batch = UnlinkBatch::default();
-            for (scripthash, (fks, delta)) in &merged {
+            for (scripthash, (fks, delta, dropped)) in &merged {
                 let adjust = HistoryAdjust {
                     delta: *delta,
-                    dropped_creates: None,
+                    dropped_creates: *dropped,
                 };
                 self.unlink_one(mark, scripthash, fks, &mut batch, Some(&adjust))?;
             }

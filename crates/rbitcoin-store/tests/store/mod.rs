@@ -1,4 +1,4 @@
-use rbitcoin_primitives::{Fk, Height, SCHEMA_VERSION, STORE_MAGIC};
+use rbitcoin_primitives::{Fk, Height, SCHEMA_SH_HISTORY, SCHEMA_VERSION, STORE_MAGIC};
 use rbitcoin_store::error::StoreError;
 use rbitcoin_store::file::RawWrites as _;
 use rbitcoin_store::hashhead::HeadScale;
@@ -1081,10 +1081,10 @@ fn pruned_schema_26_future_and_pre22_meta_checks() {
 
     // 2. Schema past this binary fails with BadSchema.
     let dir = tmp();
-    write_store_meta_ver(&dir, SCHEMA_VERSION + 1);
+    write_store_meta_ver(&dir, SCHEMA_SH_HISTORY + 1);
     assert!(matches!(
         check_meta(&dir),
-        Err(StoreError::BadSchema(v)) if v == SCHEMA_VERSION + 1
+        Err(StoreError::BadSchema(v)) if v == SCHEMA_SH_HISTORY + 1
     ));
 
     // 3. Pre-22 schemas refuse with PRE22_WIPE and leave meta untouched.
