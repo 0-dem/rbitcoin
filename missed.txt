@@ -7056,3 +7056,22 @@ MISSED   crates/rbitcoin-consensus/src/sync.rs:42:5: replace lock -> shuttle::sy
 MISSED   crates/rbitcoin-consensus/src/sync.rs:42:5: replace lock -> shuttle::sync::MutexGuard<'_, T> with MutexGuard::new(Default::default()) in 12s build + 106s test
 MISSED   crates/rbitcoin-consensus/src/sync.rs:42:5: replace lock -> shuttle::sync::MutexGuard<'_, T> with MutexGuard::from(Default::default()) in 15s build + 107s test
 MISSED   crates/rbitcoin-consensus/src/versionbits.rs:69:34: delete - in DeploymentStart::start_time in 13s build + 107s test
+# 52248184767 1 3c6a9913fd9d024fb0db44a853aebefd41f8ca9d
+MISSED   crates/rbitcoin-electrum/src/server.rs:3964:31: replace match guard read.is_at_block() with true in read_at_view in 81s build + 31s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:3964:31: replace match guard read.is_at_block() with false in read_at_view in 5s build + 31s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:4020:23: replace match guard read.is_at_block() with false in history_at_view in 5s build + 31s test
+MISSED   crates/rbitcoin-electrum/src/server.rs:4081:21: replace match guard verbose with true in transaction_at_view in 4s build + 31s test
+MISSED   crates/rbitcoin-electrum/src/unspent.rs:22:23: replace match guard read.is_at_block() with false in scripthash_utxos in 81s build + 31s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:1112:25: replace += with *= in run_budgeted_outspends in 78s build + 23s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:1707:23: replace match guard read.is_at_block() with false in sh_confirmed in 4s build + 24s test
+MISSED   crates/rbitcoin-net/src/lock_order.rs:242:9: replace ConnectLock::is_taken -> bool with true in 92s build + 64s test
+MISSED   crates/rbitcoin-store/src/page_guard.rs:870:32: replace != with == in commit_appends_once in 108s build + 106s test
+MISSED   crates/rbitcoin-store/src/page_guard.rs:873:32: replace != with == in commit_appends_once in 12s build + 107s test
+MISSED   crates/rbitcoin-store/src/replace.rs:84:9: replace <impl Write for Staged>::flush -> io::Result<()> with Ok(()) in 114s build + 107s test
+MISSED   crates/rbitcoin-store/src/replace.rs:116:16: delete ! in StagedSynced::rename_or_remove_first in 14s build + 108s test
+MISSED   crates/rbitcoin-store/src/replace.rs:116:34: delete ! in StagedSynced::rename_or_remove_first in 14s build + 107s test
+MISSED   crates/rbitcoin-store/src/replace.rs:116:46: delete ! in StagedSynced::rename_or_remove_first in 14s build + 106s test
+MISSED   crates/rbitcoin-store/src/replace.rs:116:68: delete ! in StagedSynced::rename_or_remove_first in 13s build + 107s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:143:9: delete match arm 65_536..= 4_294_967_295 in varint_len in 108s build + 107s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:1050:45: replace - with / in eval_script in 115s build + 106s test
+MISSED   crates/rbitcoin-consensus/src/script/interpreter.rs:1823:19: replace match guard ctx.const_scriptcode with true in ecdsa_sig_matches in 108s build + 106s test
