@@ -22,11 +22,13 @@ use crate::scripthash_layout::{
 use crate::scripthash_mphf::MphfHead;
 use crate::scripthash_overflow::wipe_legacy_fullsize_overflow;
 use crate::scripthash_pages::{
-    sh_page_as_array, sh_page_chunk_ranges, sh_page_decode_slice_into, sh_page_entries_into,
-    sh_page_extent, sh_page_first_off, sh_page_history_stats, sh_page_is_last, sh_page_last_fk,
-    sh_page_next, sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_pack_history_last_fks,
-    sh_page_set_next, sh_page_try_append, SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_SIZE,
-    SH_PAGE_STREAM_MAX,
+    sh_history_apply, sh_page_apply_delta, sh_page_as_array, sh_page_chunk_ranges,
+    sh_page_chunk_ranges_history, sh_page_decode_slice_into, sh_page_entries_into, sh_page_extent,
+    sh_page_extent_creates, sh_page_first_off, sh_page_history_stats, sh_page_is_last,
+    sh_page_last_fk, sh_page_next, sh_page_pack_extent_last_fks, sh_page_pack_fks,
+    sh_page_pack_history_last_fks, sh_page_set_extent_creates, sh_page_set_next,
+    sh_page_try_append, ShHistoryStats, ShStatDelta, SH_FLAG_BIT, SH_HISTORY_APPEND_NEEDS_DELTA,
+    SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
 };
 use crate::scripthash_slabs::{
     decode_slab_payload_into, encode_slab_payload_into, slab_class_for_n_fks_with_slack,
@@ -503,6 +505,51 @@ pub struct AllocState {
 struct AllocSnap<'a> {
     alloc: &'a Mutex<AllocState>,
     state: AllocState,
+}
+
+fn check_forward_rows(fks: &[Fk]) -> Result<(), StoreError> {
+    for fk in fks {
+        if fk.is_null() {
+            return Err(StoreError::InvalidFk);
+        }
+        if fk.0 & SH_FLAG_BIT != 0 {
+            return Err(StoreError::Corrupt("scripthash history row has bit 63 set"));
+        }
+    }
+    for w in fks.windows(2) {
+        if w[1].0 <= w[0].0 {
+            return Err(StoreError::Corrupt(
+                "scripthash history list is not strictly increasing",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_history_rows(fks: &[Fk], stats: &ShHistoryStats, creates: u32) -> Result<(), StoreError> {
+    if fks.is_empty() {
+        return Err(StoreError::Corrupt("scripthash empty page chain"));
+    }
+    check_forward_rows(fks)?;
+    if stats.tx_count as usize != fks.len() {
+        return Err(StoreError::Corrupt(
+            "scripthash history tx_count does not match the row list",
+        ));
+    }
+    if creates as usize > fks.len() {
+        return Err(StoreError::Corrupt(
+            "scripthash history create count exceeds the row list",
+        ));
+    }
+    Ok(())
+}
+
+fn adjust_live(live: &mut u64, old_n: u64, new_n: u64) {
+    if new_n >= old_n {
+        *live = live.saturating_add(new_n - old_n);
+    } else {
+        *live = live.saturating_sub(old_n - new_n);
+    }
 }
 
 fn remember_alloc<'a>(
@@ -2404,6 +2451,7 @@ impl ScriptHashTable {
         let free_before = alloc.free_head;
         let bump_before = alloc.bump;
         let live_before = alloc.live_count;
+        let saved = *alloc;
         let staged = match work {
             KeyCreateWork::Append(add) => {
                 self.append_sorted_creates(body, &mut alloc, cur, &add, &mut stage.slabs)
@@ -2423,6 +2471,9 @@ impl ScriptHashTable {
                 res
             }
         };
+        if staged.is_err() {
+            *alloc = saved;
+        }
         if alloc.bump != bump_before
             || alloc.live_count != live_before
             || alloc.free_head != free_before
@@ -3204,7 +3255,8 @@ impl ScriptHashTable {
                 Ok(new_val)
             }
             ShHeadValue::Extent { last_page } => {
-                let last = self.append_fks_to_pages(body, alloc, *last_page, new_ents, staged)?;
+                let last =
+                    self.append_fks_to_pages(body, alloc, *last_page, new_ents, staged, None)?;
                 Ok(ShHeadValue::extent(last))
             }
         }
@@ -3242,7 +3294,7 @@ impl ScriptHashTable {
             return Ok(ShHeadValue::inline_one(live[0]));
         }
         if n >= SH_MEGAKEY_MIN_FKS {
-            let last = self.write_new_page_chain(body, alloc, live, staged)?;
+            let last = self.write_new_page_chain(body, alloc, live, staged, None)?;
             return Ok(ShHeadValue::extent(last));
         }
         let mut raw = [0u64; SH_MEGAKEY_MIN_FKS as usize - 1];
@@ -3254,7 +3306,7 @@ impl ScriptHashTable {
         let class = match Self::slab_class_fitting(n, packed_len, slack) {
             Some(c) => c,
             None => {
-                let last = self.write_new_page_chain(body, alloc, live, staged)?;
+                let last = self.write_new_page_chain(body, alloc, live, staged, None)?;
                 return Ok(ShHeadValue::extent(last));
             }
         };
@@ -3312,11 +3364,21 @@ impl ScriptHashTable {
         alloc: &mut AllocState,
         live: &[Fk],
         staged: &mut StagedSlabs,
+        history: Option<(&ShHistoryStats, u32)>,
     ) -> Result<u64, StoreError> {
         if live.is_empty() {
             return Err(StoreError::Corrupt("scripthash empty page chain"));
         }
-        let chunks = sh_page_chunk_ranges(live)?;
+        let creates = if let Some((stats, creates)) = history {
+            check_history_rows(live, stats, creates)?;
+            creates
+        } else {
+            live.len() as u32
+        };
+        let chunks = match history {
+            Some(_) => sh_page_chunk_ranges_history(live)?,
+            None => sh_page_chunk_ranges(live)?,
+        };
         let n_pages = chunks.len();
         let base = self.alloc_extent(body, alloc, n_pages, &mut staged.gaps)?;
         let mut page = [0u8; SH_PAGE_SIZE];
@@ -3324,8 +3386,12 @@ impl ScriptHashTable {
             let off = base.saturating_add((pi as u64).saturating_mul(SH_PAGE_SIZE as u64));
             let raw: Vec<u64> = live[start..end].iter().map(|fk| fk.0).collect();
             if pi + 1 == n_pages {
-                sh_page_pack_extent_last_fks(&mut page, &raw, base, n_pages as u32, 0)?;
-                crate::scripthash_pages::sh_page_set_extent_creates(&mut page, live.len() as u32);
+                if let Some((stats, _)) = history {
+                    sh_page_pack_history_last_fks(&mut page, &raw, base, n_pages as u32, 0, stats)?;
+                } else {
+                    sh_page_pack_extent_last_fks(&mut page, &raw, base, n_pages as u32, 0)?;
+                }
+                sh_page_set_extent_creates(&mut page, creates);
             } else {
                 let next = off.saturating_add(SH_PAGE_SIZE as u64);
                 sh_page_pack_fks(&mut page, &raw, next)?;
@@ -3342,6 +3408,8 @@ impl ScriptHashTable {
     /// here: the extent check already rejected it. A ver=3 page that overflows
     /// stays ver=3: the new last page carries the same sums and one more row.
     #[doc(hidden)]
+    /// `added` is `(new create rows, output-total delta)` for a ver=3 tail.
+    /// Create-only appends pass `None`. A history tail without `added` stops.
     pub fn append_fks_to_pages(
         &self,
         body: &TableFile,
@@ -3349,6 +3417,7 @@ impl ScriptHashTable {
         last_page: u64,
         tail: &[Fk],
         staged: &mut StagedSlabs,
+        added: Option<(u32, ShStatDelta)>,
     ) -> Result<u64, StoreError> {
         if tail.is_empty() {
             return Ok(last_page);
@@ -3366,10 +3435,39 @@ impl ScriptHashTable {
                 "scripthash extent last page is not the extent tail",
             ));
         }
-        let mut creates = crate::scripthash_pages::sh_page_extent_creates(&page);
-        if creates == 0 {
+        let history = sh_page_history_stats(&page).is_some();
+        if history && added.is_none() {
+            return Err(StoreError::Corrupt(SH_HISTORY_APPEND_NEEDS_DELTA));
+        }
+        if !history && added.is_some() {
+            return Err(StoreError::Corrupt(
+                "scripthash history delta on a create-only extent",
+            ));
+        }
+        let mut creates = sh_page_extent_creates(&page);
+        if !history && creates == 0 {
             let existing = self.collect_entries_from(body, &ShHeadValue::extent(last_page))?;
             creates = u32::try_from(existing.len()).unwrap_or(u32::MAX);
+        }
+        // Bounds fail before a new page is allocated or the old tail is linked.
+        if let Some((new_creates, delta)) = added {
+            if u64::from(new_creates) > tail.len() as u64 {
+                return Err(StoreError::Corrupt(
+                    "scripthash history create count exceeds the row list",
+                ));
+            }
+            let stats = sh_page_history_stats(&page).ok_or(StoreError::Corrupt(
+                "scripthash history stats on a non-history page",
+            ))?;
+            let rows = u32::try_from(tail.len())
+                .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+            if stats.tx_count.checked_add(rows).is_none() {
+                return Err(StoreError::Corrupt("scripthash history stat overflow"));
+            }
+            sh_history_apply(&stats, &delta)?;
+            if creates.checked_add(new_creates).is_none() {
+                return Err(StoreError::Corrupt("scripthash history stat overflow"));
+            }
         }
         for fk in tail {
             // Captured before try_append. A full ver=3 page is unchanged on
@@ -3398,20 +3496,244 @@ impl ScriptHashTable {
                 } else {
                     sh_page_pack_extent_last_fks(&mut page, &[fk.0], base, n, 0)?;
                 }
-                if creates > 0 {
+                if !history && creates > 0 {
                     creates = creates.saturating_add(1);
-                    crate::scripthash_pages::sh_page_set_extent_creates(&mut page, creates);
+                    sh_page_set_extent_creates(&mut page, creates);
                 }
                 last = new_off;
-            } else if creates > 0 {
+            } else if !history && creates > 0 {
                 creates = creates.saturating_add(1);
             }
         }
-        if creates > 0 {
-            crate::scripthash_pages::sh_page_set_extent_creates(&mut page, creates);
+        if let Some((new_creates, delta)) = added {
+            if u64::from(new_creates) > tail.len() as u64 {
+                return Err(StoreError::Corrupt(
+                    "scripthash history create count exceeds the row list",
+                ));
+            }
+            creates = creates
+                .checked_add(new_creates)
+                .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+            sh_page_apply_delta(&mut page, &delta)?;
+        }
+        if creates > 0 || history {
+            sh_page_set_extent_creates(&mut page, creates);
         }
         staged.write(last, &page);
         Ok(last)
+    }
+
+    /// Replace `key` with a history list. New pages land, the head swings,
+    /// then the old body is freed. `stats.tx_count` is `fks.len()`. `creates`
+    /// is the create-row count at byte 20, which can be smaller than the list.
+    pub fn install_history(
+        &self,
+        key: &[u8; 32],
+        fks: &[Fk],
+        creates: u32,
+        stats: &ShHistoryStats,
+    ) -> Result<(), StoreError> {
+        check_history_rows(fks, stats, creates)?;
+        if (fks.len() as u32) < SH_MEGAKEY_MIN_FKS {
+            return Err(StoreError::Corrupt(
+                "scripthash history list is below the extent floor",
+            ));
+        }
+        // Seal before naming the home. A seal during the upsert would keep
+        // the old value in the sealed file and then free its pages.
+        if self.ingest_room() == 0 {
+            self.seal_ingest()?;
+        }
+        let scope = self.dirty.lock_read();
+        let mut batch = IngestBatch::default();
+        let (cur, kh) = match self.locate_head(key)? {
+            Some((val, home)) => (val, KeyHome::from(home)),
+            None => (ShHeadValue::Empty, KeyHome::Absent),
+        };
+        let body = self.body_for(key, kh);
+        let alloc_mu = self.alloc_for(key, kh);
+        let stage = batch
+            .stages
+            .entry(std::ptr::from_ref(body) as usize)
+            .or_insert_with(|| BodyStage {
+                body,
+                alloc: alloc_mu,
+                slabs: StagedSlabs::default(),
+                popped: false,
+            });
+        let mut alloc = alloc_mu.lock().unwrap();
+        remember_alloc(&mut batch.snaps, alloc_mu, &alloc);
+        let free_before = alloc.free_head;
+        let bump_before = alloc.bump;
+        let live_before = alloc.live_count;
+        let saved = *alloc;
+        let old_n = self.stored_row_count(body, &cur)?;
+        adjust_live(&mut alloc.live_count, old_n, fks.len() as u64);
+        let last = match self.write_new_page_chain(
+            body,
+            &mut alloc,
+            fks,
+            &mut stage.slabs,
+            Some((stats, creates)),
+        ) {
+            Ok(last) => last,
+            Err(e) => {
+                *alloc = saved;
+                return Err(e);
+            }
+        };
+        let old_slabs = match Self::collect_old_slabs(body, &cur) {
+            Ok(slabs) => slabs,
+            Err(e) => {
+                *alloc = saved;
+                return Err(e);
+            }
+        };
+        for (class, off) in old_slabs {
+            stage.slabs.free(class, off);
+        }
+        if alloc.bump != bump_before
+            || alloc.live_count != live_before
+            || alloc.free_head != free_before
+        {
+            batch.alloc_moved = true;
+        }
+        stage.popped |= alloc.free_head != free_before;
+        drop(alloc);
+        batch.head_final.push((*key, ShHeadValue::extent(last), kh));
+        let gen = self.commit_staged_batch(&scope, &batch, false)?;
+        drop(scope);
+        self.clear_published(gen)
+    }
+
+    /// Append forward rows onto a history key and add `delta` to its totals.
+    /// `new_creates` of those rows are creates. The rest are spend-only.
+    pub fn append_history(
+        &self,
+        key: &[u8; 32],
+        fks: &[Fk],
+        new_creates: u32,
+        delta: &ShStatDelta,
+    ) -> Result<(), StoreError> {
+        if fks.is_empty() {
+            return Ok(());
+        }
+        check_forward_rows(fks)?;
+        if u64::from(new_creates) > fks.len() as u64 {
+            return Err(StoreError::Corrupt(
+                "scripthash history create count exceeds the row list",
+            ));
+        }
+        // Same as install: name the home only after a full ingest has sealed.
+        if self.ingest_room() == 0 {
+            self.seal_ingest()?;
+        }
+        let scope = self.dirty.lock_read();
+        let mut batch = IngestBatch::default();
+        let Some((cur, home)) = self.locate_head(key)? else {
+            return Err(StoreError::Corrupt(
+                "scripthash history append on a missing key",
+            ));
+        };
+        let kh = KeyHome::from(home);
+        let ShHeadValue::Extent { last_page } = cur else {
+            return Err(StoreError::Corrupt(
+                "scripthash history append on a key with no extent",
+            ));
+        };
+        let body = self.body_for(key, kh);
+        let max = self
+            .last_create_fk_on(body, &cur)?
+            .map(|fk| fk.0)
+            .unwrap_or(0);
+        if fks[0].0 <= max {
+            return Err(StoreError::Corrupt(
+                "scripthash history append is not forward",
+            ));
+        }
+        let alloc_mu = self.alloc_for(key, kh);
+        let stage = batch
+            .stages
+            .entry(std::ptr::from_ref(body) as usize)
+            .or_insert_with(|| BodyStage {
+                body,
+                alloc: alloc_mu,
+                slabs: StagedSlabs::default(),
+                popped: false,
+            });
+        let mut alloc = alloc_mu.lock().unwrap();
+        remember_alloc(&mut batch.snaps, alloc_mu, &alloc);
+        let free_before = alloc.free_head;
+        let bump_before = alloc.bump;
+        let live_before = alloc.live_count;
+        let saved = *alloc;
+        alloc.live_count = alloc.live_count.saturating_add(fks.len() as u64);
+        let last = match self.append_fks_to_pages(
+            body,
+            &mut alloc,
+            last_page,
+            fks,
+            &mut stage.slabs,
+            Some((new_creates, *delta)),
+        ) {
+            Ok(last) => last,
+            Err(e) => {
+                *alloc = saved;
+                return Err(e);
+            }
+        };
+        if alloc.bump != bump_before
+            || alloc.live_count != live_before
+            || alloc.free_head != free_before
+        {
+            batch.alloc_moved = true;
+        }
+        stage.popped |= alloc.free_head != free_before;
+        drop(alloc);
+        batch.head_final.push((*key, ShHeadValue::extent(last), kh));
+        let gen = self.commit_staged_batch(&scope, &batch, false)?;
+        drop(scope);
+        self.clear_published(gen)
+    }
+
+    /// Last-page stats when `key` is a history extent.
+    pub fn history_stats(&self, key: &[u8; 32]) -> Result<Option<ShHistoryStats>, StoreError> {
+        let Some((ShHeadValue::Extent { last_page }, home)) = self.locate_head(key)? else {
+            return Ok(None);
+        };
+        let body = self.body_for(key, KeyHome::from(home));
+        let mut page = [0u8; SH_PAGE_SIZE];
+        body.read_at(last_page, &mut page)?;
+        Ok(sh_page_history_stats(sh_page_as_array(&page)?))
+    }
+
+    fn clear_published(&self, gen: u64) -> Result<(), StoreError> {
+        if let Err(e) = self.dirty.clear_if_unchanged(&self.store_dir, gen, false) {
+            let _ = self.hold_dirty();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn stored_row_count(&self, body: &TableFile, cur: &ShHeadValue) -> Result<u64, StoreError> {
+        match cur {
+            ShHeadValue::Empty => Ok(0),
+            ShHeadValue::Inline { .. } => Ok(cur.inline_fks().len() as u64),
+            ShHeadValue::Slab { used, .. } => Ok(u64::from(*used)),
+            ShHeadValue::Extent { last_page } => {
+                let mut page = [0u8; SH_PAGE_SIZE];
+                body.read_at(*last_page, &mut page)?;
+                let page = sh_page_as_array(&page)?;
+                if let Some(stats) = sh_page_history_stats(page) {
+                    return Ok(u64::from(stats.tx_count));
+                }
+                let creates = sh_page_extent_creates(page);
+                if creates > 0 {
+                    return Ok(u64::from(creates));
+                }
+                Ok(self.collect_entries_from(body, cur)?.len() as u64)
+            }
+        }
     }
 
     #[doc(hidden)]
