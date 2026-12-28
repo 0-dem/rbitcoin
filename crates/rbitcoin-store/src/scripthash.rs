@@ -16,8 +16,8 @@ use crate::scripthash_dirty::{ShDirty, ShMarked, ShScope};
 use crate::scripthash_head::{prefix_shard_of, ScriptHashHead};
 use crate::scripthash_layout::{
     head_key_from_full, pack8, pack8_bytes, payload_start, slab_bytes, ShHeadValue,
-    SH_ALLOC_HEADER_LEN, SH_ALLOC_MAGIC, SH_ALLOC_VERSION, SH_INLINE_CAP, SH_MAX_CLASS,
-    SH_MAX_SLAB_CLASS, SH_PAGE_SLAB_CLASS, SH_PREFIX_PAGE,
+    SH_ALLOC_HEADER_LEN, SH_ALLOC_MAGIC, SH_ALLOC_VERSION, SH_HEAD_KEY_LEN, SH_INLINE_CAP,
+    SH_MAX_CLASS, SH_MAX_SLAB_CLASS, SH_PAGE_SLAB_CLASS, SH_PREFIX_PAGE,
 };
 use crate::scripthash_mphf::MphfHead;
 use crate::scripthash_overflow::wipe_legacy_fullsize_overflow;
@@ -707,6 +707,47 @@ pub(crate) fn publish_bump(body: &TableFile, alloc: &AllocState) -> Result<(), S
     Ok(())
 }
 
+/// One extent tail in a packed scripthash home. The home does not store the key.
+#[derive(Clone, Copy, Debug)]
+pub struct PackedExtent {
+    /// `std::ptr::from_ref` of the body file this tail lives in.
+    pub body: usize,
+    pub last_page: u64,
+    pub last_fk: Fk,
+    /// Byte 20 create count. Zero when the page never stamped it.
+    pub creates: u32,
+    /// The tail is `ver=3`.
+    pub history: bool,
+}
+
+fn note_packed_extent(
+    body: &TableFile,
+    val: ShHeadValue,
+    f: &mut impl FnMut(PackedExtent) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let ShHeadValue::Extent { last_page } = val else {
+        return Ok(());
+    };
+    let mut buf = [0u8; SH_PAGE_SIZE];
+    body.read_at(last_page, &mut buf)?;
+    let page = sh_page_as_array(&buf)?;
+    let history = sh_page_history_stats(page).is_some();
+    let creates = sh_page_extent_creates(page);
+    if !history && creates < SH_MEGAKEY_MIN_FKS {
+        return Ok(());
+    }
+    let Some(last_fk) = sh_page_last_fk(page)? else {
+        return Ok(());
+    };
+    f(PackedExtent {
+        body: std::ptr::from_ref(body) as usize,
+        last_page,
+        last_fk,
+        creates,
+        history,
+    })
+}
+
 pub struct ScriptHashTable {
     pub store_dir: PathBuf,
     pub layout: ShBodyLayout,
@@ -740,6 +781,8 @@ pub struct ScriptHashTable {
     pending_empty: Mutex<Vec<unlink::PendingEmpty>>,
     /// [`SH_DIRTY_NAME`] for this table.
     dirty: ShDirty,
+    /// A history page has been committed in this process, or open saw meta 32.
+    history_live: AtomicBool,
 }
 
 #[doc(hidden)]
@@ -1162,15 +1205,48 @@ pub fn paged_first_from_last(body: &TableFile, last_page: u64) -> Result<u64, St
     sh_page_first_off(page)
 }
 
+/// A contiguous scripthash extent. Page 0 is the oldest page.
+#[derive(Clone, Debug)]
+pub struct ShExtentSpan {
+    pub base: u64,
+    pub n_pages: u32,
+    pub(crate) last_fks: Vec<Fk>,
+}
+
 /// Cap on a contiguous megakey span pread (64 MiB ≈ 16k pages).
 #[doc(hidden)]
 pub const SH_PAGE_SPAN_MAX: u64 = 64 * 1024 * 1024;
+
+thread_local! {
+    static SH_BODY_PAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Zero the scripthash body page-read counter on this thread.
+#[doc(hidden)]
+pub fn reset_sh_body_page_reads() {
+    SH_BODY_PAGE_READS.with(|n| n.set(0));
+}
+
+/// Body pages [`read_sh_page_bytes`] has read on this thread since the reset.
+#[doc(hidden)]
+pub fn sh_body_page_reads() -> usize {
+    SH_BODY_PAGE_READS.with(|n| n.get())
+}
+
+fn note_sh_body_page_read(nbytes: usize) {
+    let pages = nbytes.div_ceil(SH_PAGE_SIZE);
+    if pages == 0 {
+        return;
+    }
+    SH_BODY_PAGE_READS.with(|n| n.set(n.get().saturating_add(pages)));
+}
 
 #[doc(hidden)]
 pub fn read_sh_page_bytes(body: &TableFile, off: u64, buf: &mut [u8]) -> Result<(), StoreError> {
     if buf.is_empty() {
         return Ok(());
     }
+    note_sh_body_page_read(buf.len());
     match crate::io_backend::read_io_backend() {
         ReadIoBackend::Pread => body.pread_at(off, buf),
         ReadIoBackend::Uring => {
@@ -1551,6 +1627,7 @@ impl ScriptHashTable {
             ovf_alloc: Some(Mutex::new(ovf_st)),
             pending_empty: Mutex::new(Vec::new()),
             dirty: ShDirty::open(dir),
+            history_live: AtomicBool::new(false),
         })
     }
 
@@ -1634,6 +1711,7 @@ impl ScriptHashTable {
             ovf_alloc,
             pending_empty: Mutex::new(Vec::new()),
             dirty: ShDirty::open(dir),
+            history_live: AtomicBool::new(false),
         };
         // v1 = schema-13 slabs; v2 = schema-14 pages; v3 = schema-15 slabs.
         // Field layout is the same; only an empty older header upgrades silently.
@@ -2158,6 +2236,81 @@ impl ScriptHashTable {
         Ok(())
     }
 
+    /// A history list exists in this process. Open of meta 32 sets it too.
+    pub fn history_live(&self) -> bool {
+        self.history_live.load(Ordering::Acquire)
+    }
+
+    /// Remember that a history page is readable. Idempotent.
+    pub fn note_history_live(&self) {
+        self.history_live.store(true, Ordering::Release);
+    }
+
+    /// Visit every occupied head that stores its key. The key is the 16-byte
+    /// prefix in the first half of a 32-byte buffer, valid only for the call.
+    /// Packed MPHF homes have no keys; use [`Self::for_each_packed_extent`].
+    /// The callback must not re-enter the head.
+    pub fn for_each_head(
+        &self,
+        mut f: impl FnMut(&[u8; 32], &ShHeadValue) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        {
+            let g = self.sealed_ovf.lock().unwrap();
+            for h in g.iter() {
+                h.for_each_occupied(|key, val| {
+                    let mut padded = [0u8; 32];
+                    padded[..SH_HEAD_KEY_LEN].copy_from_slice(&key);
+                    f(&padded, &val)
+                })?;
+            }
+        }
+        if let Some(h) = self.ingest.lock().unwrap().as_ref() {
+            h.for_each_occupied(|key, val| f(&key, &val))?;
+        }
+        Ok(())
+    }
+
+    /// Extent tails in packed homes (sorted main and overflow L1). Those
+    /// files do not store keys. `body` is the file pointer of that tail.
+    pub fn for_each_packed_extent(
+        &self,
+        mut f: impl FnMut(PackedExtent) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        for (si, slot) in self.sorted_main.iter().enumerate() {
+            let g = slot.read().unwrap();
+            let Some(h) = g.as_ref() else {
+                continue;
+            };
+            let body = &self.bodies[si];
+            h.for_each_occupied(|_key, val| note_packed_extent(body, val, &mut f))?;
+        }
+        {
+            let g = self.ovf_l1.lock().unwrap();
+            if let Some(l1) = g.as_ref() {
+                let body = self.ovf_file();
+                l1.head
+                    .for_each_occupied(|_key, val| note_packed_extent(body, val, &mut f))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// True when `key` names this packed extent's tail on the same body file.
+    pub fn same_packed_extent(
+        &self,
+        key: &[u8; 32],
+        ext: &PackedExtent,
+    ) -> Result<bool, StoreError> {
+        let Some((ShHeadValue::Extent { last_page }, home)) = self.locate_head(key)? else {
+            return Ok(false);
+        };
+        if last_page != ext.last_page {
+            return Ok(false);
+        }
+        let body = self.body_for(key, KeyHome::from(home));
+        Ok(std::ptr::from_ref(body) as usize == ext.body)
+    }
+
     /// Visit every live create_tx_fk across all keys (main + overflow occupancy walk).
     pub fn for_each_live_create(&self, mut f: impl FnMut(Fk)) -> Result<(), StoreError> {
         {
@@ -2247,6 +2400,63 @@ impl ScriptHashTable {
             return Ok(None);
         };
         self.last_create_fk_on(self.body_for(scripthash, KeyHome::from(home)), &val)
+    }
+
+    /// One contiguous extent. Page `i` is `base + i * 4096`. The last page of
+    /// the run is the head's last page, so a caller can read one page without
+    /// the pages before it. A linked tail is `None`.
+    pub fn open_extent_span(&self, key: &[u8; 32]) -> Result<Option<ShExtentSpan>, StoreError> {
+        let Some((ShHeadValue::Extent { last_page }, home)) = self.locate_head(key)? else {
+            return Ok(None);
+        };
+        let body = self.body_for(key, KeyHome::from(home));
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        read_sh_page_bytes(body, last_page, &mut buf)?;
+        let page = sh_page_as_array(&buf)?;
+        let Some((base, n)) = sh_page_extent(page)? else {
+            return Ok(None);
+        };
+        let last_in =
+            base.saturating_add(u64::from(n.saturating_sub(1)).saturating_mul(SH_PAGE_SIZE as u64));
+        if last_page != last_in || last_in.saturating_add(SH_PAGE_SIZE as u64) > body.logical_len()
+        {
+            return Ok(None);
+        }
+        let mut last_fks = Vec::new();
+        sh_page_entries_into(page, &mut last_fks)?;
+        Ok(Some(ShExtentSpan {
+            base,
+            n_pages: n,
+            last_fks,
+        }))
+    }
+
+    /// Fks on extent page `index` (0 = oldest). The last page is the one
+    /// [`Self::open_extent_span`] already read.
+    pub fn extent_span_page(
+        &self,
+        key: &[u8; 32],
+        span: &ShExtentSpan,
+        index: u32,
+    ) -> Result<Vec<Fk>, StoreError> {
+        if index >= span.n_pages {
+            return Err(StoreError::Corrupt("scripthash extent page past the span"));
+        }
+        if index + 1 == span.n_pages {
+            return Ok(span.last_fks.clone());
+        }
+        let Some((_, home)) = self.locate_head(key)? else {
+            return Err(StoreError::Corrupt("scripthash extent page missing head"));
+        };
+        let body = self.body_for(key, KeyHome::from(home));
+        let off = span
+            .base
+            .saturating_add(u64::from(index).saturating_mul(SH_PAGE_SIZE as u64));
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        read_sh_page_bytes(body, off, &mut buf)?;
+        let mut fks = Vec::new();
+        sh_page_entries_into(sh_page_as_array(&buf)?, &mut fks)?;
+        Ok(fks)
     }
 
     /// Live create_tx_fks for a scripthash (oldest → newest).
@@ -3670,6 +3880,7 @@ impl ScriptHashTable {
         drop(alloc);
         batch.head_final.push((*key, ShHeadValue::extent(last), kh));
         let gen = self.commit_staged_batch(&scope, &batch, false)?;
+        self.history_live.store(true, Ordering::Release);
         drop(scope);
         self.clear_published(gen)
     }

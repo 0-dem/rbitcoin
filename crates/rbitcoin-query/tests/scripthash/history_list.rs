@@ -286,12 +286,39 @@ fn history_list_serves_stats_and_a_page_without_the_create_cap() {
         50_0000_0000
     );
     q.set_max_sh_creates(1);
+    let tip = q
+        .scripthash_chain_stats(&chain.sh_a)
+        .expect("tip stats of a history key skip the create cap");
+    assert_eq!(tip.funded_txo_count, 2);
+    assert_eq!(tip.funded_txo_sum, 100_0000_0000);
+    assert_eq!(
+        q.scripthash_balance(&chain.sh_a)
+            .expect("balance of a history key skips the create cap")
+            .confirmed,
+        tip.funded_txo_sum - tip.spent_txo_sum
+    );
     assert_pages(
         &q,
         &chain.sh_a,
         chain.txid_old,
         chain.txid_new,
         chain.txid_mid,
+    );
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let err = q
+        .scripthash_history_filtered_in(
+            &chain.sh_b,
+            &HistoryFilter {
+                limit: Some(1),
+                order: HistoryOrder::NewestFirst,
+                ..HistoryFilter::open()
+            },
+            &view,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::ShCreatesCap { .. }),
+        "a limited page of a create-only key over the cap still stops: {err}"
     );
     assert_still_capped(&q, &chain.sh_a, &chain.sh_b);
 }
@@ -376,6 +403,217 @@ fn history_list_nets_a_spend_and_streams_the_list() {
     let second = walk.next_rows(&q).unwrap().expect("spend row");
     assert_eq!(second[0].txid, txid_spend);
     assert!(walk.next_rows(&q).unwrap().is_none());
+}
+
+/// One block of confirmed rows, enough to fill more than one history page.
+fn connect_long(q: &rbitcoin_query::Query, n: u32) -> ([u8; 32], Vec<[u8; 32]>) {
+    let script = vec![0x51];
+    let sh = script_hash(&script);
+    let mut txs = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let mut txid = [0u8; 32];
+        txid[0..4].copy_from_slice(&i.to_le_bytes());
+        txid[31] = 0xcb;
+        let parent = if i == 0 {
+            rbitcoin_store::InputParent::Coinbase
+        } else {
+            rbitcoin_store::InputParent::Prevout {
+                create_fk: Fk(1),
+                vout: 0,
+            }
+        };
+        let prev_txid = if i == 0 {
+            [0u8; 32]
+        } else {
+            let mut id = [0u8; 32];
+            id[31] = 0xcb;
+            id
+        };
+        txs.push(TxApply {
+            tx: rbitcoin_store::TxRecord {
+                txid,
+                version: 1,
+                locktime: 0,
+                input_count: 1,
+                output_count: 1,
+            },
+            inputs: vec![rbitcoin_store::InputRecord {
+                prev_txid,
+                parent,
+                sequence: u32::MAX,
+                script_sig: vec![i as u8],
+                witness: vec![],
+            }],
+            outputs: vec![rbitcoin_store::OutputRecord::unspent(
+                50_0000_0000,
+                script.clone(),
+            )],
+        });
+    }
+    let (header, _) = coinbase(0, Fk::NULL, None, script);
+    q.connect_block(Height(0), &header, &txs).unwrap();
+    (sh, txs.into_iter().map(|t| t.tx.txid).collect())
+}
+
+fn install_long(q: &rbitcoin_query::Query, sh: &[u8; 32], txids: &[[u8; 32]]) -> Vec<Fk> {
+    let mut rows = Vec::with_capacity(txids.len());
+    for txid in txids {
+        rows.push(
+            q.store
+                .get_fk_by_txid_tip(txid)
+                .unwrap()
+                .expect("connected fk"),
+        );
+    }
+    for w in rows.windows(2) {
+        assert!(w[0].0 < w[1].0, "block order is fk order");
+    }
+    let coin = 50_0000_0000i64;
+    let n = rows.len() as u32;
+    q.store
+        .scripthash
+        .install_history(
+            sh,
+            &rows,
+            n,
+            &ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: n,
+                funded_txo_sum: coin.saturating_mul(i64::from(n)),
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+        )
+        .unwrap();
+    rows
+}
+
+fn summary_page(
+    q: &rbitcoin_query::Query,
+    sh: &[u8; 32],
+    view: &rbitcoin_query::ChainView,
+    filter: &HistoryFilter,
+) -> rbitcoin_query::scripthash::FilteredHistory<rbitcoin_query::ScriptHashTxSummary> {
+    rbitcoin_store::scripthash::reset_sh_body_page_reads();
+    q.scripthash_history_summary_filtered_in(sh, filter, view)
+        .unwrap()
+}
+
+/// A limited page matches the same slice of a full ordered scan, and the
+/// body pages it reads stay a handful no matter how long the list is.
+#[test]
+fn history_list_pages_seek_instead_of_reading_the_extent() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-seek");
+    let _keep = dir;
+    let n = 6_000u32;
+    let (sh, txids) = connect_long(&q, n);
+    let _rows = install_long(&q, &sh, &txids);
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let full = q
+        .scripthash_history_filtered_in(
+            &sh,
+            &HistoryFilter {
+                order: HistoryOrder::HeightAsc,
+                ..HistoryFilter::open()
+            },
+            &view,
+        )
+        .unwrap();
+    assert_eq!(
+        full.rows.len(),
+        n as usize,
+        "the scan is every confirmed row"
+    );
+    rbitcoin_store::scripthash::reset_sh_body_page_reads();
+    let _ = q.store.scripthash.create_fks(&sh).unwrap();
+    let full_pages = rbitcoin_store::scripthash::sh_body_page_reads();
+    assert!(
+        full_pages > 2,
+        "the list occupies more than one body page ({full_pages})"
+    );
+    let limit = 25usize;
+    let check = |order: HistoryOrder, start: usize| {
+        let filter = HistoryFilter {
+            limit: Some(limit),
+            order,
+            ..HistoryFilter::open()
+        };
+        let page = summary_page(&q, &sh, &view, &filter);
+        assert!(!page.cursor_missing);
+        assert_eq!(page.rows.len(), limit);
+        let end = full.rows.len() - start;
+        let expect: Vec<[u8; 32]> = match order {
+            HistoryOrder::HeightAsc => full.rows[start..start + limit]
+                .iter()
+                .map(|r| r.txid)
+                .collect(),
+            HistoryOrder::NewestFirst => full.rows[end - limit..end]
+                .iter()
+                .rev()
+                .map(|r| r.txid)
+                .collect(),
+        };
+        for (got, want) in page.rows.iter().zip(expect.iter()) {
+            assert_eq!(got.txid, *want);
+            assert_eq!(got.value, row_value(want));
+        }
+        let reads = rbitcoin_store::scripthash::sh_body_page_reads();
+        assert!(
+            reads <= 2,
+            "a page of {limit} read {reads} body pages; the full list read {full_pages}"
+        );
+        page
+    };
+    let newest = check(HistoryOrder::NewestFirst, 0);
+    let older = HistoryFilter {
+        after_txid: Some(newest.rows.last().unwrap().txid),
+        limit: Some(limit),
+        order: HistoryOrder::NewestFirst,
+        ..HistoryFilter::open()
+    };
+    let older_page = summary_page(&q, &sh, &view, &older);
+    assert!(!older_page.cursor_missing);
+    assert_eq!(older_page.rows.len(), limit);
+    let end = full.rows.len() - limit;
+    for (got, want) in older_page
+        .rows
+        .iter()
+        .zip(full.rows[end - limit..end].iter().rev())
+    {
+        assert_eq!(got.txid, want.txid);
+        assert_eq!(got.value, row_value(&want.txid));
+    }
+    assert!(rbitcoin_store::scripthash::sh_body_page_reads() <= 2);
+    let oldest = check(HistoryOrder::HeightAsc, 0);
+    let next = HistoryFilter {
+        after_txid: Some(oldest.rows.last().unwrap().txid),
+        limit: Some(limit),
+        order: HistoryOrder::HeightAsc,
+        ..HistoryFilter::open()
+    };
+    let next_page = summary_page(&q, &sh, &view, &next);
+    assert!(!next_page.cursor_missing);
+    assert_eq!(next_page.rows.len(), limit);
+    for (got, want) in next_page
+        .rows
+        .iter()
+        .zip(full.rows[limit..limit * 2].iter())
+    {
+        assert_eq!(got.txid, want.txid);
+        assert_eq!(got.value, row_value(&want.txid));
+    }
+    assert!(rbitcoin_store::scripthash::sh_body_page_reads() <= 2);
+}
+
+/// The coinbase pays the script. Every later row spends that coin and pays it
+/// again, so the net is zero.
+fn row_value(txid: &[u8; 32]) -> i64 {
+    let i = u32::from_le_bytes([txid[0], txid[1], txid[2], txid[3]]);
+    if i == 0 {
+        50_0000_0000
+    } else {
+        0
+    }
 }
 
 /// An empty confirmed list is the end of the walk while the pin is live, and

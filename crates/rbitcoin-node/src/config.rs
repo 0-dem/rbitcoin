@@ -381,6 +381,10 @@ pub struct NodeEnv {
     /// index degraded until a restart wipes it, `Some(true)` or unset lets the
     /// node rebuild it in the background.
     pub sh_auto_rebuild: Option<bool>,
+    /// `RBITCOIN_SH_INDEX_SPENDS` is on: promote extent-floor scripthash keys
+    /// to a history list. Connect keeps those lists current after the flag
+    /// is unset.
+    pub sh_index_spends: bool,
     /// `RBITCOIN_RPC_PACKAGE_DIALECT` is on: `submitpackage` uses Core
     /// `IsChildWithParents`.
     pub rpc_package_dialect: bool,
@@ -414,6 +418,7 @@ impl NodeEnv {
             test_drop_store: env_flag(var("RBITCOIN_TEST_DROP_STORE"))?,
             sh_force_rebuild: env_flag(var("RBITCOIN_SH_FORCE_REBUILD"))?,
             sh_auto_rebuild: env_flag_set(var("RBITCOIN_SH_AUTO_REBUILD"))?,
+            sh_index_spends: env_flag(var("RBITCOIN_SH_INDEX_SPENDS"))?,
             rpc_package_dialect: env_flag(var("RBITCOIN_RPC_PACKAGE_DIALECT"))?,
             rpc_wait_tip_idle: rpc_wait_received_blocks || env_flag(wait)?,
             rpc_wait_received_blocks,
@@ -493,6 +498,9 @@ pub struct NodeConfig {
     /// Rebuild a degraded scripthash index in the background. Default **on**;
     /// off only from [`NodeEnv::sh_auto_rebuild`].
     pub sh_auto_rebuild: bool,
+    /// Promote extent-floor scripthash keys to history lists. Set only from
+    /// [`NodeEnv::sh_index_spends`].
+    pub sh_index_spends: bool,
     /// Build BIP158 basic block filters. Default **off**. Independent of `shindex`.
     pub block_filter_index: bool,
     /// Drop Class A seqsigwit below a keep-depth watermark (`NETWORK_LIMITED`).
@@ -716,6 +724,7 @@ impl Default for NodeConfig {
             shindex: false,
             sh_force_rebuild: false,
             sh_auto_rebuild: true,
+            sh_index_spends: false,
             block_filter_index: false,
             prune_seqsigwit: false,
             prune_seqsigwit_keep_heights: rbitcoin_query::Query::SEQSIGWIT_KEEP_HEIGHTS,

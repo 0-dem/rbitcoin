@@ -117,6 +117,12 @@ pub const STORE_MAGIC: [u8; 4] = *b"RBT1";
 /// Current on-disk schema version. Live layout: workspace `SCHEMA.md`.
 /// Historic versions: `SCHEMA_HISTORY.md`.
 ///
+/// **32:** Scripthash history. No table rewrite. `meta` becomes 32 only
+///         when a `ver=3` history page is published
+///         ([`SCHEMA_SH_HISTORY`]). Open of 22–30 still rewrites to 31, a
+///         new store is created at 31, and meta 31 stays 31 until that page
+///         exists. A binary whose newest schema is 31 refuses 32, so it
+///         cannot read a history page as a create stream.
 /// **31:** A page-guard mark may exist under `store/guard/`. No table
 ///         rewrite. Open rewrites 22–30 `meta` to 31, and a new store is
 ///         created at 31. Files keep the stamp they were written with. A 30
@@ -163,19 +169,24 @@ pub const STORE_MAGIC: [u8; 4] = *b"RBT1";
 ///         Those layouts are archaeology in `SCHEMA_HISTORY.md`.
 pub const SCHEMA_VERSION: u16 = 31;
 
+/// `meta` once a scripthash history page exists. Open does not write this.
+/// [`SCHEMA_VERSION`] is still what a new store and the open rewrite publish.
+pub const SCHEMA_SH_HISTORY: u16 = 32;
+
 /// True if `ver` may appear in store `meta` / table headers this binary can open.
 ///
-/// Schema **31** is current. Meta **22** through **31** opens. Occupied **22**
-/// rewrites `create.loc.ovf` 12 B rows to 16 B. Occupied **24/25** strips
-/// trailing size/weight from 96 B `header.body` rows. Any meta below **31**
-/// is rewritten to 31; a short `txstat.body` is aligned to the loc count.
-/// An older binary refuses 31 `meta`.
+/// Schema **31** is what open writes. Meta **22** through **32** opens.
+/// Occupied **22** rewrites `create.loc.ovf` 12 B rows to 16 B. Occupied
+/// **24/25** strips trailing size/weight from 96 B `header.body` rows. Any
+/// meta below **31** is rewritten to 31; a short `txstat.body` is aligned
+/// to the loc count. Meta **31** is not rewritten to **32** on open. An
+/// older binary refuses 32 `meta`.
 /// Meta older than **22** is not
 /// openable: those Class A bodies (`tx.body`, `txout.body`, `inwit.body` /
 /// `seqsigwit.body`) were wiped, not rewritten.
 #[inline]
 pub fn schema_file_openable(ver: u16) -> bool {
-    (22..=SCHEMA_VERSION).contains(&ver)
+    (22..=SCHEMA_SH_HISTORY).contains(&ver)
 }
 
 /// 1-based foreign key into a store table body. Zero means null / absent.

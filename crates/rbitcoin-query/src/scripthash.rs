@@ -43,6 +43,15 @@ struct HistoryFkPage {
     cursor_missing: bool,
 }
 
+/// Borrowed extent a limited-page seek walks. One value keeps the helpers
+/// under the argument cap.
+struct SeekWalk<'a> {
+    scripthash: &'a [u8; 32],
+    span: &'a rbitcoin_store::scripthash::ShExtentSpan,
+    view: &'a ChainView,
+    cache: &'a mut [Option<Vec<Fk>>],
+}
+
 /// A limited page with no height window and no cursor reads only its edge.
 fn history_filter_is_edge(filter: &HistoryFilter) -> bool {
     filter.limit.is_some()
@@ -2162,7 +2171,7 @@ impl Query {
 
     /// The stored genesis coinbase, once [`Query::set_genesis_coinbase_txid`]
     /// named it and the genesis block is stored.
-    fn genesis_coinbase_fk(&self) -> Result<Option<Fk>, QueryError> {
+    pub(crate) fn genesis_coinbase_fk(&self) -> Result<Option<Fk>, QueryError> {
         if let Some(fk) = self.genesis_coinbase_fk.get() {
             return Ok(Some(*fk));
         }
@@ -3148,12 +3157,212 @@ impl Query {
         })
     }
 
+    /// A limited page with no height window. `None` when the list is not a
+    /// contiguous extent, so the caller reads the whole chain.
+    fn seek_limited_history(
+        &self,
+        scripthash: &[u8; 32],
+        filter: &HistoryFilter,
+        view: &ChainView,
+    ) -> Result<Option<FilteredHistory<ScriptHashHistoryItem>>, QueryError> {
+        let Some(limit) = filter.limit else {
+            return Ok(None);
+        };
+        if filter.from_height != 0 || filter.to_height.is_some() {
+            return Ok(None);
+        }
+        let Some(span) = self.store.scripthash.open_extent_span(scripthash)? else {
+            return Ok(None);
+        };
+        if span.n_pages == 0 {
+            return Ok(None);
+        }
+        let cursor = if filter.after_txid.is_some() {
+            let Some(scan) = self.newest_page_scan(filter, view)? else {
+                return Ok(Some(FilteredHistory {
+                    rows: Vec::new(),
+                    cursor_missing: true,
+                }));
+            };
+            scan.after
+        } else {
+            None
+        };
+        let mut cache = vec![None; span.n_pages as usize];
+        let mut walk = SeekWalk {
+            scripthash,
+            span: &span,
+            view,
+            cache: &mut cache,
+        };
+        let (mut fks, cursor_missing) = self.seek_span_fks(&mut walk, filter, cursor, limit)?;
+        if filter.order == HistoryOrder::NewestFirst {
+            fks.reverse();
+        }
+        Ok(Some(FilteredHistory {
+            rows: self.history_items_of(&fks)?,
+            cursor_missing,
+        }))
+    }
+
+    fn seek_span_fks(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        filter: &HistoryFilter,
+        cursor: Option<Fk>,
+        limit: usize,
+    ) -> Result<(Vec<Fk>, bool), QueryError> {
+        let Some(cursor) = cursor else {
+            let last = walk.span.n_pages - 1;
+            let fks = match filter.order {
+                HistoryOrder::NewestFirst => self.seek_backward(walk, last, None, limit)?,
+                HistoryOrder::HeightAsc => self.seek_forward(walk, 0, None, None, limit)?,
+            };
+            return Ok((fks, false));
+        };
+        let (page, exact) = self.seek_cursor_page(walk, cursor)?;
+        if !exact && !filter.after_absent_keeps_older {
+            return Ok((Vec::new(), true));
+        }
+        let fks = match filter.order {
+            HistoryOrder::NewestFirst => self.seek_backward(walk, page, Some(cursor.0), limit)?,
+            HistoryOrder::HeightAsc if exact => {
+                self.seek_forward(walk, page, Some(cursor.0), None, limit)?
+            }
+            HistoryOrder::HeightAsc => self.seek_forward(walk, 0, None, Some(cursor.0), limit)?,
+        };
+        Ok((fks, !exact))
+    }
+
+    /// The page that holds `cursor`, or the page just before a cursor that
+    /// falls between pages. The bool is whether that fk is stored.
+    fn seek_cursor_page(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        cursor: Fk,
+    ) -> Result<(u32, bool), QueryError> {
+        let mut lo = 0u32;
+        let mut hi = walk.span.n_pages - 1;
+        let mut found = 0u32;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let fks = self.span_page(walk, mid)?;
+            let Some(first) = fks.first() else {
+                return Err(StoreError::Corrupt("scripthash extent page empty"));
+            };
+            let last = fks[fks.len() - 1].0;
+            if cursor.0 < first.0 {
+                found = mid;
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            } else if cursor.0 > last {
+                found = mid;
+                if mid == hi {
+                    break;
+                }
+                lo = mid + 1;
+            } else {
+                let exact = fks.binary_search_by_key(&cursor.0, |fk| fk.0).is_ok();
+                return Ok((mid, exact));
+            }
+        }
+        Ok((found, false))
+    }
+
+    fn span_page(&self, walk: &mut SeekWalk<'_>, index: u32) -> Result<Vec<Fk>, QueryError> {
+        if let Some(Some(hit)) = walk.cache.get(index as usize) {
+            return Ok(hit.clone());
+        }
+        let fks = self
+            .store
+            .scripthash
+            .extent_span_page(walk.scripthash, walk.span, index)?;
+        if let Some(slot) = walk.cache.get_mut(index as usize) {
+            *slot = Some(fks.clone());
+        }
+        Ok(fks)
+    }
+
+    /// Strong fks at or before `page`, newest collected then flipped to chain
+    /// order. `below` drops that fk and anything newer.
+    fn seek_backward(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        page: u32,
+        below: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        let mut acc = Vec::new();
+        let mut index = page;
+        loop {
+            let fks = self.span_page(walk, index)?;
+            for fk in fks.iter().rev() {
+                if below.is_some_and(|cut| fk.0 >= cut) {
+                    continue;
+                }
+                if !self.confirmed_strong_in(*fk, walk.view)? {
+                    continue;
+                }
+                acc.push(*fk);
+                if acc.len() == limit {
+                    acc.reverse();
+                    return Ok(acc);
+                }
+            }
+            if index == 0 {
+                break;
+            }
+            index -= 1;
+        }
+        acc.reverse();
+        Ok(acc)
+    }
+
+    /// Strong fks from `page` forward. `after` drops that fk and anything
+    /// older. `stop` drops that fk and anything newer.
+    fn seek_forward(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        page: u32,
+        after: Option<u64>,
+        stop: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        let mut acc = Vec::new();
+        let mut index = page;
+        while index < walk.span.n_pages {
+            let fks = self.span_page(walk, index)?;
+            for fk in &fks {
+                if after.is_some_and(|cut| fk.0 <= cut) {
+                    continue;
+                }
+                if stop.is_some_and(|cut| fk.0 >= cut) {
+                    return Ok(acc);
+                }
+                if !self.confirmed_strong_in(*fk, walk.view)? {
+                    continue;
+                }
+                acc.push(*fk);
+                if acc.len() == limit {
+                    return Ok(acc);
+                }
+            }
+            index += 1;
+        }
+        Ok(acc)
+    }
+
     fn finish_history_page(
         &self,
         scripthash: &[u8; 32],
         filter: &HistoryFilter,
         view: &ChainView,
     ) -> Result<FilteredHistory<ScriptHashHistoryItem>, QueryError> {
+        if let Some(page) = self.seek_limited_history(scripthash, filter, view)? {
+            return Ok(page);
+        }
         let mut owned = filter.clone();
         if owned.after_at.is_none() && owned.after_txid.is_some() {
             let Some(scan) = self.newest_page_scan(&owned, view)? else {

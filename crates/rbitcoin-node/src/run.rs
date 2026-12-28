@@ -1029,6 +1029,19 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             Arc::clone(&shutdown.flag),
         )
     });
+    // One pass. Later blocks maintain a history key with the flag unset.
+    // Joined before write-behind: the pass holds the appender lock.
+    let sh_history = (config.shindex && config.sh_index_spends).then(|| {
+        let query = Arc::clone(&node.hub.query);
+        std::thread::Builder::new()
+            .name("rbtc-sh-history".into())
+            .spawn(move || {
+                if let Err(e) = query.index_sh_spends() {
+                    error!("scripthash history promotion failed: {e}");
+                }
+            })
+            .expect("spawn sh history promotion")
+    });
     let peers_path = config.datadir.path().join("peers");
     let mut addrman = match AddrMan::load(&peers_path) {
         Ok(am) => {
@@ -2042,6 +2055,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         step = Instant::now();
         took
     };
+    if let Some(h) = sh_history {
+        let _ = h.join();
+    }
     if let Some(h) = sh_writebehind {
         let _ = h.join();
     }

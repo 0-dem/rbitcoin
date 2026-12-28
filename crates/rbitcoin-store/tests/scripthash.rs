@@ -5407,7 +5407,7 @@ fn history_full_unlink_on_the_disconnect_path_waits_for_the_tip_shrink() {
         spent_txo_count: -i64::from(stats.spent_txo_count),
         spent_txo_sum: -stats.spent_txo_sum,
     };
-    t.unlink_creates_batch_delta(&[(sh, rows.clone(), funded)])
+    t.unlink_creates_batch_delta(&[(sh, rows.clone(), funded, None)])
         .unwrap();
     assert!(t.deferred_empty(&sh));
     assert_eq!(t.create_fks(&sh).unwrap(), rows);

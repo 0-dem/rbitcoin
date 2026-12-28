@@ -1754,6 +1754,29 @@ fn env_bool_flags_and_rpc_tip_wait_received_mode() {
     }
 }
 
+/// `RBITCOIN_SH_INDEX_SPENDS` is off unless set, and the operator config copies it.
+#[test]
+fn sh_index_spends_env_copies_onto_config() {
+    let key = "RBITCOIN_SH_INDEX_SPENDS";
+    assert!(!env_of(&[]).unwrap().sh_index_spends);
+    for off in ["", "0", "false", "FALSE"] {
+        assert!(!env_of(&[(key, off)]).unwrap().sh_index_spends, "{off}");
+    }
+    for on in ["1", "true", "TRUE"] {
+        assert!(env_of(&[(key, on)]).unwrap().sh_index_spends, "{on}");
+    }
+    assert!(env_of(&[(key, "on")]).is_err());
+    let on = env_of(&[(key, "1")]).unwrap();
+    match operator_config_from_args(["rbitcoin-node"], &on) {
+        Ok(OperatorArgs::Ready { config, .. }) => assert!(config.sh_index_spends),
+        other => panic!("expected assembled config, got {other:?}"),
+    }
+    match operator_config_from_args(["rbitcoin-node"], &NodeEnv::default()) {
+        Ok(OperatorArgs::Ready { config, .. }) => assert!(!config.sh_index_spends),
+        other => panic!("expected assembled config, got {other:?}"),
+    }
+}
+
 /// `RBITCOIN_SH_AUTO_REBUILD` defaults on, rejects non-boolean text, and
 /// `NodeEnv::from_lookup` delegates name-case matching to the lookup callback.
 #[test]
@@ -1803,6 +1826,7 @@ fn malformed_env_names_the_var() {
         ("RBITCOIN_BLOCK_QUEUE_GB", "1.5"),
         ("RBITCOIN_TEST_DROP_STORE", "yes"),
         ("RBITCOIN_SH_FORCE_REBUILD", "on"),
+        ("RBITCOIN_SH_INDEX_SPENDS", "yes"),
         ("RBITCOIN_RPC_PACKAGE_DIALECT", " 1"),
         ("RBITCOIN_RPC_WAIT_TIP_IDLE", "ture"),
     ] {
