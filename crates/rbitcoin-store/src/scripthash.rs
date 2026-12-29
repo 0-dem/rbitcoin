@@ -805,6 +805,8 @@ pub const SH_L1_FROZEN_WARN: &str =
 /// Empty file beside the store. Written before the first history page so a
 /// crash before meta 32 still tells the next process those pages may exist.
 pub const SH_HISTORY_MARK: &str = "scripthash.history";
+/// Side file for a UTXO pack that does not fit in a body slab.
+pub const SH_UTXO_FILE: &str = "scripthash.utxo";
 
 /// How `scripthash.body` is oriented on disk (schema 17 variant).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2284,11 +2286,21 @@ impl ScriptHashTable {
         if self.history_marked() {
             return Ok(());
         }
+        // The empty side file is durable before the mark. A crash between
+        // them leaves an unused file, not a mark that names a missing file.
+        let utxo = self.store_dir.join(SH_UTXO_FILE);
+        if !utxo.exists() {
+            let f = std::fs::File::create(&utxo).map_err(|e| StoreError::io(&utxo, e))?;
+            f.durable_sync_all().map_err(|e| StoreError::io(&utxo, e))?;
+            fsync_parent_dir(&self.store_dir).map_err(|e| StoreError::io(&self.store_dir, e))?;
+            crate::scripthash_dirty::fsync_sh_dirs(&self.store_dir)?;
+        }
         let path = self.store_dir.join(SH_HISTORY_MARK);
         if !path.exists() {
             let f = std::fs::File::create(&path).map_err(|e| StoreError::io(&path, e))?;
             f.durable_sync_all().map_err(|e| StoreError::io(&path, e))?;
             fsync_parent_dir(&self.store_dir).map_err(|e| StoreError::io(&self.store_dir, e))?;
+            crate::scripthash_dirty::fsync_sh_dirs(&self.store_dir)?;
         }
         self.history_mark.store(true, Ordering::Release);
         Ok(())

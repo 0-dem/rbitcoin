@@ -858,6 +858,12 @@ fn history_page_without_the_schema_refuses_a_spend_only_block() {
         q.store.scripthash.history_marked(),
         "the install leaves a mark for the next process"
     );
+    let utxo = q.store.path().join("scripthash.utxo");
+    assert!(
+        utxo.is_file(),
+        "the empty utxo side file exists once history is marked"
+    );
+    assert_eq!(std::fs::metadata(&utxo).unwrap().len(), 0);
     q.store.scripthash.forget_history_live();
     let spend = tx_at(
         9,
