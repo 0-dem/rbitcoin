@@ -1813,12 +1813,22 @@ async fn checkpoint_proofs_over_tcp() {
         .unwrap();
     assert_eq!(at_cp["root"], proof_of(12, 12)["root"]);
 
-    let headers = electrum_tcp_call(&mut stream, "blockchain.block.headers", json!([1, 3, 8]))
+    let bare = electrum_tcp_call(&mut stream, "blockchain.block.headers", json!([1, 3]))
         .await
         .unwrap();
-    assert_eq!(headers["count"], 3, "{headers}");
-    assert_eq!(headers["branch"], proof_of(8, 3)["branch"], "last returned");
-    assert_eq!(headers["root"], proof_of(8, 3)["root"]);
+    assert_eq!(bare["count"], 3, "{bare}");
+    assert_eq!(
+        electrum_tcp_call(&mut stream, "blockchain.block.headers", json!([1, 3, 0])).await,
+        Ok(bare.clone())
+    );
+    let mut want = bare;
+    want["branch"] = proof_of(8, 3)["branch"].clone();
+    want["root"] = proof_of(8, 3)["root"].clone();
+    assert_eq!(
+        electrum_tcp_call(&mut stream, "blockchain.block.headers", json!([1, 3, 8])).await,
+        Ok(want),
+        "the bare reply plus the last returned header's proof"
+    );
     let clamped = electrum_tcp_call(&mut stream, "blockchain.block.headers", json!([10, 5, 12]))
         .await
         .unwrap();
