@@ -1777,85 +1777,48 @@ impl Query {
         if row.rows.is_empty() {
             return Ok(());
         }
-        // Replay of a block already on the list is a no-op. A new block whose
-        // fks sit below the tail is merged. Archive order is not chain order,
-        // so those fks are not a forward suffix and must not be dropped.
-        // ver=2 keys never reach this function.
-        let have = self.store.scripthash.create_fks(sh)?;
-        let mut fresh: Vec<(u64, bool)> = Vec::new();
-        for (fk, pays) in &row.rows {
-            if have.binary_search_by_key(fk, |row| row.0).is_err() {
-                fresh.push((*fk, *pays));
-            }
-        }
-        if fresh.is_empty() {
-            return Ok(());
-        }
-        if fresh.len() != row.rows.len() {
-            return Err(StoreError::Corrupt(
-                "scripthash history block is not a forward suffix",
-            ));
-        }
-        let max = have.last().map(|fk| fk.0).unwrap_or(0);
-        let fks: Vec<Fk> = fresh.iter().map(|(fk, _)| Fk(*fk)).collect();
-        let new_creates = fresh.iter().filter(|(_, pays)| *pays).count() as u32;
+        // ver=2 keys never reach this function. A forward block is every fk
+        // above the last page's last fk: one page read, then append. A block
+        // at or below that tail is a replay when every row is already stored.
+        // Splicing a missing lower fk would put it before newer rows, so
+        // newest-first seek would skip it, and carrying the old pack would
+        // omit the coin. That block is a fault. The chain confirm stands.
         let delta = rbitcoin_store::scripthash_pages::ShStatDelta {
             funded_txo_count: row.funded_n,
             funded_txo_sum: row.funded_sum,
             spent_txo_count: row.spent_n,
             spent_txo_sum: row.spent_sum,
         };
-        if fks.iter().all(|fk| fk.0 > max) {
+        let new_creates = u32::try_from(row.rows.values().filter(|pays| **pays).count())
+            .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+        let tail = self.store.scripthash.last_create_fk(sh)?;
+        let forward = match tail {
+            None => true,
+            Some(last) => row.rows.keys().all(|fk| *fk > last.0),
+        };
+        if forward {
+            let fks: Vec<Fk> = row.rows.keys().copied().map(Fk).collect();
             self.store
                 .scripthash
                 .append_history(sh, &fks, new_creates, &delta)?;
-        } else {
-            let mut merged = have;
-            for fk in &fks {
-                let at = merged
-                    .binary_search_by_key(&fk.0, |row| row.0)
-                    .expect_err("fresh fk is absent");
-                merged.insert(at, *fk);
-            }
-            let stored = self
-                .store
+            self.store
                 .scripthash
-                .history_stats(sh)?
-                .ok_or(StoreError::Corrupt("invariant: SH history header missing"))?;
-            let mut stats = rbitcoin_store::scripthash_pages::sh_history_apply(&stored, &delta)?;
-            stats.tx_count = u32::try_from(merged.len())
-                .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
-            let creates = self
-                .store
-                .scripthash
-                .create_count(sh)?
-                .saturating_add(new_creates);
-            let stamp = self.store.scripthash.utxo_ckpt_stamp(sh)?;
-            let carried =
-                (stamp.height != u32::MAX).then_some(rbitcoin_store::scripthash::UtxoInstallCkpt {
-                    pack8: stamp.pack8,
-                    ckpt_fk: stamp.fk,
-                    ckpt_height: stamp.height,
-                    ckpt_rows: stamp.rows,
-                    ckpt_len: stamp.len,
-                });
-            let freeze = self.freeze_sh_readers();
-            let wrote = self.store.scripthash.install_history(
-                sh,
-                &merged,
-                creates,
-                &stats,
-                carried.as_ref(),
-            );
-            freeze.release();
-            wrote?;
+                .sync_utxo_track(sh, self.utxo_track_max())?;
+            self.note_utxo_reseed(sh)?;
+            self.note_utxo_compact(sh)?;
+            return Ok(());
         }
-        self.store
-            .scripthash
-            .sync_utxo_track(sh, self.utxo_track_max())?;
-        self.note_utxo_reseed(sh)?;
-        self.note_utxo_compact(sh)?;
-        Ok(())
+        let have = self.store.scripthash.create_fks(sh)?;
+        let missing = row
+            .rows
+            .keys()
+            .any(|fk| have.binary_search_by_key(fk, |stored| stored.0).is_err());
+        if !missing {
+            return Ok(());
+        }
+        Err(StoreError::Corrupt(
+            "scripthash history block is not a forward suffix",
+        ))
     }
 
     /// Sync the SH tables, then advance `include_hwm` (and SEAL) to the

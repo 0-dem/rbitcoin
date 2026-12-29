@@ -1133,10 +1133,12 @@ fn history_upgrade_leaves_a_queued_spender() {
 }
 
 /// A block archived before the block it follows has lower fks. Promotion
-/// of the later-archived parent, then confirm of the early block, still
-/// keeps that block on the list.
+/// of the later-archived parent sees an ordered list. Confirming the early
+/// block must not splice that fk into the list: newest-first seek treats
+/// the tail as the newest rows, and a carried checkpoint would hide the coin.
+/// The chain confirm stands. The history apply degrades and leaves the page.
 #[test]
-fn history_upgrade_merges_a_lower_fk_than_the_tail() {
+fn history_upgrade_refuses_a_lower_fk_than_the_tail() {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-low-fk");
     let _keep = dir;
     let script_a = vec![0x51];
@@ -1220,21 +1222,30 @@ fn history_upgrade_merges_a_lower_fk_than_the_tail() {
         .all(|fk| fk.0 > early_fk.0));
     q.confirm_block(Height(2), &header2.hash)
         .expect("early block confirms");
-    q.apply_sh_pending().expect("early block applies");
-    assert!(!q.sh_degraded(), "the lower fk merges");
+    q.apply_sh_pending().expect("the refused suffix settles");
+    let reason = q.sh_degraded_reason().unwrap_or_default();
+    assert!(
+        reason.contains("not a forward suffix"),
+        "a lower fk is not merged into the ordered list: {reason}"
+    );
+    assert_eq!(
+        q.sh_indexed_through_height(),
+        Some(1),
+        "the watermark stays on the parent"
+    );
     let list = q.store.scripthash.create_fks(&sh_a).unwrap();
     assert!(
-        list.contains(&early_fk),
-        "the early block stays on the list"
+        !list.contains(&early_fk),
+        "the early block is not spliced into fk order"
     );
     let after = q
         .store
         .scripthash
         .history_stats(&sh_a)
         .unwrap()
-        .expect("header after the merge");
-    assert_eq!(after.tx_count, payers + 1);
-    assert_eq!(after.funded_txo_count, payers + 1);
+        .expect("header after the refusal");
+    assert_eq!(after.tx_count, payers);
+    assert_eq!(after.funded_txo_count, payers);
 }
 
 fn header_salted(h: u32, prev: Fk, parent_hash: [u8; 32], salt: u8) -> HeaderRecord {
