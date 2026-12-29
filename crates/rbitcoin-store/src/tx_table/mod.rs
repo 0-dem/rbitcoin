@@ -1,7 +1,7 @@
 use crate::address_head::HeadLayout;
 use crate::compact::{
-    amount_exp_mantissa, decode_output_amount, decode_script_kind_v17, encode_script_kind_v17,
-    input_flags, output_flags, script_kind_v17_disk_used, split_output_flags,
+    amount_exp_mantissa, decode_output_amount, encode_script_kind_v17, input_flags, output_flags,
+    script_kind_v17_disk_used, split_output_flags,
 };
 use crate::error::StoreError;
 use crate::hashhead::HeadOpenOpts;
@@ -509,14 +509,8 @@ impl OutputRecord {
         let mut off = 1usize;
         let (value, n) = decode_output_amount(exp, &buf[off..])?;
         off += n;
-        let used = script_kind_v17_disk_used(kind, &buf[off..])?;
-        let script = if let Some(sec) = secret {
-            let mut payload = buf[off..off + used].to_vec();
-            packed::xor_script_kind_v17_payload(kind, &mut payload, sec);
-            decode_script_kind_v17(kind, &payload)?.0
-        } else {
-            decode_script_kind_v17(kind, &buf[off..])?.0
-        };
+        let (script, used) =
+            crate::compact::decode_script_kind_v17_secret(kind, &buf[off..], secret)?;
         off += used;
         Ok((
             Self {
@@ -3550,6 +3544,7 @@ impl TxTable {
                 j += 1;
             }
             let span_len = span_hi.saturating_sub(span_lo);
+            let mut overflow = Vec::new();
             self.body.with_bytes_at_pread(span_lo, span_len, |buf| {
                 for (k, &(off, len)) in ranges.iter().enumerate().take(j).skip(i) {
                     let rel = (off.saturating_sub(span_lo)) as usize;
@@ -3558,10 +3553,11 @@ impl TxTable {
                         return Err(StoreError::Corrupt("txout span short for fk range"));
                     }
                     let fk = Fk(first.saturating_add(k as u64));
-                    visit_packed_script_hashes(
+                    packed::visit_packed_script_hashes_with_overflow(
                         &buf[rel..end],
                         n_outs[k],
                         Some(&self.secret),
+                        &mut overflow,
                         |sh| f(fk, sh),
                     )?;
                 }

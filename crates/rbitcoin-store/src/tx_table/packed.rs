@@ -1035,9 +1035,21 @@ pub fn visit_packed_script_hashes(
     raw: &[u8],
     n_out: u32,
     secret: Option<&crate::store_secret::StoreSecret>,
+    f: impl FnMut([u8; 32]) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let mut overflow = Vec::new();
+    visit_packed_script_hashes_with_overflow(raw, n_out, secret, &mut overflow, f)
+}
+
+#[inline]
+pub(crate) fn visit_packed_script_hashes_with_overflow(
+    raw: &[u8],
+    n_out: u32,
+    secret: Option<&crate::store_secret::StoreSecret>,
+    overflow: &mut Vec<u8>,
     mut f: impl FnMut([u8; 32]) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    visit_packed_scripts(raw, n_out, secret, |script| {
+    visit_packed_scripts_with_overflow(raw, n_out, secret, overflow, |script| {
         f(crate::scripthash::script_hash(script))
     })
 }
@@ -1047,27 +1059,31 @@ pub fn visit_packed_scripts(
     raw: &[u8],
     n_out: u32,
     secret: Option<&crate::store_secret::StoreSecret>,
+    f: impl FnMut(&[u8]) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let mut overflow = Vec::new();
+    visit_packed_scripts_with_overflow(raw, n_out, secret, &mut overflow, f)
+}
+
+#[inline]
+pub(crate) fn visit_packed_scripts_with_overflow(
+    raw: &[u8],
+    n_out: u32,
+    secret: Option<&crate::store_secret::StoreSecret>,
+    overflow: &mut Vec<u8>,
     mut f: impl FnMut(&[u8]) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     let (_meta, mut off) = TxRecord::decode_body_meta(raw)?;
-    let mut payload = Vec::new();
     for _ in 0..n_out {
-        if off >= raw.len() || raw.len() - off < 1 {
+        if off >= raw.len() {
             return Err(StoreError::Corrupt("packed outputs short"));
         }
-        let flags = raw[off];
-        let (kind, exp) = split_output_flags(flags)?;
+        let (kind, exp) = split_output_flags(raw[off])?;
         let mut o = off + 1;
         let (_v, n) = decode_output_amount(exp, &raw[o..])?;
         o += n;
-        let used = crate::compact::script_kind_v17_disk_used(kind, &raw[o..])?;
-        payload.clear();
-        payload.extend_from_slice(&raw[o..o + used]);
-        if let Some(sec) = secret {
-            xor_script_kind_v17_payload(kind, &mut payload, sec);
-        }
-        let script = crate::compact::decode_script_kind_v17(kind, &payload)?.0;
-        f(&script)?;
+        let used =
+            crate::compact::visit_script_kind_v17(kind, &raw[o..], secret, overflow, &mut f)?;
         off = o + used;
     }
     check_trailing_zero_pad(raw, off)?;
