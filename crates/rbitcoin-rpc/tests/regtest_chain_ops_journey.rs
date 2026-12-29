@@ -900,6 +900,14 @@ fn chain_ops_echo_overlap(ctx: &RpcContext) {
         e["message"],
         "Parameter verbose specified twice both as positional and named argument"
     );
+    // `verbosity|verbose` is one parameter, as Core declares it: either name
+    // overlaps position 1, and the error names it Core's way.
+    let twice = RpcParams::from_json(&json!({"args": [hash, 1], "verbose": true})).unwrap();
+    let e = assert_err_code(ctx, "getblock", twice, ERR_INVALID_PARAMETER);
+    assert_eq!(
+        e["message"],
+        "Parameter verbosity|verbose specified twice both as positional and named argument"
+    );
     // A name past the list adds to it.
     let after = RpcParams::from_json(&json!({"args": [hash], "verbose": false})).unwrap();
     let header = dispatch(ctx, "getblockheader", after).unwrap();

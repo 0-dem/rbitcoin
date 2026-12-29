@@ -646,7 +646,7 @@ pub(crate) fn locate_raw_tx(ctx: &RpcContext, want: [u8; 32]) -> Result<Option<R
 }
 
 pub fn getrawtransaction(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
-    params.reject_unknown(&["txid", "verbose", "verbosity", "blockhash"])?;
+    params.reject_unknown(&["txid", "verbosity|verbose", "blockhash"])?;
     let hex = params.req_str(0, "txid")?;
     let want = parse_hash32_display(hex)?;
     if want == genesis_coinbase_txid(ctx) {

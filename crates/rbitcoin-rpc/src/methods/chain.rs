@@ -1165,7 +1165,7 @@ fn check_block_json_budget(
 }
 
 pub fn getblock(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
-    params.reject_unknown(&["blockhash", "verbosity", "verbose"])?;
+    params.reject_unknown(&["blockhash", "verbosity|verbose"])?;
     let hash_hex = params.req_str(0, "blockhash")?;
     let verbosity = match params.get(1, "verbosity") {
         Some(_) => opt_verbosity(params, 1, "verbosity")?,
