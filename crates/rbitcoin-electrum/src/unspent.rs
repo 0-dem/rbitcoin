@@ -23,11 +23,15 @@ pub fn scripthash_utxos(
         Some(view) => query.scripthash_listunspent_slot_in(sh, slot, &view)?,
         None => query.scripthash_listunspent_slot(sh, slot)?,
     };
-    overlay_mempool_utxos(&mut out, read, sh);
+    overlay_mempool_utxos(&mut out, read, sh)?;
     Ok(out)
 }
 
-fn overlay_mempool_utxos(out: &mut Vec<ScriptHashUtxo>, read: &JoinedRead<'_>, sh: &[u8; 32]) {
+fn overlay_mempool_utxos(
+    out: &mut Vec<ScriptHashUtxo>,
+    read: &JoinedRead<'_>,
+    sh: &[u8; 32],
+) -> Result<(), QueryError> {
     out.retain(|x| {
         let op = OutPoint {
             txid: bitcoin::Txid::from_byte_array(x.tx_hash),
@@ -35,7 +39,14 @@ fn overlay_mempool_utxos(out: &mut Vec<ScriptHashUtxo>, read: &JoinedRead<'_>, s
         };
         read.pool_spender(&op).is_none()
     });
+    let query = read.query();
+    let visible = query.sh_visible_through_height();
     for item in read.pool_script_txs(sh) {
+        if query.sh_visible_confirm(&item.txid, visible)?
+            == rbitcoin_query::ShVisibleConfirm::Covered
+        {
+            continue;
+        }
         if out.iter().any(|u| u.tx_hash == item.txid) {
             continue;
         }
@@ -63,6 +74,7 @@ fn overlay_mempool_utxos(out: &mut Vec<ScriptHashUtxo>, read: &JoinedRead<'_>, s
             });
         }
     }
+    Ok(())
 }
 
 /// `o` pays `sh` and is a coin (not Core `CScript::IsUnspendable`).
@@ -128,11 +140,11 @@ pub fn scripthash_mempool_stats_slot(
         {
             continue;
         }
-        stats.tx_count = stats.tx_count.saturating_add(1);
         let txid = bitcoin::Txid::from_byte_array(item.txid);
         let Some(tx) = read.pool_tx(&txid) else {
             continue;
         };
+        stats.tx_count = stats.tx_count.saturating_add(1);
         for (vout, o) in tx.output.iter().enumerate() {
             if !pays_coin_to(o, sh) {
                 continue;
