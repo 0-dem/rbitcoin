@@ -843,6 +843,131 @@ fn history_upgrade_merges_a_lower_fk_than_the_tail() {
     assert_eq!(after.funded_txo_count, payers + 1);
 }
 
+fn header_salted(h: u32, prev: Fk, parent_hash: [u8; 32], salt: u8) -> HeaderRecord {
+    let mut header = header_at(h, prev, Some(parent_hash));
+    header.merkle_root[5] = salt;
+    header.hash = rbitcoin_store::block_header_hash(
+        header.version,
+        &parent_hash,
+        &header.merkle_root,
+        header.timestamp,
+        header.bits,
+        header.nonce,
+    );
+    header
+}
+
+fn payers_of(mark: u8, script_a: &[u8], script_f: &[u8], height: u32) -> Vec<TxApply> {
+    let payers = SH_MEGAKEY_MIN_FKS;
+    let mut fund_outs = Vec::with_capacity(payers as usize);
+    for _ in 0..payers {
+        fund_outs.push(OutputRecord::unspent(COIN, script_f.to_vec()));
+    }
+    let fund = tx_at(0, mark, vec![coinbase_in(height)], fund_outs);
+    let fund_txid = fund.tx.txid;
+    let mut txs = vec![fund];
+    for i in 1..=payers {
+        txs.push(tx_at(
+            i,
+            mark,
+            vec![InputRecord {
+                prev_txid: fund_txid,
+                parent: rbitcoin_store::InputParent::Prevout {
+                    create_fk: Fk(1),
+                    vout: i - 1,
+                },
+                sequence: u32::MAX,
+                script_sig: vec![i as u8],
+                witness: vec![],
+            }],
+            vec![OutputRecord::unspent(COIN, script_a.to_vec())],
+        ));
+    }
+    txs
+}
+
+/// The unlocked scan reads one height from a fork, then the pin header is
+/// restored. The install has to rescan. The fork's rows stay off the list.
+#[test]
+fn history_upgrade_discards_a_fork_read_before_install() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-aba");
+    let _keep = dir;
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            rbitcoin_query::sh_promote::set_history_scan_hook(None);
+        }
+    }
+    let _clear = ClearHook;
+
+    let script_a = vec![0x51];
+    let script_f = vec![0x53];
+    let header0 = header_at(0, Fk::NULL, None);
+    let genesis = tx_at(
+        0,
+        0xcb,
+        vec![coinbase_in(0)],
+        vec![OutputRecord::unspent(COIN, script_a.clone())],
+    );
+    q.set_genesis_coinbase_txid(genesis.tx.txid);
+    let prev0 = q
+        .connect_block(Height(0), &header0, &[genesis])
+        .expect("genesis");
+    let txs1 = payers_of(0xcc, &script_a, &script_f, 1);
+    let a_txid = txs1.last().expect("payer").tx.txid;
+    let header1 = header_at(1, prev0, Some(header0.hash));
+    let tip1 = q
+        .connect_block(Height(1), &header1, &txs1)
+        .expect("chain A height 1");
+    let tx2 = tx_at(
+        3,
+        0xcf,
+        vec![coinbase_in(2)],
+        vec![OutputRecord::unspent(COIN, script_a.clone())],
+    );
+    let header2 = header_at(2, tip1, Some(header1.hash));
+    q.connect_block(Height(2), &header2, std::slice::from_ref(&tx2))
+        .expect("chain A height 2");
+    let a_fk = fk_of(&q, &a_txid);
+
+    let txs_b = payers_of(0xdd, &script_a, &script_f, 1);
+    let b_txid = txs_b.last().expect("fork payer").tx.txid;
+    let header_b = header_salted(1, prev0, header0.hash, 0xdd);
+
+    let phase = std::cell::Cell::new(0u8);
+    let q_ptr = &q as *const rbitcoin_query::Query;
+    rbitcoin_query::sh_promote::set_history_scan_hook(Some(Box::new(move |h| {
+        // SAFETY: `q` outlives the hook. The hook runs on this thread, only
+        // during `index_sh_spends`, and `ClearHook` clears it before `q` drops.
+        let q = unsafe { &*q_ptr };
+        if h == 1 && phase.get() == 0 {
+            phase.set(1);
+            q.disconnect_tip().expect("drop A height 2");
+            q.disconnect_tip().expect("drop A height 1");
+            q.connect_block(Height(1), &header_b, &txs_b)
+                .expect("fork height 1");
+        } else if h == 2 && phase.get() == 1 {
+            phase.set(2);
+            q.disconnect_tip().expect("drop the fork");
+            q.connect_block(Height(1), &header1, &txs1)
+                .expect("restore A height 1");
+            q.connect_block(Height(2), &header2, std::slice::from_ref(&tx2))
+                .expect("restore A height 2");
+        }
+    })));
+    q.index_sh_spends().expect("promotion rescans");
+    assert!(!q.sh_degraded(), "the rescan installs chain A");
+    let sh_a = script_hash(&script_a);
+    let list = q.store.scripthash.create_fks(&sh_a).unwrap();
+    assert!(list.contains(&a_fk), "chain A stays on the list");
+    let b_fk = q
+        .store
+        .get_fk_by_txid(&b_txid)
+        .unwrap()
+        .expect("the fork tx was archived");
+    assert!(!list.contains(&b_fk), "the fork read is not installed");
+}
+
 /// A suffix scan records a spend of an output created in the prefix.
 #[test]
 fn history_upgrade_suffix_scan_keeps_an_earlier_spend() {

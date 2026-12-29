@@ -16,6 +16,36 @@ use crate::scripthash::electrs_skips_script;
 use crate::{Query, QueryError};
 
 #[cfg(all(debug_assertions, feature = "testutil"))]
+type HistoryScanHook = Box<dyn FnMut(u32)>;
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+thread_local! {
+    static HISTORY_SCAN_HOOK: std::cell::RefCell<Option<HistoryScanHook>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Test stand-in for a reorg between two heights of the unlocked scan.
+#[cfg(all(debug_assertions, feature = "testutil"))]
+#[doc(hidden)]
+pub fn set_history_scan_hook(hook: Option<HistoryScanHook>) {
+    HISTORY_SCAN_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+fn run_history_scan_hook(height: u32) {
+    let hook = HISTORY_SCAN_HOOK.with(|slot| slot.borrow_mut().take());
+    let Some(mut hook) = hook else {
+        return;
+    };
+    hook(height);
+    HISTORY_SCAN_HOOK.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = Some(hook);
+        }
+    });
+}
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
 use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
 #[derive(Default)]
@@ -168,7 +198,8 @@ impl Query {
         };
         let pin_h = pin.as_ref().map(|pin| pin.height).unwrap_or(0);
         let mut redo = false;
-        match self.scan_history_accs(&candidates, &mut accs, 1, pin_h, stop) {
+        let mut seen = Vec::new();
+        match self.scan_history_accs(&candidates, &mut accs, 1, pin_h, stop, &mut seen) {
             Ok(true) => {}
             Ok(false) => return Ok(()),
             Err(StoreError::Stale(_)) => redo = true,
@@ -186,9 +217,13 @@ impl Query {
             Err(e) => return Err(e),
         };
         let now_h = now.as_ref().map(|pin| pin.height).unwrap_or(0);
-        if redo || !history_anchor_holds(&self.store, pin.as_ref(), now.as_ref())? {
+        // The pin header can be restored while a middle height was read from
+        // the other fork. Those rows are already in `accs`. The headers the
+        // scan actually read have to still be the confirmed ones.
+        let moved = history_scan_moved(&self.store, &seen)?;
+        if redo || moved || !history_anchor_holds(&self.store, pin.as_ref(), now.as_ref())? {
             accs.clear();
-            match self.scan_history_accs(&candidates, &mut accs, 1, now_h, stop) {
+            match self.scan_history_accs(&candidates, &mut accs, 1, now_h, stop, &mut Vec::new()) {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
                 Err(StoreError::Stale(_)) => return Ok(()),
@@ -201,6 +236,7 @@ impl Query {
                 pin_h.saturating_add(1),
                 now_h,
                 stop,
+                &mut Vec::new(),
             ) {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
@@ -317,6 +353,7 @@ impl Query {
         from: u32,
         to: u32,
         stop: &AtomicBool,
+        seen: &mut Vec<(u32, Fk)>,
     ) -> Result<bool, QueryError> {
         if from == 0 || from > to {
             return Ok(true);
@@ -326,11 +363,14 @@ impl Query {
             if stop.load(Ordering::Relaxed) {
                 return Ok(false);
             }
+            #[cfg(all(debug_assertions, feature = "testutil"))]
+            run_history_scan_hook(h);
             let Some(header_fk) = self.store.confirmed.get(Height(h))? else {
                 return Err(StoreError::Stale(
                     "scripthash history upgrade height has no header",
                 ));
             };
+            seen.push((h, header_fk));
             let Some((first, n)) = self.store.header_txs.get_range(header_fk)? else {
                 return Err(StoreError::Corrupt(
                     "scripthash history upgrade height has no txs",
@@ -417,6 +457,17 @@ fn history_anchor_holds(
         return Ok(false);
     }
     Ok(store.confirmed.get(Height(pinned.height))? == Some(pinned.header_fk))
+}
+
+/// A scanned height now confirms a different header. The unlocked pass mixed
+/// in another fork and must be discarded.
+fn history_scan_moved(store: &Store, seen: &[(u32, Fk)]) -> Result<bool, StoreError> {
+    for (height, header_fk) in seen {
+        if store.confirmed.get(Height(*height))? != Some(*header_fk) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Script hash of the output that owns this packed extent, when it is readable.
@@ -556,7 +607,7 @@ pub fn prove_history_suffix_keeps_an_earlier_spend() {
     let mut accs = HashMap::new();
     let stop = AtomicBool::new(false);
     assert!(q
-        .scan_history_accs(&candidates, &mut accs, 1, 1, &stop)
+        .scan_history_accs(&candidates, &mut accs, 1, 1, &stop, &mut Vec::new())
         .expect("prefix"));
     let prefix_acc = accs.get(&prefix).expect("the payer is a candidate row");
     assert!(
@@ -565,7 +616,7 @@ pub fn prove_history_suffix_keeps_an_earlier_spend() {
     );
     assert_eq!(prefix_acc.spent_n, 0);
     assert!(q
-        .scan_history_accs(&candidates, &mut accs, 2, 2, &stop)
+        .scan_history_accs(&candidates, &mut accs, 2, 2, &stop, &mut Vec::new())
         .expect("suffix"));
     let acc = accs.get(&prefix).expect("suffix keeps the candidate");
     assert_eq!(acc.rows.get(&spend_fk.0), Some(&false));
