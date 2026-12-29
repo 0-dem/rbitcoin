@@ -411,6 +411,101 @@ fn history_upgrade_publishes_when_no_candidate_is_installed() {
     assert!(q.store.scripthash.history_stats(&sh_h).unwrap().is_some());
 }
 
+fn install_floor_history(q: &rbitcoin_query::Query, built: &Built) {
+    let fks: Vec<Fk> = built.payer_txids.iter().map(|id| fk_of(q, id)).collect();
+    let n = fks.len() as u32;
+    let coin = i64::try_from(COIN).unwrap();
+    q.store
+        .scripthash
+        .install_history(
+            &built.sh_a,
+            &fks,
+            n,
+            &rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: n,
+                funded_txo_sum: coin * i64::from(n),
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+                unordered: false,
+            },
+        )
+        .expect("history page without a schema publish");
+}
+
+struct ClearInstallHook;
+impl Drop for ClearInstallHook {
+    fn drop(&mut self) {
+        rbitcoin_query::sh_promote::set_history_install_hook(None);
+    }
+}
+
+/// The resume pass saw a ver=3 page, then a rebuild emptied it before meta
+/// moved. Schema stays 31.
+#[test]
+fn history_publish_skips_a_wiped_history_page() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-wiped-publish");
+    let _keep = dir;
+    let _clear = ClearInstallHook;
+    let built = connect_floor(&q);
+    install_floor_history(&q, &built);
+    assert_eq!(meta_ver(&q), 31, "install does not publish the schema");
+    let q_ptr = &q as *const rbitcoin_query::Query;
+    rbitcoin_query::sh_promote::set_history_install_hook(Some(Box::new(move || {
+        // SAFETY: `q` outlives the hook. The hook runs on this thread, only
+        // during `index_sh_spends`, and `ClearInstallHook` clears it first.
+        let q = unsafe { &*q_ptr };
+        q.store
+            .scripthash
+            .reinit_empty_for_cold_materialize()
+            .expect("wipe");
+    })));
+    q.index_sh_spends().expect("resume after the wipe");
+    assert_eq!(
+        meta_ver(&q),
+        31,
+        "a wiped history page does not publish schema 32"
+    );
+    assert!(q
+        .store
+        .scripthash
+        .history_stats(&built.sh_a)
+        .unwrap()
+        .is_none());
+}
+
+/// Connect can mark the index degraded while promotion waits for the
+/// appender. The pass must not publish meta 32 onto that index.
+#[test]
+fn history_publish_skips_when_the_index_is_degraded() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-degraded-publish");
+    let _keep = dir;
+    let _clear = ClearInstallHook;
+    let built = connect_floor(&q);
+    install_floor_history(&q, &built);
+    assert_eq!(meta_ver(&q), 31, "install does not publish the schema");
+    let q_ptr = &q as *const rbitcoin_query::Query;
+    rbitcoin_query::sh_promote::set_history_install_hook(Some(Box::new(move || {
+        // SAFETY: `q` outlives the hook. The hook runs on this thread, only
+        // during `index_sh_spends`, and `ClearInstallHook` clears it first.
+        let q = unsafe { &*q_ptr };
+        q.mark_sh_degraded("promotion raced a fault");
+    })));
+    q.index_sh_spends().expect("degraded resume writes nothing");
+    assert!(q.sh_degraded(), "the fault stays degraded");
+    assert_eq!(
+        meta_ver(&q),
+        31,
+        "a degraded index does not publish schema 32"
+    );
+    assert!(q
+        .store
+        .scripthash
+        .history_stats(&built.sh_a)
+        .unwrap()
+        .is_some());
+}
+
 /// Disconnect in the same window must not rewrite the history page either.
 #[test]
 fn history_page_without_the_schema_refuses_the_disconnect() {
