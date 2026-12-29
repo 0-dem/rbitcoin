@@ -814,6 +814,110 @@ fn first_fk_on_last_page(store: &rbitcoin_store::Store, key: &[u8; 32], n: u64) 
     lo
 }
 
+fn free_head_at(store: &rbitcoin_store::Store, key: &[u8; 32], class: u8) -> u64 {
+    use rbitcoin_store::scripthash::KeyHome;
+    let (_, home) = store.scripthash.locate_head(key).unwrap().unwrap();
+    let alloc = store
+        .scripthash
+        .alloc_for(key, KeyHome::from(home))
+        .lock()
+        .unwrap();
+    alloc.free_head[class as usize]
+}
+
+fn last_page_of(store: &rbitcoin_store::Store, key: &[u8; 32]) -> u64 {
+    use rbitcoin_store::scripthash_layout::ShHeadValue;
+    match store.scripthash.locate_head(key).unwrap().unwrap().0 {
+        ShHeadValue::Extent { last_page } => last_page,
+        other => panic!("history extent, got {other:?}"),
+    }
+}
+
+/// Replacing a history list leaves the old page readable until its reader
+/// epoch is empty. The freelist does not name it at the publish.
+#[test]
+fn install_history_retires_the_replaced_page() {
+    use rbitcoin_primitives::Fk;
+    use rbitcoin_store::scripthash_layout::SH_PAGE_SLAB_CLASS;
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+
+    let dir = rbitcoin_store::testutil::fresh_path("sh-utxo-install-retire");
+    let store = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let key = [0x81; 32];
+    let n = SH_MEGAKEY_MIN_FKS;
+    install_numbered(&store, &key, n);
+    let old = last_page_of(&store, &key);
+    let again: Vec<Fk> = (10_000..10_000 + u64::from(n)).map(Fk).collect();
+    store
+        .scripthash
+        .install_history(&key, &again, n, &history_of(n))
+        .unwrap();
+    assert_ne!(
+        free_head_at(&store, &key, SH_PAGE_SLAB_CLASS),
+        old,
+        "the replaced page stays off the freelist"
+    );
+    assert!(
+        store.scripthash.tag_retired_utxo(1) > 0,
+        "the replaced page is on the retirement list"
+    );
+    store.scripthash.reclaim_retired_utxo(|_| true).unwrap();
+    assert_eq!(free_head_at(&store, &key, SH_PAGE_SLAB_CLASS), old);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A suffix that drops a history page, and one that clears the pack, leave
+/// those slabs off the freelist until the reader epoch is empty.
+#[test]
+fn suffix_clear_retires_the_page_and_the_pack() {
+    use rbitcoin_store::scripthash_layout::SH_PAGE_SLAB_CLASS;
+
+    let dir = rbitcoin_store::testutil::fresh_path("sh-utxo-suffix-retire");
+    let store = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let wide = [0x82; 32];
+    let n = 8_000u64;
+    install_numbered(&store, &wide, n as u32);
+    let old_last = last_page_of(&store, &wide);
+    let tip = first_fk_on_last_page(&store, &wide, n);
+    assert!(tip > 1, "the list covers more than one page");
+    unlink_from(&store, &wide, tip, n);
+    assert_ne!(last_page_of(&store, &wide), old_last);
+    assert_ne!(
+        free_head_at(&store, &wide, SH_PAGE_SLAB_CLASS),
+        old_last,
+        "the dropped page stays off the freelist"
+    );
+    assert!(
+        store.scripthash.tag_retired_utxo(1) > 0,
+        "the dropped page is on the retirement list"
+    );
+    store.scripthash.reclaim_retired_utxo(|_| true).unwrap();
+    assert_eq!(free_head_at(&store, &wide, SH_PAGE_SLAB_CLASS), old_last);
+
+    let cut = [0x83; 32];
+    install_numbered(&store, &cut, 400);
+    store
+        .scripthash
+        .replace_utxo_checkpoint(&cut, &[40, 150], 150, 3, 2)
+        .unwrap();
+    let pack = store.scripthash.read_utxo_checkpoint(&cut).unwrap();
+    let class = pack.class.expect("two fks are a body slab");
+    unlink_from(&store, &cut, 100, 400);
+    assert_eq!(store.scripthash.utxo_ckpt_height(&cut).unwrap(), u32::MAX);
+    assert_ne!(
+        free_head_at(&store, &cut, class),
+        pack.off,
+        "the cleared pack stays off the freelist"
+    );
+    assert!(
+        store.scripthash.tag_retired_utxo(2) > 0,
+        "the cleared pack is on the retirement list"
+    );
+    store.scripthash.reclaim_retired_utxo(|_| true).unwrap();
+    assert_eq!(free_head_at(&store, &cut, class), pack.off);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A suffix of fks above `ckpt_fk` keeps the pack. A suffix that includes
 /// `ckpt_fk` stamps `NONE`. Dropping the last page stores page word 0 when
 /// `ckpt_fk` is now on the last page.

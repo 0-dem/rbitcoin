@@ -940,8 +940,18 @@ impl ScriptHashTable {
                 let mut gaps = Vec::new();
                 let mut prepared =
                     prepare_boundary(self, body, &mut alloc, &pack, &keep, &mut gaps)?;
+                let old_pack = self.checkpoint_slab_at(body, old)?;
                 carry_suffix_checkpoint(body, old_last, &keep, &drop_pages, &mut prepared)?;
+                let header = match prepared.extra.as_ref() {
+                    Some((_, bytes)) => bytes,
+                    None => &prepared.bytes,
+                };
+                let retire_pack = old_pack.filter(|_| sh_page_checkpoint_is_none(header));
                 if prepared.new_last == old_last && drop_pages.is_empty() {
+                    drop(alloc);
+                    if let Some(pack) = retire_pack {
+                        self.retired_utxo.lock().unwrap().push(pack);
+                    }
                     batch.tails.push(DeferredTail {
                         scripthash: *scripthash,
                         home,
@@ -979,7 +989,7 @@ impl ScriptHashTable {
                     }
                     None => None,
                 };
-                let heads = self.commit_tail_page(
+                let _heads = self.commit_tail_page(
                     mark,
                     body,
                     &mut alloc,
@@ -995,14 +1005,20 @@ impl ScriptHashTable {
                     },
                 )?;
                 let mut links = body.batch();
-                for off in drop_pages {
-                    self.free_unnamed(&heads, &mut links, &mut alloc, SH_PAGE_SLAB_CLASS, off)?;
-                }
                 for (class, off) in gaps {
                     self.free_slab(&mut links, &mut alloc, class, off)?;
                 }
                 write_alloc_header(&links.sync()?, &alloc)?;
                 drop(alloc);
+                let body_id = std::ptr::from_ref(body) as usize;
+                let dropped: Vec<(u8, u64)> = drop_pages
+                    .iter()
+                    .map(|off| (SH_PAGE_SLAB_CLASS, *off))
+                    .collect();
+                self.enqueue_retired(body_id, false, &dropped);
+                if let Some(pack) = retire_pack {
+                    self.retired_utxo.lock().unwrap().push(pack);
+                }
                 Ok(true)
             }
             SuffixPlan::Absent | SuffixPlan::NotSuffix => Ok(false),
@@ -1046,18 +1062,6 @@ impl ScriptHashTable {
     ) -> Result<HeadsSynced, StoreError> {
         self.unlink_write_home(scripthash, home, val)?;
         self.sync_home(home, scripthash)
-    }
-
-    /// Free a page no durable head names any more.
-    fn free_unnamed(
-        &self,
-        _heads: &HeadsSynced,
-        links: &mut WriteBatch<'_>,
-        alloc: &mut AllocState,
-        class: u8,
-        off: u64,
-    ) -> Result<(), StoreError> {
-        self.free_slab(links, alloc, class, off)
     }
 
     /// Returns the batch that links the image page, for the header that names

@@ -25,16 +25,16 @@ use crate::scripthash_mphf::MphfHead;
 use crate::scripthash_overflow::wipe_legacy_fullsize_overflow;
 use crate::scripthash_pages::{
     sh_history_apply, sh_page_apply_delta, sh_page_as_array, sh_page_as_array_mut,
-    sh_page_carry_checkpoint, sh_page_chunk_ranges, sh_page_chunk_ranges_history,
-    sh_page_decode_slice_into, sh_page_entries_into, sh_page_extent, sh_page_extent_creates,
-    sh_page_first_off, sh_page_history_stats, sh_page_is_last, sh_page_last_fk, sh_page_next,
-    sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_pack_history_last_fks,
-    sh_page_put_checkpoint, sh_page_set_extent_creates, sh_page_set_next, sh_page_try_append,
-    ShHistoryStats, ShStatDelta, SH_FLAG_BIT, SH_HISTORY_APPEND_NEEDS_DELTA,
-    SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_HISTORY_HEADER_LEN, SH_PAGE_HISTORY_VER,
-    SH_PAGE_OFF_UTXO_CKPT_FK, SH_PAGE_OFF_UTXO_CKPT_HEIGHT, SH_PAGE_OFF_UTXO_CKPT_LEN,
-    SH_PAGE_OFF_UTXO_CKPT_PAGE, SH_PAGE_OFF_UTXO_CKPT_ROWS, SH_PAGE_OFF_UTXO_PACK8,
-    SH_PAGE_OFF_VER, SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
+    sh_page_carry_checkpoint, sh_page_checkpoint_is_none, sh_page_chunk_ranges,
+    sh_page_chunk_ranges_history, sh_page_decode_slice_into, sh_page_entries_into, sh_page_extent,
+    sh_page_extent_creates, sh_page_first_off, sh_page_history_stats, sh_page_is_last,
+    sh_page_last_fk, sh_page_next, sh_page_pack_extent_last_fks, sh_page_pack_fks,
+    sh_page_pack_history_last_fks, sh_page_put_checkpoint, sh_page_set_extent_creates,
+    sh_page_set_next, sh_page_try_append, ShHistoryStats, ShStatDelta, SH_FLAG_BIT,
+    SH_HISTORY_APPEND_NEEDS_DELTA, SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_HISTORY_HEADER_LEN,
+    SH_PAGE_HISTORY_VER, SH_PAGE_OFF_UTXO_CKPT_FK, SH_PAGE_OFF_UTXO_CKPT_HEIGHT,
+    SH_PAGE_OFF_UTXO_CKPT_LEN, SH_PAGE_OFF_UTXO_CKPT_PAGE, SH_PAGE_OFF_UTXO_CKPT_ROWS,
+    SH_PAGE_OFF_UTXO_PACK8, SH_PAGE_OFF_VER, SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
 };
 use crate::scripthash_slabs::{
     decode_fk_delta_stream_into, decode_slab_payload_into, encode_fk_delta_stream_into,
@@ -4230,9 +4230,14 @@ impl ScriptHashTable {
                 return Err(e);
             }
         };
-        for (class, off) in old_slabs {
-            stage.slabs.free(class, off);
-        }
+        let old_pack = match self.checkpoint_slab_at(body, &cur) {
+            Ok(slab) => slab,
+            Err(e) => {
+                *alloc = saved;
+                return Err(e);
+            }
+        };
+        let body_id = std::ptr::from_ref(body) as usize;
         if alloc.bump != bump_before
             || alloc.live_count != live_before
             || alloc.free_head != free_before
@@ -4245,7 +4250,58 @@ impl ScriptHashTable {
         let gen = self.commit_staged_batch(&scope, &batch, false)?;
         self.history_live.store(true, Ordering::Release);
         drop(scope);
-        self.clear_published(gen)
+        self.clear_published(gen)?;
+        // The new head is durable. Readers of the old pages keep them until
+        // that epoch is empty; the freelist link would tear the first bytes.
+        self.enqueue_retired(body_id, false, &old_slabs);
+        if let Some(pack) = old_pack {
+            self.retired_utxo.lock().unwrap().push(pack);
+        }
+        Ok(())
+    }
+
+    /// A ver=3 checkpoint slab the next publish will stop naming.
+    fn checkpoint_slab_at(
+        &self,
+        body: &TableFile,
+        cur: &ShHeadValue,
+    ) -> Result<Option<RetiredUtxoSlab>, StoreError> {
+        let ShHeadValue::Extent { last_page } = cur else {
+            return Ok(None);
+        };
+        let mut page = [0u8; SH_PAGE_SIZE];
+        body.read_at(*last_page, &mut page)?;
+        if page[SH_PAGE_OFF_VER] != SH_PAGE_HISTORY_VER || sh_page_checkpoint_is_none(&page) {
+            return Ok(None);
+        }
+        let word = u64::from_le_bytes(
+            page[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_OFF_UTXO_PACK8 + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let ShHeadValue::Slab { class, off, .. } = unpack8(word)? else {
+            return Ok(None);
+        };
+        Ok(Some(RetiredUtxoSlab {
+            class,
+            off,
+            side_file: class >= SH_PAGE_SLAB_CLASS,
+            body: std::ptr::from_ref(body) as usize,
+            epoch: None,
+        }))
+    }
+
+    fn enqueue_retired(&self, body: usize, side_file: bool, slabs: &[(u8, u64)]) {
+        let mut queued = self.retired_utxo.lock().unwrap();
+        for &(class, off) in slabs {
+            queued.push(RetiredUtxoSlab {
+                class,
+                off,
+                side_file,
+                body,
+                epoch: None,
+            });
+        }
     }
 
     /// Append forward rows onto a history key and add `delta` to its totals.
