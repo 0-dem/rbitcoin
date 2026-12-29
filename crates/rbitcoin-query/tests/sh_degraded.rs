@@ -1295,3 +1295,43 @@ fn stop_wakes_parked_workers() {
     let stop = AtomicBool::new(true);
     assert!(!q.wait_sh_degraded(std::time::Duration::ZERO, &stop));
 }
+
+/// A rebuild that starts during a checkpoint job must wait for that job.
+/// Taking the appender first deadlocks: the job already holds the worker
+/// lock and then waits for the appender.
+#[test]
+fn rebuild_wipe_takes_the_worker_lock_before_the_appender() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let (_dir, q) = tiny_query_labeled("sh-rebuild-lock-order");
+    let q = Arc::new(q);
+    q.mark_sh_degraded("lock order");
+    let paused = q.utxo_ckpt.enter_rebuild();
+    let started = Arc::new(AtomicBool::new(false));
+    let q2 = Arc::clone(&q);
+    let started2 = Arc::clone(&started);
+    let rebuild = std::thread::spawn(move || {
+        let job = q2.begin_sh_rebuild(None).unwrap().expect("degraded");
+        started2.store(true, Ordering::Release);
+        job.drain_and_wipe(None).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !started.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        started.load(Ordering::Acquire),
+        "rebuild did not reach the wipe"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    let got = q.sh.appender.try_lock();
+    assert!(
+        got.is_ok(),
+        "rebuild holds the appender while it waits for the worker lock"
+    );
+    drop(got);
+    q.utxo_ckpt.leave_rebuild(paused);
+    rebuild.join().unwrap();
+}

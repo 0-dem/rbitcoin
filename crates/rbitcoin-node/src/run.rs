@@ -1044,7 +1044,9 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
             })
             .expect("spawn sh history promotion")
     });
-    let sh_utxo = (config.shindex && config.sh_index_spends).then(|| {
+    // Promotion is the spends flag. A key that is already ver=3 is maintained
+    // with that flag unset.
+    let sh_utxo = config.shindex.then(|| {
         rbitcoin_query::utxo_ckpt::spawn_utxo_ckpt_worker(
             Arc::clone(&node.hub.query),
             Arc::clone(&shutdown.flag),
@@ -2874,6 +2876,7 @@ pub fn apply_startup_index_mode(
     query.set_genesis_coinbase_txid(config.chain_params()?.genesis_coinbase_txid);
     query.set_max_sh_creates(config.max_sh_creates);
     query.set_utxos_limit(config.utxos_limit);
+    query.set_utxo_track_max(config.utxo_track_max);
     query.set_heavy_sh_creates(config.heavy_sh_creates);
     query.set_seqsigwit_ram_threshold_bytes(config.prune_seqsigwit_ram_threshold_bytes)?;
     startup_seqsigwit_keep(query, config, taproot_height)?;

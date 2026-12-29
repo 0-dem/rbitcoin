@@ -510,8 +510,8 @@ pub fn sh_page_carry_checkpoint(
     }
 }
 
-/// Stamp a checkpoint onto the last page. The page word stays 0: this page
-/// holds `ckpt_fk` until a later spill names the old offset.
+/// Stamp a checkpoint onto the last page. `ckpt_page` is 0 when `ckpt_fk`
+/// is on this page, and the file offset of the earlier page otherwise.
 pub fn sh_page_put_checkpoint(
     page: &mut [u8; SH_PAGE_SIZE],
     pack_word: u64,
@@ -519,6 +519,7 @@ pub fn sh_page_put_checkpoint(
     ckpt_height: u32,
     ckpt_rows: u32,
     ckpt_len: u32,
+    ckpt_page: u64,
 ) {
     page[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_OFF_UTXO_PACK8 + 8]
         .copy_from_slice(&pack_word.to_le_bytes());
@@ -530,7 +531,8 @@ pub fn sh_page_put_checkpoint(
         .copy_from_slice(&ckpt_rows.to_le_bytes());
     page[SH_PAGE_OFF_UTXO_CKPT_LEN..SH_PAGE_OFF_UTXO_CKPT_LEN + 4]
         .copy_from_slice(&ckpt_len.to_le_bytes());
-    page[SH_PAGE_OFF_UTXO_CKPT_PAGE..SH_PAGE_OFF_UTXO_CKPT_PAGE + 8].fill(0);
+    page[SH_PAGE_OFF_UTXO_CKPT_PAGE..SH_PAGE_OFF_UTXO_CKPT_PAGE + 8]
+        .copy_from_slice(&ckpt_page.to_le_bytes());
 }
 
 /// Add funded and spent counts and sums. `delta.tx_count` is ignored.

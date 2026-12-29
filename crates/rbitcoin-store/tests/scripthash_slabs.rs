@@ -657,3 +657,42 @@ fn utxo_track_band_hysteresis() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A checkpoint whose fk sits on an earlier history page records that page.
+/// Page word 0 means the fk is on the last page.
+#[test]
+fn stamp_records_the_page_that_holds_ckpt_fk() {
+    use rbitcoin_primitives::Fk;
+    use rbitcoin_store::scripthash_pages::ShHistoryStats;
+
+    let dir = rbitcoin_store::testutil::fresh_path("sh-utxo-page-word");
+    let store = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let n = 8_000u32;
+    let rows: Vec<Fk> = (1..=u64::from(n)).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n,
+        funded_txo_count: 1,
+        funded_txo_sum: 1,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    let key = [0x61; 32];
+    store
+        .scripthash
+        .install_history(&key, &rows, n, &stats)
+        .unwrap();
+    store
+        .scripthash
+        .replace_utxo_checkpoint(&key, &[1], 1, 1, 1)
+        .unwrap();
+    let stamp = store.scripthash.utxo_ckpt_stamp(&key).unwrap();
+    let word = store
+        .scripthash
+        .utxo_page_word_for_fk(&key, 1)
+        .unwrap()
+        .expect("ckpt fk is on a history page");
+    assert_ne!(word, 0, "fk 1 is not on the last page");
+    assert_eq!(stamp.page, word);
+    assert_eq!(stamp.fk, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

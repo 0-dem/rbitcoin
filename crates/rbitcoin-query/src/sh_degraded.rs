@@ -764,8 +764,14 @@ impl ShRebuild<'_> {
     #[doc(hidden)]
     pub fn drain_and_wipe(&self, cancel: Option<&AtomicBool>) -> Result<(), QueryError> {
         self.query.drain_sh_readers(cancel)?;
-        let _appender = self.query.sh.appender.lock().unwrap();
-        self.query.wipe_sh_for_rebuild()
+        // The worker holds `exec` and then takes the appender. Take `exec` first.
+        let paused = self.query.utxo_ckpt.enter_rebuild();
+        let wiped = {
+            let _appender = self.query.sh.appender.lock().unwrap();
+            self.query.wipe_sh_tables()
+        };
+        self.query.utxo_ckpt.leave_rebuild(paused);
+        wiped
     }
 
     /// Run the Class A collect and pack phase for this rebuild.

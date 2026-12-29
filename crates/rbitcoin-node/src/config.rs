@@ -525,6 +525,9 @@ pub struct NodeConfig {
     /// Esplora `/utxo` HTTP 400 line. `0` returns the set. Electrum
     /// `listunspent` stays on [`Self::max_sh_creates`].
     pub utxos_limit: u32,
+    /// Live outputs a key may keep in a pack. `0` omits the absolute cap.
+    /// The ratio band still applies. Default [`rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT`].
+    pub utxo_track_max: u32,
     /// 0 = off. Unpaged SH joins above this create count run one at a time
     /// across the node.
     pub heavy_sh_creates: u32,
@@ -738,6 +741,7 @@ impl Default for NodeConfig {
             sptweaks_dust: rbitcoin_electrum::DEFAULT_TWEAKS_MIN_DUST,
             max_sh_creates: rbitcoin_query::DEFAULT_MAX_SH_CREATES,
             utxos_limit: rbitcoin_query::DEFAULT_UTXOS_LIMIT,
+            utxo_track_max: rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT,
             heavy_sh_creates: rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
             electrum_max_subs: rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
             electrum_max_sp_subs: rbitcoin_electrum::DEFAULT_MAX_SP_SUBS,
@@ -1875,6 +1879,11 @@ impl NodeConfig {
                 self.utxos_limit = val
                     .parse()
                     .map_err(|e| NodeError::Config(format!("conf utxos_limit: {e}")))?;
+            }
+            "utxo_track_max" => {
+                self.utxo_track_max = val
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf utxo_track_max: {e}")))?;
             }
             "heavy_sh_creates" => {
                 self.heavy_sh_creates = val

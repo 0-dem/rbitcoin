@@ -107,7 +107,7 @@ impl Query {
         if self
             .store
             .scripthash
-            .utxo_reseed_ready(key, rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT)?
+            .utxo_reseed_ready(key, self.utxo_track_max())?
         {
             self.utxo_ckpt.try_push(key, UtxoCkptOp::Reseed);
         }
@@ -242,7 +242,7 @@ impl Query {
         if !self
             .store
             .scripthash
-            .utxo_reseed_ready(key, rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT)?
+            .utxo_reseed_ready(key, self.utxo_track_max())?
         {
             return Ok(());
         }
@@ -364,7 +364,7 @@ impl Query {
             true,
             live,
             stats.tx_count,
-            rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT,
+            self.utxo_track_max(),
         ) {
             return Ok(());
         }

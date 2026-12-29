@@ -790,6 +790,8 @@ pub struct Query {
     pub max_sh_creates: AtomicU32,
     /// Esplora `/utxo` serve cap. `0` returns the set. Not the Electrum cap.
     pub utxos_limit: AtomicU32,
+    /// Absolute live-output cap for keeping a pack. `0` omits that cap.
+    pub utxo_track_max: AtomicU32,
     /// Re-seed and compaction jobs. Connect and queries only enqueue.
     pub utxo_ckpt: utxo_ckpt::UtxoCkptQueue,
     /// 0 = off. SH joins, paged history reads, and streaming history walks
@@ -1306,6 +1308,7 @@ impl Query {
             genesis_coinbase_fk: std::sync::OnceLock::new(),
             max_sh_creates: AtomicU32::new(DEFAULT_MAX_SH_CREATES),
             utxos_limit: AtomicU32::new(DEFAULT_UTXOS_LIMIT),
+            utxo_track_max: AtomicU32::new(rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT),
             utxo_ckpt: utxo_ckpt::UtxoCkptQueue::default(),
             heavy_sh_creates: AtomicU32::new(DEFAULT_HEAVY_SH_CREATES),
             api_read_budget: std::sync::Mutex::new(ApiReadBudget::new(
@@ -3685,6 +3688,14 @@ impl Query {
 
     pub fn utxos_limit(&self) -> u32 {
         self.utxos_limit.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn set_utxo_track_max(&self, n: u32) {
+        self.utxo_track_max.store(n, AtomicOrdering::Relaxed);
+    }
+
+    pub fn utxo_track_max(&self) -> u32 {
+        self.utxo_track_max.load(AtomicOrdering::Relaxed)
     }
 
     pub fn set_heavy_sh_creates(&self, n: u32) {

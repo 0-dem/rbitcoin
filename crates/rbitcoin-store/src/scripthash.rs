@@ -4634,6 +4634,11 @@ impl ScriptHashTable {
             pack8(&val)?
         };
         let body = self.body_for(key, kh);
+        let page_off = if ckpt_height == u32::MAX {
+            0
+        } else {
+            self.utxo_page_word_for_fk(key, ckpt_fk)?.unwrap_or(0)
+        };
         self.stamp_utxo_checkpoint(
             body,
             last_page,
@@ -4642,6 +4647,7 @@ impl ScriptHashTable {
             ckpt_height,
             ckpt_rows,
             ckpt_len,
+            page_off,
         )
     }
 
@@ -4798,11 +4804,20 @@ impl ScriptHashTable {
         ckpt_height: u32,
         ckpt_rows: u32,
         ckpt_len: u32,
+        ckpt_page: u64,
     ) -> Result<(), StoreError> {
         let mut page = [0u8; SH_PAGE_SIZE];
         body.read_at(last_page, &mut page)?;
         let page = sh_page_as_array_mut(&mut page)?;
-        sh_page_put_checkpoint(page, pack_word, ckpt_fk, ckpt_height, ckpt_rows, ckpt_len);
+        sh_page_put_checkpoint(
+            page,
+            pack_word,
+            ckpt_fk,
+            ckpt_height,
+            ckpt_rows,
+            ckpt_len,
+            ckpt_page,
+        );
         let bytes = page[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_HISTORY_HEADER_LEN].to_vec();
         let (res, gen) = {
             let scope = self.dirty.lock_read();
