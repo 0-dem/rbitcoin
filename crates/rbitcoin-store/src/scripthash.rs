@@ -2318,6 +2318,36 @@ impl ScriptHashTable {
         Ok(())
     }
 
+    /// The packed tail page recorded earlier is still `ver=3`.
+    ///
+    /// A short read means the body was wiped. This does not follow a head
+    /// that has since moved to another page.
+    pub fn packed_page_is_history(&self, ext: &PackedExtent) -> Result<bool, StoreError> {
+        let Some(body) = self.body_by_ptr(ext.body) else {
+            return Ok(false);
+        };
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        match body.read_at(ext.last_page, &mut buf) {
+            Ok(()) => {}
+            Err(StoreError::Io { .. }) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        Ok(sh_page_history_stats(sh_page_as_array(&buf)?).is_some())
+    }
+
+    fn body_by_ptr(&self, ptr: usize) -> Option<&TableFile> {
+        for body in &self.bodies {
+            if std::ptr::from_ref(body) as usize == ptr {
+                return Some(body);
+            }
+        }
+        let ovf = self.ovf_file();
+        if std::ptr::from_ref(ovf) as usize == ptr {
+            return Some(ovf);
+        }
+        None
+    }
+
     /// Extent tails in packed homes (sorted main and overflow L1). Those
     /// files do not store keys. `body` is the file pointer of that tail.
     pub fn for_each_packed_extent(

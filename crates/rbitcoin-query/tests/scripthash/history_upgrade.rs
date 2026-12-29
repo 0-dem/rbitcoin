@@ -631,6 +631,51 @@ fn history_publish_keeps_a_packed_spend_only_tail() {
     );
 }
 
+/// A ver=3 page is already on disk and another key is only a candidate.
+/// No watermark means this pass does not scan, and the existing page still
+/// publishes schema 32.
+#[test]
+fn history_publish_runs_when_a_candidate_has_no_watermark() {
+    let (dir, q) =
+        rbitcoin_query::testutil::tiny_query_labeled("sh-history-candidate-no-watermark");
+    let _keep = dir;
+    let built = connect_floor(&q);
+    let header = header_at(2, built.tip_fk, Some(built.tip_hash));
+    q.connect_block(
+        Height(2),
+        &header,
+        &[tx_at(
+            0,
+            0xdd,
+            vec![coinbase_in(2)],
+            vec![OutputRecord::unspent(COIN, vec![0x54])],
+        )],
+    )
+    .expect("script D reaches the floor");
+    assert!(
+        q.store.scripthash.create_count(&built.sh_d).unwrap() >= SH_MEGAKEY_MIN_FKS,
+        "script D is a candidate"
+    );
+    install_floor_history(&q, &built);
+    assert_eq!(meta_ver(&q), 31, "install does not publish the schema");
+    q.set_sh_indexed_through_height(None);
+    q.index_sh_spends()
+        .expect("no watermark still publishes the existing page");
+    assert_eq!(
+        meta_ver(&q),
+        32,
+        "an existing history page is published before the scan is skipped"
+    );
+    assert!(
+        q.store
+            .scripthash
+            .history_stats(&built.sh_d)
+            .unwrap()
+            .is_none(),
+        "the candidate is not installed on this pass"
+    );
+}
+
 /// Shutdown is observed between installs. A key not yet written stays
 /// create-only, and the next start resumes it.
 #[test]

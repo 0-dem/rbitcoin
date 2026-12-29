@@ -179,30 +179,55 @@ impl Query {
         self.index_sh_spends_until(&AtomicBool::new(false))
     }
 
-    /// [`Self::index_sh_spends`], returning once `stop` is set. A stopped pass
-    /// installs nothing. The next start resumes from the pages already written.
+    /// [`Self::index_sh_spends`], returning once `stop` is set. Keys already
+    /// installed stay. The next start skips them and resumes the rest.
     #[doc(hidden)]
     pub fn index_sh_spends_until(&self, stop: &AtomicBool) -> Result<(), QueryError> {
         if self.sh_degraded() || stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         let mut keys = Vec::new();
-        self.store.scripthash.for_each_head(|key, _val| {
-            keys.push(*key);
+        // Inline and slab heads cannot hold a history page or 257 creates.
+        if let Err(e) = self.store.scripthash.for_each_head(|key, val| {
+            if stop.load(Ordering::Relaxed) {
+                return Err(StoreError::Cancelled("scripthash history upgrade stopped"));
+            }
+            if val.is_paged() {
+                keys.push(*key);
+            }
             Ok(())
-        })?;
+        }) {
+            if matches!(e, StoreError::Cancelled(_)) {
+                return Ok(());
+            }
+            return Err(e);
+        }
         let mut packed = Vec::new();
-        self.store.scripthash.for_each_packed_extent(|ext| {
+        if let Err(e) = self.store.scripthash.for_each_packed_extent(|ext| {
+            if stop.load(Ordering::Relaxed) {
+                return Err(StoreError::Cancelled("scripthash history upgrade stopped"));
+            }
             packed.push(ext);
             Ok(())
-        })?;
-        let mut seen = HashSet::new();
-        keys.retain(|key| seen.insert(*key));
+        }) {
+            if matches!(e, StoreError::Cancelled(_)) {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        let keys = {
+            let mut seen = HashSet::new();
+            keys.retain(|key| seen.insert(*key));
+            keys
+        };
         let mut already = false;
         let mut witnessed: Vec<[u8; 32]> = Vec::new();
         let mut packed_hist: Vec<PackedExtent> = Vec::new();
         let mut candidates: HashMap<[u8; 16], [u8; 32]> = HashMap::new();
         for key in keys {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             if self
                 .sh_read_latching(|| self.store.scripthash.history_stats(&key))?
                 .is_some()
@@ -224,6 +249,9 @@ impl Query {
             candidates.insert(prefix, key);
         }
         for ext in packed {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             if ext.history {
                 already = true;
                 // The newest row can be a spend. Its outputs do not pay this
@@ -248,20 +276,13 @@ impl Query {
             prefix.copy_from_slice(&key[..16]);
             candidates.insert(prefix, key);
         }
+        // Publish before the scan and before a missing-watermark return.
+        // Those paths used to leave meta at 31 while a ver=3 page was live,
+        // and the next block that touched it degraded the index.
+        if already {
+            self.publish_witnessed_history(stop, &witnessed, &packed_hist)?;
+        }
         if candidates.is_empty() {
-            if already {
-                // Same gate as install: do not publish meta 32 onto a wipe.
-                let Some(_write) = self.begin_history_write(stop)? else {
-                    return Ok(());
-                };
-                // The page this pass observed can be gone: a rebuild finished
-                // during the unlocked scan. Meta 32 with no ver=3 page stays
-                // 32 across that wipe.
-                if self.witnessed_history_remains(&witnessed, &packed_hist)? {
-                    self.store.scripthash.note_history_live();
-                    self.store.publish_sh_history_schema()?;
-                }
-            }
             return Ok(());
         }
         let mut accs: HashMap<[u8; 16], Acc> = HashMap::new();
@@ -278,13 +299,6 @@ impl Query {
             Err(StoreError::Cancelled(_)) => return Ok(()),
             Err(e) => return Err(e),
         };
-        // Existing ver=3 keys must stay on the history path while this pass
-        // runs. The long scan does not hold the appender: connect and
-        // disconnect take that lock.
-        if already {
-            let _appender = self.sh.appender.lock().unwrap();
-            self.store.scripthash.note_history_live();
-        }
         let pin_h = pin.height;
         let mut redo = false;
         let mut seen = Vec::new();
@@ -367,10 +381,15 @@ impl Query {
                     published = true;
                 }
             }
-            // A ver=3 key was already on disk, and this pass installed nobody
-            // (every candidate stayed under the row floor). Meta still has to
-            // move, unless that page was wiped while this pass waited.
-            if already && !published && self.witnessed_history_remains(&witnessed, &packed_hist)? {
+            // The early publish can have been skipped: the page was wiped,
+            // then this pass installed nobody. Do not walk the packed index
+            // again when meta already moved.
+            if already
+                && !published
+                && !self.store.sh_history_schema_published()?
+                && self.witnessed_history_remains(&witnessed, &packed_hist)?
+            {
+                self.store.scripthash.note_history_live();
                 self.store.publish_sh_history_schema()?;
             }
             Ok(())
@@ -409,10 +428,35 @@ impl Query {
         Ok(Some((build, appender)))
     }
 
+    /// Publish schema 32 when a ver=3 page seen in discovery is still there.
+    ///
+    /// The guards drop before the chain scan. A missing watermark and a
+    /// stop during that scan must not leave the page unpublished.
+    fn publish_witnessed_history(
+        &self,
+        stop: &AtomicBool,
+        keys: &[[u8; 32]],
+        packed: &[PackedExtent],
+    ) -> Result<(), QueryError> {
+        if self.store.sh_history_schema_published()? {
+            self.store.scripthash.note_history_live();
+            return Ok(());
+        }
+        let Some(_write) = self.begin_history_write(stop)? else {
+            return Ok(());
+        };
+        if self.witnessed_history_remains(keys, packed)? {
+            self.store.scripthash.note_history_live();
+            self.store.publish_sh_history_schema()?;
+        }
+        Ok(())
+    }
+
     /// True when a ver=3 page seen before the lock is still there.
     ///
-    /// Called with the appender held, so this read is direct. A latching
-    /// retry would take that lock again.
+    /// Called with the appender held, so each read is direct. A spill keeps
+    /// the old tail page `ver=3`, so this does not follow the head's new
+    /// last page and it does not walk the packed index.
     fn witnessed_history_remains(
         &self,
         keys: &[[u8; 32]],
@@ -423,22 +467,12 @@ impl Query {
                 return Ok(true);
             }
         }
-        if packed.is_empty() {
-            return Ok(false);
-        }
-        let mut live = false;
-        self.store.scripthash.for_each_packed_extent(|ext| {
-            if !live
-                && ext.history
-                && packed
-                    .iter()
-                    .any(|saw| saw.body == ext.body && saw.last_page == ext.last_page)
-            {
-                live = true;
+        for ext in packed {
+            if self.store.scripthash.packed_page_is_history(ext)? {
+                return Ok(true);
             }
-            Ok(())
-        })?;
-        Ok(live)
+        }
+        Ok(false)
     }
 
     /// `None` when this pass must not write. The guard owns the SH build.
