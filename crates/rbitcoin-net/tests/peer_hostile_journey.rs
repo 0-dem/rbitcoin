@@ -1125,6 +1125,106 @@ async fn hostile_addr_relay(
 
 }
 
+/// Send `rows` from `peer` as one `addrv2` message at node time `now`, and
+/// check the book holds what learning those rows one at a time leaves.
+fn assert_message_evicts_as_rows_do(
+    am: &std::sync::Mutex<rbitcoin_net::seeds::AddrMan>,
+    peer: &rbitcoin_net::peers::LivePeer,
+    from: SocketAddr,
+    rows: &[AddrV2Message],
+    now: u64,
+    step: &str,
+) {
+    use rbitcoin_net::NetAddr;
+    let source = NetAddr::from_socket(from);
+    let mut one_by_one = am.lock().unwrap().clone();
+    for row in rows {
+        let addr = NetAddr::from_addrv2(row).expect("a routable row");
+        one_by_one.add_gossiped_addr(addr, source, row.time, now, rbitcoin_net::seeds::MAX_ADDR_MAN);
+    }
+    on_addrv2(&mut PeerFollowState::new(), Some(peer), rows).unwrap();
+    let book = am.lock().unwrap();
+    assert_eq!(book.order, one_by_one.order, "{step}: one message evicts what its rows evict");
+    assert!(
+        book.order.iter().all(|a| book.flags_of(a) == one_by_one.flags_of(a)),
+        "{step}: the same flags"
+    );
+}
+
+/// One message of many rows, from a sender with `addr` permission so
+/// no row is rate-limited, evicts from the full book what its rows evict
+/// one at a time: incompatible rows, then failed untried ones, then the
+/// oldest untried. Once every row has connected, the first eviction is a
+/// row whose last dial failed, and the message's later rows replace its
+/// earlier ones.
+fn full_book_message_evictions(
+    peers: &std::sync::Arc<rbitcoin_net::peers::PeerHub>,
+    am: &std::sync::Mutex<rbitcoin_net::seeds::AddrMan>,
+    loopback: SocketAddr,
+    ver: &VersionMessage,
+) {
+    use rbitcoin_net::peers::PeerConnType;
+    use rbitcoin_net::seeds::MAX_ADDR_MAN;
+    use rbitcoin_net::NetAddr;
+    let now = 1_700_000_500u64;
+    peers.set_mock_now(now);
+    let flooder = SocketAddr::from(([198, 51, 100, 20], 40000));
+    let mut perms = rbitcoin_net::NetPermTable::default();
+    perms
+        .whitelist
+        .push(rbitcoin_net::parse_whitelist("addr@198.51.100.20").unwrap());
+    peers.set_net_perms(perms);
+    let sender = peers.register(flooder, loopback, ver, true, PeerConnType::Inbound);
+    let message = |third: u8| -> Vec<AddrV2Message> {
+        (0..60u8)
+            .map(|d| addrv2_row((now - 60) as u32, AddrV2::Ipv4(Ipv4Addr::new(94, 7, third, d)), 8333))
+            .collect()
+    };
+    {
+        let mut book = am.lock().unwrap();
+        let rows: Vec<NetAddr> = book.order.iter().take(50).copied().collect();
+        for (i, a) in rows.into_iter().enumerate() {
+            match i % 5 {
+                0 => book.note_connect_failed_addr(a, true),
+                1 => book.note_connect_failed_addr(a, false),
+                2 => {}
+                3 => {
+                    book.note_connected_addr(a);
+                    book.note_connect_failed_addr(a, false);
+                }
+                _ => book.note_connected_addr(a),
+            }
+        }
+    }
+    assert_message_evicts_as_rows_do(am, &sender, flooder, &message(1), now, "2b mixed book");
+    {
+        let book = am.lock().unwrap();
+        assert_eq!(book.len(), MAX_ADDR_MAN, "2b: the book stays full");
+        let incompatible = book.order.iter().filter(|a| book.flags_of(a).is_incompatible()).count();
+        assert_eq!(incompatible, 0, "2b: every incompatible row went first");
+    }
+    {
+        let mut book = am.lock().unwrap();
+        let rows: Vec<NetAddr> = book.order.clone();
+        for (i, a) in rows.into_iter().enumerate() {
+            book.note_connected_addr(a);
+            if i % 7 == 3 {
+                book.note_connect_failed_addr(a, false);
+            }
+        }
+    }
+    let failed_before = {
+        let book = am.lock().unwrap();
+        book.order.iter().filter(|a| book.flags_of(a).failed_last_connect()).count()
+    };
+    assert_message_evicts_as_rows_do(am, &sender, flooder, &message(2), now, "2b connected book");
+    {
+        let book = am.lock().unwrap();
+        let failed = book.order.iter().filter(|a| book.flags_of(a).failed_last_connect()).count();
+        assert_eq!(failed, failed_before - 1, "2b: one failed row made room, then learned rows");
+    }
+}
+
 fn addr_flood(first_octet: u8) -> Vec<AddrV2Message> {
     (0..MAX_ADDR_TO_SEND as u32)
         .map(|i| AddrV2Message {
@@ -1220,6 +1320,8 @@ fn addrv2_flood_cap_window_and_empty_headers() {
         );
         assert_eq!(am.lock().unwrap().len(), MAX_ADDR_MAN);
     }
+
+    full_book_message_evictions(&peers, &am, loopback, &ver);
 
     // 3. 10-address relay cap (11 suppresses relay even after token trimming).
     let t0 = 1_700_000_000u64;
