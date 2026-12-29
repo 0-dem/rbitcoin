@@ -1145,6 +1145,29 @@ fn missing_parent_body_clears_the_following_child() {
     assert!(q.store().header_txs.has_body(fk0).unwrap());
 }
 
+/// The parent is not in this batch. A missing parent range still cannot prove
+/// the child, so the child is cleared before confirm plans it alone.
+#[test]
+fn missing_parent_outside_the_batch_clears_the_child() {
+    let (_dir, q) = temp_query("missing-parent-outside");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash0 = h0.hash;
+    let fk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let (h1, _) = coinbase_block(1, fk0, Some(hash0));
+    let hash1 = h1.hash;
+    let fk1 = q.commit_class_a_only(&h1, &[]).unwrap();
+    let (h2, t2) = coinbase_block(2, fk1, Some(hash1));
+    let fk2 = q.commit_class_a_only(&h2, &[t2]).unwrap();
+    assert!(q.store().header_txs.get_range(fk1).unwrap().is_none());
+    assert!(q.store().header_txs.has_body(fk2).unwrap());
+    assert!(
+        q.clear_stale_archived_bodies(&[fk2]).unwrap(),
+        "a batch that starts on the child still clears it"
+    );
+    assert!(!q.store().header_txs.has_body(fk2).unwrap());
+    assert!(q.store().header_txs.has_body(fk0).unwrap());
+}
+
 /// A head with no include mark and no SEAL proves nothing. Recovery must
 /// not walk the chain from height 0. Tip entry deletes that head and
 /// materializes from Class A. A mark written with the head still names the

@@ -4975,11 +4975,14 @@ impl Query {
         for (i, &hfk) in header_fks.iter().enumerate() {
             let rec = self.store.headers.get(hfk)?;
             if i == 0 && !rec.prev_fk.is_null() {
-                if let Some((first, n)) = self.store.header_txs.get_range(rec.prev_fk)? {
-                    if n > 0 && !first.is_null() {
-                        prev_last = Some(first.0 + u64::from(n) - 1);
+                // The parent is outside this batch. No stored range cannot
+                // prove the child, same as a later block with no body.
+                prev_last = match self.store.header_txs.get_range(rec.prev_fk)? {
+                    Some((first, n)) if n > 0 && !first.is_null() => {
+                        Some(first.0 + u64::from(n) - 1)
                     }
-                }
+                    _ => Some(u64::MAX),
+                };
             }
             let range = self.store.header_txs.get_range(hfk)?;
             if let Some(parent_last) = prev_last {

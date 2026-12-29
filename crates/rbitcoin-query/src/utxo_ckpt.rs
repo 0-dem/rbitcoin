@@ -265,7 +265,11 @@ impl Query {
             self.store.scripthash.reserve_utxo_pack(key, &fks)?
         };
         if let Some(slot) = &slot {
-            self.store.scripthash.write_reserved_utxo(key, slot, &fks)?;
+            if let Err(e) = self.store.scripthash.write_reserved_utxo(key, slot, &fks) {
+                let _appender = self.sh.appender.lock().unwrap();
+                self.store.scripthash.abandon_reserved_utxo(key, slot)?;
+                return Err(e);
+            }
         }
         {
             let _appender = self.sh.appender.lock().unwrap();
@@ -274,19 +278,41 @@ impl Query {
                     self.store.scripthash.abandon_reserved_utxo(key, slot)?;
                 }
             } else {
-                let _seq = self.enter_sh_publish();
-                self.store.scripthash.publish_reserved_utxo(
-                    key,
+                let page = self.utxo_page_for_publish(key, ckpt_fk, pin)?;
+                let ckpt = rbitcoin_store::scripthash::utxo_install_ckpt(
                     slot.as_ref(),
                     &fks,
                     ckpt_fk,
                     pin,
                     rows,
                 )?;
+                let _seq = self.enter_sh_publish();
+                self.store
+                    .scripthash
+                    .publish_reserved_utxo(key, &ckpt, page)?;
             }
         }
         self.finish_utxo_slab_retirement()?;
         Ok(())
+    }
+
+    /// Page word for a stamp. `0` when the checkpoint is `NONE` or the fk is
+    /// on the last page. Called under the appender and before the sequence
+    /// bracket.
+    fn utxo_page_for_publish(
+        &self,
+        key: &[u8; 32],
+        ckpt_fk: u64,
+        height: u32,
+    ) -> Result<u64, QueryError> {
+        if height == u32::MAX {
+            return Ok(0);
+        }
+        Ok(self
+            .store
+            .scripthash
+            .utxo_page_word_for_fk(key, ckpt_fk)?
+            .unwrap_or(0))
     }
 
     /// Lag pin, or the watermark when the rows after `tip - 6` exceed `max(K, U)`.
@@ -304,10 +330,37 @@ impl Query {
         };
         let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
         let bound = SH_UTXO_COMPACT_FLOOR.max(live);
-        if self.history_rows_above(key, lag_edge)? > bound {
+        if self.rows_above_lag(key, lag_edge, bound)? > bound {
             return Ok(Some(tip.min(through)));
         }
         Ok(Some(lag_edge.min(through)))
+    }
+
+    /// Rows with height above `lag_edge`. A checkpoint at or below that height
+    /// counts the tail from `ckpt_page` instead of the whole list.
+    fn rows_above_lag(&self, key: &[u8; 32], lag_edge: u32, bound: u32) -> Result<u32, QueryError> {
+        let stamp = self.store.scripthash.utxo_ckpt_stamp(key)?;
+        if stamp.height != u32::MAX && stamp.height <= lag_edge {
+            if let Some(tail) = self
+                .store
+                .scripthash
+                .utxo_tail_fks(key, stamp.fk, stamp.page)?
+            {
+                let n = u32::try_from(tail.fks.len()).unwrap_or(u32::MAX);
+                if n <= bound {
+                    return Ok(n);
+                }
+                let heights = self.store.tx_height_get_batch(&tail.fks)?;
+                let mut above = 0u32;
+                for found in heights.into_iter().flatten() {
+                    if found > lag_edge {
+                        above = above.saturating_add(1);
+                    }
+                }
+                return Ok(above);
+            }
+        }
+        self.history_rows_above(key, lag_edge)
     }
 
     fn history_rows_above(&self, key: &[u8; 32], height: u32) -> Result<u32, QueryError> {
@@ -323,25 +376,21 @@ impl Query {
     }
 
     /// Pack plus the tail through `pin`, filtered by Class A. No appender.
+    /// `tail` and `pack` were copied from one stable header.
     fn compact_candidates(
         &self,
         key: &[u8; 32],
         stamp_fk: u64,
-        stamp_page: u64,
         stamp_rows: u32,
+        tail: Option<Vec<Fk>>,
+        pack: Vec<Fk>,
         pin: u32,
     ) -> Result<(Vec<u64>, u64, u32), QueryError> {
-        let Some(tail) = self
-            .store
-            .scripthash
-            .utxo_tail_fks(key, stamp_fk, stamp_page)?
-        else {
+        let Some(tail) = tail else {
             return self.reseed_unspent_at(key, pin);
         };
-        let tail = tail.fks;
-        let pack = self.store.scripthash.read_utxo_checkpoint(key)?;
         let mut kept = Vec::new();
-        for fk in pack.fks {
+        for fk in pack {
             if fk.0 > stamp_fk {
                 continue;
             }
@@ -382,18 +431,33 @@ impl Query {
         let Some(pin) = self.compact_cutoff(key)? else {
             return Ok(());
         };
-        let stamp = self.store.scripthash.utxo_ckpt_stamp(key)?;
-        if stamp.height == u32::MAX || pin <= stamp.height {
+        let copied = self.read_stable_sh_publish(|q| {
+            let stamp = q.store.scripthash.utxo_ckpt_stamp(key)?;
+            if stamp.height == u32::MAX || pin <= stamp.height {
+                return Ok(None);
+            }
+            let tail = q
+                .store
+                .scripthash
+                .utxo_tail_fks(key, stamp.fk, stamp.page)?
+                .map(|read| read.fks);
+            Ok(Some((stamp, tail)))
+        })?;
+        let Some((stamp, tail)) = copied else {
             return Ok(());
-        }
+        };
         let before = if tip.is_some_and(|height| height.0 == pin) {
             tip_hash
         } else {
             self.header_at_height(Height(pin))?
                 .map(|(_, header)| header.hash)
         };
+        let pack = self
+            .store
+            .scripthash
+            .read_utxo_pack_word(key, stamp.pack8, stamp.len)?;
         let (fks, ckpt_fk, rows) =
-            self.compact_candidates(key, stamp.fk, stamp.page, stamp.rows, pin)?;
+            self.compact_candidates(key, stamp.fk, stamp.rows, tail, pack, pin)?;
         let still = |this: &Self| -> Result<bool, QueryError> {
             if this.sh_degraded() || this.disconnect_gen.load(Ordering::Acquire) != gen {
                 return Ok(false);
@@ -426,7 +490,11 @@ impl Query {
             self.store.scripthash.reserve_utxo_pack(key, &fks)?
         };
         if let Some(slot) = &slot {
-            self.store.scripthash.write_reserved_utxo(key, slot, &fks)?;
+            if let Err(e) = self.store.scripthash.write_reserved_utxo(key, slot, &fks) {
+                let _appender = self.sh.appender.lock().unwrap();
+                self.store.scripthash.abandon_reserved_utxo(key, slot)?;
+                return Err(e);
+            }
         }
         {
             let _appender = self.sh.appender.lock().unwrap();
@@ -435,15 +503,18 @@ impl Query {
                     self.store.scripthash.abandon_reserved_utxo(key, slot)?;
                 }
             } else {
-                let _seq = self.enter_sh_publish();
-                self.store.scripthash.publish_reserved_utxo(
-                    key,
+                let page = self.utxo_page_for_publish(key, ckpt_fk, pin)?;
+                let ckpt = rbitcoin_store::scripthash::utxo_install_ckpt(
                     slot.as_ref(),
                     &fks,
                     ckpt_fk,
                     pin,
                     rows,
                 )?;
+                let _seq = self.enter_sh_publish();
+                self.store
+                    .scripthash
+                    .publish_reserved_utxo(key, &ckpt, page)?;
             }
         }
         self.finish_utxo_slab_retirement()?;
@@ -457,15 +528,18 @@ impl Query {
             return Ok(());
         }
         let gen = self.disconnect_gen.load(Ordering::Acquire);
-        let Some(page) = self.store.scripthash.utxo_page_word_for_fk(key, stamp.fk)? else {
-            return Ok(());
-        };
         let _appender = self.sh.appender.lock().unwrap();
         if self.sh_degraded() || self.disconnect_gen.load(Ordering::Acquire) != gen {
             return Ok(());
         }
         let now = self.store.scripthash.utxo_ckpt_stamp(key)?;
-        if now.fk != stamp.fk || now.height == u32::MAX || now.page == page {
+        if now.fk != stamp.fk || now.height == u32::MAX {
+            return Ok(());
+        }
+        let Some(page) = self.store.scripthash.utxo_page_word_for_fk(key, now.fk)? else {
+            return Ok(());
+        };
+        if now.page == page {
             return Ok(());
         }
         let _seq = self.enter_sh_publish();
@@ -473,18 +547,22 @@ impl Query {
         Ok(())
     }
 
-    /// Tag slabs the last publish stopped naming, then free those whose
-    /// reader epoch is empty. Does not wait on a guard.
-    #[doc(hidden)]
-    pub fn finish_utxo_slab_retirement(&self) -> Result<(), QueryError> {
-        let epoch = self.sh_current_epoch();
-        if self.store.scripthash.tag_retired_utxo(epoch) > 0 {
-            self.advance_sh_epoch();
-        }
+    /// Tag and free retired slabs. The caller already holds `sh.appender`.
+    pub(crate) fn retire_utxo_slabs_locked(&self) -> Result<(), QueryError> {
+        self.pin_retired_epoch();
         self.store
             .scripthash
             .reclaim_retired_utxo(|tag| self.sh_epochs_through_empty(tag))?;
         Ok(())
+    }
+
+    /// Tag slabs the last publish stopped naming, then free those whose
+    /// reader epoch is empty. Does not wait on a guard. Takes the appender so
+    /// a wipe cannot reset the freelist under this free.
+    #[doc(hidden)]
+    pub fn finish_utxo_slab_retirement(&self) -> Result<(), QueryError> {
+        let _appender = self.sh.appender.lock().unwrap();
+        self.retire_utxo_slabs_locked()
     }
 }
 

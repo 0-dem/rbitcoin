@@ -3911,23 +3911,26 @@ impl Query {
     /// one repack.
     ///
     /// The header, `pack8`, the tail, the watermark, and the list's last fk
-    /// are one publish. The pack bytes are read from that copied word. One
-    /// moved epoch retries the copy. A second unstable read does not return
-    /// the mix.
+    /// are one publish. The caller holds a reader guard in that epoch, so a
+    /// later publish does not restart the pack read and does not free the slab.
     fn history_utxos_from_checkpoint(
         &self,
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<Option<Vec<ScriptHashUtxo>>, QueryError> {
-        let mut attempt = 0u8;
-        loop {
+        for _ in 0..4 {
+            let Some(guard) = self.sh_read_enter() else {
+                return Ok(None);
+            };
+            if self.sh_current_epoch() != guard.epoch() {
+                continue;
+            }
             let snap = self.read_stable_sh_publish(|q| q.ckpt_publish_snap(scripthash))?;
-            let seq = self
-                .sh
-                .publish_seq
-                .load(std::sync::atomic::Ordering::Acquire);
             if snap.stamp.height == u32::MAX || view.height.0 < snap.stamp.height {
                 return Ok(None);
+            }
+            if self.sh_current_epoch() != guard.epoch() {
+                continue;
             }
             if snap.stale_page {
                 self.utxo_ckpt
@@ -3943,36 +3946,16 @@ impl Query {
             if gap.iter().any(|fk| fk.0 <= snap.last_fk) {
                 return Ok(None);
             }
-            let epoch = self.sh_current_epoch();
-            if self.sh_current_epoch() != epoch {
-                if attempt == 1 {
-                    return Ok(None);
-                }
-                attempt = 1;
-                continue;
-            }
+            // The guard pins the epoch that copied `pack8`. A later publish
+            // does not restart this read and does not free that slab.
             let pack = self.store.scripthash.read_utxo_pack_word(
                 scripthash,
                 snap.stamp.pack8,
                 snap.stamp.len,
-            );
-            let stable = self.sh_publish_unchanged(seq) && self.sh_current_epoch() == epoch;
-            match pack {
-                Ok(fks) if stable => {
-                    return self.ckpt_utxos_from_parts(
-                        scripthash,
-                        view,
-                        snap.stamp.fk,
-                        &fks,
-                        &tail,
-                        &gap,
-                    );
-                }
-                Err(e) if stable => return Err(e),
-                _ if attempt == 1 => return Ok(None),
-                _ => attempt = 1,
-            }
+            )?;
+            return self.ckpt_utxos_from_parts(scripthash, view, snap.stamp.fk, &pack, &tail, &gap);
         }
+        Ok(None)
     }
 
     /// Header, pack word, tail, watermark, and last fk from one even `publish_seq`.

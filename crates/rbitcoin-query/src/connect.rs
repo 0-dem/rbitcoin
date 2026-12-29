@@ -1525,10 +1525,15 @@ impl Query {
             }
             self.append_sh_job(job)
         };
-        // Reclaim takes the side-file mutex. It stays outside the appender
-        // and outside the odd sequence this job already holds.
+        // Reclaim takes the appender itself. An error marks the index degraded
+        // and still settles the job, so a freelist I/O fault does not stop the node.
         if appended.is_ok() {
-            self.finish_utxo_slab_retirement()?;
+            if let Err(e) = self.finish_utxo_slab_retirement() {
+                self.mark_sh_degraded(&format!(
+                    "scripthash apply at height {} retire pages: {e}",
+                    job.height.0
+                ));
+            }
         }
         self.settle_sh_apply(job.height, appended)
     }
@@ -2533,7 +2538,7 @@ impl Query {
         if !self.sh_degraded() {
             if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {
                 self.mark_sh_degraded(&format!("disconnect h={} empty heads: {e}", height.0));
-            } else if let Err(e) = self.finish_utxo_slab_retirement() {
+            } else if let Err(e) = self.retire_utxo_slabs_locked() {
                 self.mark_sh_degraded(&format!("disconnect h={} retire pages: {e}", height.0));
             }
         }

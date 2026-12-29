@@ -5492,6 +5492,129 @@ fn history_drop_all_retires_the_pack_and_the_pages() {
     assert_eq!(alloc.live_count, 0, "reclaim drops the side-file pack");
 }
 
+/// A stale `ckpt_page` that does not hold `ckpt_fk` still serves the later
+/// rows. The fk sits on a page after the first, so the first page's range
+/// does not contain it.
+#[test]
+fn stale_page_on_a_later_page_serves_the_tail() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x47]);
+    let n = SH_PAGE_HISTORY_STREAM_MAX as u64 + 64;
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: n as u32,
+        funded_txo_sum: n as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    let early = t.utxo_page_word_for_fk(&sh, rows[8].0).unwrap().unwrap();
+    let late = rows[rows.len() - 8].0;
+    let late_word = t.utxo_page_word_for_fk(&sh, late).unwrap().unwrap();
+    assert_ne!(
+        early, late_word,
+        "the packed fk and an early fk are on different pages"
+    );
+    t.replace_utxo_checkpoint(&sh, &[1, 2], late, 1, 2).unwrap();
+    t.set_utxo_ckpt_page(&sh, early).unwrap();
+    let tail = t
+        .utxo_tail_fks(&sh, late, early)
+        .unwrap()
+        .expect("a stale page still has a tail");
+    assert!(tail.stale_page);
+    assert!(tail.fks.iter().all(|fk| fk.0 > late));
+    assert!(!tail.fks.is_empty());
+}
+
+/// A full unlink of a history list that spilled past one page retires every
+/// page. The first page is ver=1. The last page is ver=3.
+#[test]
+fn history_drop_all_of_a_multipage_key_retires_every_page() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x48]);
+    let n = SH_PAGE_HISTORY_STREAM_MAX as u64 + 64;
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: n as u32,
+        funded_txo_sum: n as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    t.replace_utxo_checkpoint(&sh, &[1, 2], n, 1, 2).unwrap();
+    let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("history stays an extent");
+    };
+    let home = t.key_home(&sh).unwrap();
+    let body = t.body_for(&sh, home);
+    let funded = ShStatDelta {
+        funded_txo_count: -i64::from(stats.funded_txo_count),
+        funded_txo_sum: -stats.funded_txo_sum,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.unlink_creates_batch_delta(&[(sh, rows, funded, None)])
+        .unwrap();
+    t.commit_deferred_empty_heads().unwrap();
+    let mut page = [0u8; SH_PAGE_SIZE];
+    body.read_at(last_page, &mut page).unwrap();
+    assert_eq!(
+        page[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER,
+        "a multipage unlink keeps the last history page until the epoch is empty"
+    );
+    assert!(
+        t.tag_retired_utxo(1) > 0,
+        "the pack and every history page are retired"
+    );
+}
+
+/// A restart leaves the side file closed. Replacing that pack still returns
+/// the slab to the freelist.
+#[test]
+fn reopen_reclaims_a_side_pack_before_the_file_is_opened() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    let dir = tmp();
+    let sh = script_hash(&[0x49]);
+    let n = u64::from(SH_MEGAKEY_MIN_FKS);
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: n as u32,
+        funded_txo_sum: n as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    {
+        let t = ScriptHashTable::create_tiny(&dir).unwrap();
+        t.install_history(&sh, &rows, n as u32, &stats, None)
+            .unwrap();
+        let packed: Vec<u64> = (1..=n).collect();
+        t.replace_utxo_checkpoint(&sh, &packed, n, 1, n as u32)
+            .unwrap();
+        assert!(t.read_utxo_checkpoint(&sh).unwrap().side_file);
+    }
+    let t = ScriptHashTable::open_tiny(&dir).unwrap();
+    t.replace_utxo_checkpoint(&sh, &[1, 2], 2, 1, 2).unwrap();
+    assert!(t.tag_retired_utxo(1) > 0, "the old side slab is retired");
+    t.reclaim_retired_utxo(|_| true).unwrap();
+    let side = TableFile::open(
+        dir.join(rbitcoin_store::scripthash::SH_UTXO_FILE),
+        TableKind::ScriptHash,
+    )
+    .unwrap();
+    let (alloc, _) = rbitcoin_store::scripthash::read_alloc_header(&side).unwrap();
+    assert_eq!(
+        alloc.live_count, 0,
+        "reclaim frees a side slab opened on demand"
+    );
+}
+
 #[test]
 fn history_append_rejects_a_bad_delta_before_allocating() {
     let n = SH_PAGE_HISTORY_STREAM_MAX as u64;

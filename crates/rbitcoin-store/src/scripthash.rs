@@ -1068,8 +1068,8 @@ pub struct UtxoTailRead {
 }
 
 /// Wraps the one head-word write inside `install_history`.
-type AroundHead<'a> = dyn FnMut(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>
-    + 'a;
+type AroundHead<'a> =
+    dyn FnMut(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError> + 'a;
 
 /// Rows with `fk > ckpt_fk` from `start` through `last_page`.
 ///
@@ -4912,11 +4912,62 @@ impl ScriptHashTable {
                 stale_page: false,
             }));
         }
-        if let Some(fks) = collect_tail_from(body, chain_start, last_page, ckpt_fk, true)? {
+        if let Some(off) = self.extent_off_holding_fk(key, ckpt_fk)? {
+            if let Some(fks) = collect_tail_from(body, off, last_page, ckpt_fk, true)? {
+                return Ok(Some(UtxoTailRead {
+                    fks,
+                    stale_page: true,
+                }));
+            }
+        }
+        if let Some(fks) = collect_tail_from(body, chain_start, last_page, ckpt_fk, false)? {
             return Ok(Some(UtxoTailRead {
                 fks,
                 stale_page: true,
             }));
+        }
+        Ok(None)
+    }
+
+    /// File offset of the contiguous-extent page whose fk range holds `ckpt_fk`.
+    fn extent_off_holding_fk(
+        &self,
+        key: &[u8; 32],
+        ckpt_fk: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        let Some(span) = self.open_extent_span(key)? else {
+            return Ok(None);
+        };
+        if span.n_pages == 0 {
+            return Ok(None);
+        }
+        let Some((_, home)) = self.locate_head(key)? else {
+            return Ok(None);
+        };
+        let body = self.body_for(key, KeyHome::from(home));
+        let mut lo = 0u32;
+        let mut hi = span.n_pages;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = span
+                .base
+                .saturating_add(u64::from(mid).saturating_mul(SH_PAGE_SIZE as u64));
+            let mut buf = [0u8; SH_PAGE_SIZE];
+            read_sh_page_bytes(body, off, &mut buf)?;
+            let page = sh_page_as_array(&buf)?;
+            let mut fks = Vec::new();
+            sh_page_entries_into(page, &mut fks)?;
+            let Some(first) = fks.first().map(|fk| fk.0) else {
+                return Ok(None);
+            };
+            let last = fks.last().map(|fk| fk.0).unwrap_or(first);
+            if ckpt_fk < first {
+                hi = mid;
+            } else if ckpt_fk > last {
+                lo = mid.saturating_add(1);
+            } else {
+                return Ok(Some(off));
+            }
         }
         Ok(None)
     }
@@ -5023,9 +5074,11 @@ impl ScriptHashTable {
             let mut buf = vec![0u8; need];
             buf[..packed_len].copy_from_slice(&scratch[..packed_len]);
             return self.with_utxo_side(false, |file, _alloc| {
-                let mut batch = file.batch();
-                batch.write_unnamed(slot.off, &buf)?;
-                batch.sync()?.publish_len()?;
+                // The reserve already published a length that covers this slot.
+                // Publishing the batch's sampled end would shrink a body that
+                // grew during the sync.
+                file.write_unnamed(slot.off, &buf)?;
+                file.sync_data_only()?;
                 file.flush()?;
                 Ok(())
             });
@@ -5041,9 +5094,8 @@ impl ScriptHashTable {
         let need = slab_bytes(slot.class) as usize;
         let mut buf = vec![0u8; need];
         buf[..packed_len].copy_from_slice(&payload[..packed_len]);
-        let mut batch = body.batch();
-        batch.write_unnamed(slot.off, &buf)?;
-        batch.sync()?.publish_len()?;
+        body.write_unnamed(slot.off, &buf)?;
+        body.sync_data_only()?;
         body.flush()?;
         Ok(())
     }
@@ -5056,19 +5108,21 @@ impl ScriptHashTable {
         key: &[u8; 32],
         slot: &ReservedUtxo,
     ) -> Result<(), StoreError> {
-        let Some((_, home)) = self.locate_head(key)? else {
-            return Err(StoreError::Corrupt(
-                "scripthash utxo checkpoint on a missing key",
-            ));
-        };
-        let body = std::ptr::from_ref(self.body_for(key, KeyHome::from(home))) as usize;
-        self.retired_utxo.lock().unwrap().push(RetiredUtxoSlab {
-            class: slot.class,
-            off: slot.off,
-            side_file: slot.side_file,
-            body,
-            epoch: None,
-        });
+        let located = self.locate_head(key)?;
+        if located.is_some() || slot.side_file {
+            let body = if let Some((_, home)) = located {
+                std::ptr::from_ref(self.body_for(key, KeyHome::from(home))) as usize
+            } else {
+                0
+            };
+            self.retired_utxo.lock().unwrap().push(RetiredUtxoSlab {
+                class: slot.class,
+                off: slot.off,
+                side_file: slot.side_file,
+                body,
+                epoch: None,
+            });
+        }
         self.clear_published(slot.dirty_gen)
     }
 
@@ -5142,15 +5196,15 @@ impl ScriptHashTable {
     }
 
     /// Stamp a reserved pack, or an empty or one-fk word, onto the last page.
+    ///
+    /// `page_off` is the history page that holds `ckpt_fk`. The caller computes
+    /// it, and [`utxo_install_ckpt`], before the scripthash sequence goes odd.
     #[doc(hidden)]
     pub fn publish_reserved_utxo(
         &self,
         key: &[u8; 32],
-        slot: Option<&ReservedUtxo>,
-        fks: &[u64],
-        ckpt_fk: u64,
-        ckpt_height: u32,
-        ckpt_rows: u32,
+        ckpt: &UtxoInstallCkpt,
+        page_off: u64,
     ) -> Result<(), StoreError> {
         let (last_page, home, prev) = self.utxo_checkpoint_home(key)?;
         let kh = KeyHome::from(home);
@@ -5165,34 +5219,13 @@ impl ScriptHashTable {
             }),
             _ => None,
         };
-        let ckpt_len = u32::try_from(fks.len())
-            .map_err(|_| StoreError::Corrupt("scripthash utxo pack exceeds class 24"))?;
-        let pack_word = if let Some(slot) = slot {
-            slot.pack8
-        } else if fks.is_empty() {
-            0
-        } else if fks.len() == 1 {
-            if fks[0] == 0 || fks[0] & SH_FLAG_BIT != 0 {
-                return Err(StoreError::Corrupt("scripthash fk stream null first fk"));
-            }
-            pack8(&ShHeadValue::inline_one(Fk(fks[0])))?
-        } else {
-            return Err(StoreError::Corrupt("scripthash utxo publish has no slot"));
-        };
         let body = self.body_for(key, kh);
-        let page_off = if ckpt_height == u32::MAX {
+        let page_off = if ckpt.ckpt_height == u32::MAX {
             0
         } else {
-            self.utxo_page_word_for_fk(key, ckpt_fk)?.unwrap_or(0)
+            page_off
         };
-        let ckpt = UtxoInstallCkpt {
-            pack8: pack_word,
-            ckpt_fk,
-            ckpt_height,
-            ckpt_rows,
-            ckpt_len,
-        };
-        self.stamp_utxo_checkpoint(body, last_page, &ckpt, page_off)?;
+        self.stamp_utxo_checkpoint(body, last_page, ckpt, page_off)?;
         if let Some(slab) = retired {
             self.retired_utxo.lock().unwrap().push(slab);
         }
@@ -5221,7 +5254,13 @@ impl ScriptHashTable {
                 return Err(err);
             }
         }
-        self.publish_reserved_utxo(key, slot.as_ref(), fks, ckpt_fk, ckpt_height, ckpt_rows)
+        let page_off = if ckpt_height == u32::MAX {
+            0
+        } else {
+            self.utxo_page_word_for_fk(key, ckpt_fk)?.unwrap_or(0)
+        };
+        let ckpt = utxo_install_ckpt(slot.as_ref(), fks, ckpt_fk, ckpt_height, ckpt_rows)?;
+        self.publish_reserved_utxo(key, &ckpt, page_off)
     }
 
     /// Bind untagged retired slabs to the epoch that was current when the
@@ -5256,9 +5295,12 @@ impl ScriptHashTable {
             *queued = left;
             due
         };
-        for slab in due {
+        let mut due = due.into_iter();
+        while let Some(slab) = due.next() {
             if let Err(e) = self.free_retired_utxo(&slab) {
-                self.retired_utxo.lock().unwrap().push(slab);
+                let mut queued = self.retired_utxo.lock().unwrap();
+                queued.push(slab);
+                queued.extend(due);
                 return Err(e);
             }
         }
@@ -5278,9 +5320,6 @@ impl ScriptHashTable {
 
     fn free_retired_utxo_bytes(&self, slab: &RetiredUtxoSlab) -> Result<(), StoreError> {
         if slab.side_file {
-            if self.utxo_side.lock().unwrap().is_none() {
-                return Ok(());
-            }
             return self.with_utxo_side(false, |file, alloc| {
                 let mut batch = file.batch();
                 push_free_head(&mut batch, &mut alloc.free_head, slab.class, slab.off)?;

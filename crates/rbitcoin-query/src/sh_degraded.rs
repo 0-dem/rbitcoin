@@ -104,6 +104,11 @@ impl ShReadGuard {
     pub fn still_valid(&self) -> bool {
         self.readers.generation.load(Ordering::SeqCst) == self.seen
     }
+
+    /// Epoch this guard registered in.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
 }
 
 impl Drop for ShReadGuard {
@@ -303,14 +308,20 @@ impl Query {
         self.sh_degraded.readers.epoch.load(Ordering::SeqCst)
     }
 
+    /// Tag every untagged retired slab with the epoch readers are in now, then
+    /// advance that epoch. The slot lock is the same one [`enter_epoch`] holds,
+    /// so a reader cannot enter a newer epoch between the sample and the advance.
     #[doc(hidden)]
-    pub fn advance_sh_epoch(&self) {
+    pub fn pin_retired_epoch(&self) {
         let readers = &self.sh_degraded.readers;
         let _slots = readers
             .epoch_slots
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        readers.epoch.fetch_add(1, Ordering::SeqCst);
+        let epoch = readers.epoch.load(Ordering::SeqCst);
+        if self.store.scripthash.tag_retired_utxo(epoch) > 0 {
+            readers.epoch.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// True when no guard remains in `tag` or any earlier epoch.

@@ -578,7 +578,12 @@ fn reserve_marks_dirty_before_the_pack_bytes() {
     );
     q.store
         .scripthash
-        .publish_reserved_utxo(&sh, Some(&slot), &live, live[1], 1, 2)
+        .publish_reserved_utxo(
+            &sh,
+            &rbitcoin_store::scripthash::utxo_install_ckpt(Some(&slot), &live, live[1], 1, 2)
+                .unwrap(),
+            0,
+        )
         .unwrap();
     let packed = q.store.scripthash.read_utxo_checkpoint(&sh).unwrap();
     assert_eq!(packed.fks, vec![Fk(live[0]), Fk(live[1])]);

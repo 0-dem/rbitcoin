@@ -861,12 +861,17 @@ impl ScriptHashTable {
         body: &TableFile,
         pages: &[(u8, u64)],
     ) -> Result<bool, StoreError> {
-        let Some((_, off)) = pages.iter().find(|(class, _)| *class == SH_PAGE_SLAB_CLASS) else {
-            return Ok(false);
-        };
-        let mut buf = [0u8; SH_PAGE_SIZE];
-        super::read_sh_page_bytes(body, *off, &mut buf)?;
-        Ok(buf[SH_PAGE_OFF_VER] == SH_PAGE_HISTORY_VER)
+        for (class, off) in pages {
+            if *class != SH_PAGE_SLAB_CLASS {
+                continue;
+            }
+            let mut buf = [0u8; SH_PAGE_SIZE];
+            super::read_sh_page_bytes(body, *off, &mut buf)?;
+            if buf[SH_PAGE_OFF_VER] == SH_PAGE_HISTORY_VER {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The head is already empty. Keep the history pages and the pack until
