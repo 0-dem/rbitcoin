@@ -7152,3 +7152,40 @@ MISSED   crates/rbitcoin-esplora/src/handlers.rs:1513:14: replace < with <= in e
 MISSED   crates/rbitcoin-esplora/src/handlers.rs:1602:13: replace < with <= in gbt_cache_fresh in 4s build + 23s test
 MISSED   crates/rbitcoin-esplora/src/handlers.rs:1610:75: replace < with <= in gbt_cache_hit in 4s build + 23s test
 MISSED   crates/rbitcoin-esplora/src/handlers.rs:2410:32: replace > with >= in page_keeps_absent_cursor in 4s build + 23s test
+# 52475223746 1 3c6a9913fd9d024fb0db44a853aebefd41f8ca9d
+MISSED   crates/rbitcoin-ibd/src/ibd/reorg.rs:687:18: replace > with == in chain_work_through in 103s build + 27s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:1268:9: replace ActiveMempool::sync_deaths with () in 12s build + 112s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:1538:40: replace < with == in ActiveMempool::keep_floor_decay in 13s build + 111s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:1538:40: replace < with <= in ActiveMempool::keep_floor_decay in 12s build + 110s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:1543:44: replace - with + in ActiveMempool::keep_floor_decay in 13s build + 110s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:1543:44: replace - with / in ActiveMempool::keep_floor_decay in 15s build + 111s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:1543:54: replace % with / in ActiveMempool::keep_floor_decay in 13s build + 110s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:1543:54: replace % with + in ActiveMempool::keep_floor_decay in 12s build + 110s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:1700:37: replace == with != in ActiveMempool::rebuild_from_store in 13s build + 110s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:1733:9: replace ActiveMempool::assert_graph_names_its_slots with () in 36s build + 110s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:2438:44: replace - with + in ActiveMempool::finish_commit_inner in 36s build + 111s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:2961:53: replace > with < in ActiveMempool::recheck_modified_fee_delta in 12s build + 111s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:3034:38: replace | with & in ActiveMempool::plan_after_script in 34s build + 111s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:3034:38: replace | with ^ in ActiveMempool::plan_after_script in 33s build + 111s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:3275:12: delete ! in ActiveMempool::resolve_conflict_set in 12s build + 111s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:3460:21: delete ! in ActiveMempool::evict_to_budget_sparing in 13s build + 111s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:3473:27: replace < with <= in ActiveMempool::evict_to_budget_sparing in 15s build + 111s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:4441:21: replace < with <= in ActiveMempool::package_clears_floor in 12s build + 110s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:4537:24: replace != with == in ActiveMempool::mark_checked in 1s build + 4s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:4541:29: replace != with == in ActiveMempool::mark_checked in 12s build + 112s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:4557:24: replace != with == in ActiveMempool::drop_recheck_failure in 1s build + 4s test
+MISSED   crates/rbitcoin-mempool/src/accept.rs:4653:39: replace > with >= in higher_feerate in 14s build + 109s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:2991:14: replace < with == in max_txids_for_bytes in 104s build + 26s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:2991:14: replace < with <= in max_txids_for_bytes in 4s build + 27s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:2994:16: replace - with + in max_txids_for_bytes in 4s build + 27s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:2994:16: replace - with / in max_txids_for_bytes in 4s build + 27s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:3010:39: replace < with == in encode_txids_body_with_holds in 4s build + 26s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:3010:39: replace < with <= in encode_txids_body_with_holds in 4s build + 26s test
+MISSED   crates/rbitcoin-esplora/src/handlers.rs:3343:9: delete match arm (None, Some(fk)) in push_mempool_tx_json in 4s build + 27s test
+MISSED   crates/rbitcoin-esplora/src/internal.rs:680:18: replace > with >= in plan_outspends_for_txid_opts in 104s build + 26s test
+MISSED   crates/rbitcoin-esplora/src/server.rs:240:19: replace match guard !here.full with false in json_body_reply in 103s build + 26s test
+MISSED   crates/rbitcoin-esplora/src/server.rs:917:22: replace - with + in BodyGate::held in 4s build + 27s test
+MISSED   crates/rbitcoin-esplora/src/server.rs:1278:48: replace < with <= in AppState::clear_stale_mempool_txids_cache in 4s build + 26s test
+MISSED   crates/rbitcoin-esplora/src/server.rs:2472:51: replace != with == in QueryHookSlot::disarm in 4s build + 27s test
+MISSED   crates/rbitcoin-esplora/src/server.rs:2473:37: replace - with + in QueryHookSlot::disarm in 4s build + 27s test
+MISSED   crates/rbitcoin-esplora/src/tx_json.rs:375:43: replace != with == in build_tx_json_pruned in 4s build + 26s test
