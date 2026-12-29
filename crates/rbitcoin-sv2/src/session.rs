@@ -332,7 +332,10 @@ impl Session {
             MESSAGE_TYPE_COINBASE_OUTPUT_CONSTRAINTS => {
                 let Ok(c) = binary_sv2::from_bytes::<CoinbaseOutputConstraints>(&mut frame.payload)
                 else {
-                    rbitcoin_log::info!("sv2: undecodable CoinbaseOutputConstraints");
+                    rbitcoin_log::info_repeated(
+                        rbitcoin_log::RepeatedInfo::Sv2BadFrame,
+                        format_args!("sv2: undecodable CoinbaseOutputConstraints"),
+                    );
                     return Ok(false);
                 };
                 let c = Some((
@@ -368,7 +371,10 @@ impl Session {
                 on_request_transaction_data(&mut self.conn, frame, &mut self.templates).await?
             }
             MESSAGE_TYPE_SUBMIT_SOLUTION => self.on_submit_solution(frame).await?,
-            t => rbitcoin_log::info!("sv2: ignoring message {t:#x}"),
+            t => rbitcoin_log::info_repeated(
+                rbitcoin_log::RepeatedInfo::Sv2BadFrame,
+                format_args!("sv2: ignoring message {t:#x}"),
+            ),
         }
         Ok(true)
     }
@@ -533,17 +539,26 @@ impl Session {
     /// pinned for this prev hash. Those bits are inside the hash.
     pub async fn on_submit_solution(&mut self, mut frame: Frame) -> io::Result<()> {
         let Ok(m) = binary_sv2::from_bytes::<SubmitSolution>(&mut frame.payload) else {
-            rbitcoin_log::info!("sv2: undecodable SubmitSolution");
+            rbitcoin_log::info_repeated(
+                rbitcoin_log::RepeatedInfo::Sv2BadFrame,
+                format_args!("sv2: undecodable SubmitSolution"),
+            );
             return Ok(());
         };
         let Some(r) = self.templates.get(m.template_id) else {
-            rbitcoin_log::info!("sv2: SubmitSolution for unknown template {}", m.template_id);
+            rbitcoin_log::info_repeated(
+                rbitcoin_log::RepeatedInfo::Sv2SolutionReject,
+                format_args!("sv2: SubmitSolution for unknown template {}", m.template_id),
+            );
             return Ok(());
         };
         let Ok(mut coinbase) =
             bitcoin::consensus::deserialize::<Transaction>(m.coinbase_tx.as_ref())
         else {
-            rbitcoin_log::info!("sv2: undecodable SubmitSolution coinbase");
+            rbitcoin_log::info_repeated(
+                rbitcoin_log::RepeatedInfo::Sv2SolutionReject,
+                format_args!("sv2: undecodable SubmitSolution coinbase"),
+            );
             return Ok(());
         };
         // BIP141: a committed block's coinbase witness is exactly the reserved
@@ -575,9 +590,12 @@ impl Session {
             nonce: m.nonce,
         };
         if header.validate_pow(header.target()).is_err() {
-            rbitcoin_log::info!(
-                "sv2: SubmitSolution {} misses the template target",
-                header.block_hash()
+            rbitcoin_log::info_repeated(
+                rbitcoin_log::RepeatedInfo::Sv2SolutionReject,
+                format_args!(
+                    "sv2: SubmitSolution {} misses the template target",
+                    header.block_hash()
+                ),
             );
             return Ok(());
         }
@@ -595,9 +613,12 @@ impl Session {
         .await
         .map_err(io::Error::other)?;
         if other_bits {
-            rbitcoin_log::info!(
-                "sv2: SubmitSolution {} timestamp needs different bits; dropping",
-                header.block_hash()
+            rbitcoin_log::info_repeated(
+                rbitcoin_log::RepeatedInfo::Sv2SolutionReject,
+                format_args!(
+                    "sv2: SubmitSolution {} timestamp needs different bits; dropping",
+                    header.block_hash()
+                ),
             );
             return Ok(());
         }
@@ -676,11 +697,17 @@ pub fn setup_error(m: &SetupConnection) -> Option<(u32, &'static str)> {
 /// `false`: close the session.
 pub async fn on_setup(conn: &mut NoiseConn, mut frame: Frame) -> io::Result<bool> {
     if frame.msg_type != MESSAGE_TYPE_SETUP_CONNECTION {
-        rbitcoin_log::info!("sv2: message {:#x} before SetupConnection", frame.msg_type);
+        rbitcoin_log::info_repeated(
+            rbitcoin_log::RepeatedInfo::Sv2BadFrame,
+            format_args!("sv2: message {:#x} before SetupConnection", frame.msg_type),
+        );
         return Ok(false);
     }
     let Ok(setup) = binary_sv2::from_bytes::<SetupConnection>(&mut frame.payload) else {
-        rbitcoin_log::info!("sv2: undecodable SetupConnection");
+        rbitcoin_log::info_repeated(
+            rbitcoin_log::RepeatedInfo::Sv2BadFrame,
+            format_args!("sv2: undecodable SetupConnection"),
+        );
         return Ok(false);
     };
     if let Some((flags, code)) = setup_error(&setup) {
@@ -710,7 +737,10 @@ pub async fn on_request_transaction_data(
 ) -> io::Result<()> {
     let Ok(RequestTransactionData { template_id }) = binary_sv2::from_bytes(&mut frame.payload)
     else {
-        rbitcoin_log::info!("sv2: undecodable RequestTransactionData");
+        rbitcoin_log::info_repeated(
+            rbitcoin_log::RepeatedInfo::Sv2BadFrame,
+            format_args!("sv2: undecodable RequestTransactionData"),
+        );
         return Ok(());
     };
     let mut over_limit = false;

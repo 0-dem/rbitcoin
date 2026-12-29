@@ -3617,6 +3617,8 @@ impl PeerHub {
         };
         let mut held = 0;
         let mut book = am.lock().unwrap_or_else(|e| e.into_inner());
+        // One message is one batch: a full book scans for victims once.
+        let mut scan = crate::seeds::EvictScan::default();
         for a in list {
             if let Some(addr) = crate::NetAddr::from_addrv2(a) {
                 if own.contains_dial_endpoint(addr)
@@ -3624,7 +3626,14 @@ impl PeerHub {
                 {
                     continue;
                 }
-                book.add_gossiped_addr(addr, source, a.time, now, crate::seeds::MAX_ADDR_MAN);
+                book.add_gossiped_addr_in(
+                    addr,
+                    source,
+                    a.time,
+                    now,
+                    crate::seeds::MAX_ADDR_MAN,
+                    &mut scan,
+                );
                 if book.entry_of(&addr).is_some() {
                     held += 1;
                 }

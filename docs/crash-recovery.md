@@ -453,7 +453,9 @@ Open revalidation runs in `Query::open_or_create` **before** P2P can extend tip.
 - Disconnect tip: **one unlink per scripthash**. A megakey drops that block's
   creates from the tail pages. The page the head names is updated before
   any earlier page is rewritten, then the head moves. Old pages are freed
-  only after that. A failed unlink marks the index degraded, and the
+  only after that. Keys that only lose rows of the page their head names keep
+  that head and free nothing, so a disconnect writes all those pages with one
+  sync per body. A failed unlink marks the index degraded, and the
   disconnect goes on to make the tip shrink durable. The durable tip decides
   whether the chain disconnect runs again: only a crash before the tip
   shrink is durable leaves that block as the tip.
@@ -611,7 +613,9 @@ A `post/NN` **file**, or a spill whose first 8 B are not `SHPST01`, is **Corru
 
 **Leftover live OA.** **Leftover live OA** at `scripthash.head` with no packed main shard, and a readable non-`SHSR` `ovf/NNNNNN`, are removed on open. A six-digit segment this open cannot read stays, and the next seal takes the id after the highest six-digit name, with or without `.mphf`. The body and a packed main index stay. `--sh-index` materializes the removed head.
 
-**First create and partial directory.** A first `create` writes `meta` last. `open_or_create` replaces a partial directory only when none of these already hold payload:
+**First create and partial directory.** A first `create` writes `store.secret` first and `meta` last. `open_or_create` replaces a partial directory only when it is the node's own: it holds `store.secret`, its tmp, or a readable `meta`. A directory with other files and none of these is refused, and nothing in it changes. The replacement removes `store.secret` last, so a kill partway leaves a directory that is still the node's own.
+
+None of these may already hold payload:
 
 - `txid.body`;
 - `txout.body`;

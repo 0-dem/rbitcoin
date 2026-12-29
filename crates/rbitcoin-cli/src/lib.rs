@@ -241,13 +241,16 @@ pub fn usage() -> String {
          Options:\n\
            --datadir PATH         node datadir (default ./datadir); unix socket PATH/rpc.sock\n\
            --rpc-socket PATH      unix socket the node binds with --rpc-socket\n\
-           --network NET          mainnet|testnet|testnet4|testnet5|signet|regtest (default TCP port)\n\
-           --rpc-url ADDR         plain HTTP host:port (else 127.0.0.1:<network port> if no socket)\n\
+           --network NET          mainnet|testnet|testnet4|testnet5|signet|regtest\n\
+                                  (the default TCP port on Windows)\n\
+           --rpc-url ADDR         TCP instead of the unix socket: plain HTTP host:port\n\
+                                  (default on Windows: 127.0.0.1:<network port>)\n\
            --rpc-token-file PATH  Bearer token (default PATH/rpc.token from --datadir)\n\
            -h, --help             this message\n\
            -V, --version          print version\n\
            --stdin                read extra args from stdin, one per line until EOF\n\
-           --rpcwait              retries a refused connection until --rpcwaittimeout\n\
+           --rpcwait              retries a missing socket or a refused connection until\n\
+                                  --rpcwaittimeout\n\
            --rpcclienttimeout N   seconds an RPC may wait for its reply, 0 for none\n\
                                   (default 900 on TCP, none on the unix socket)\n\
            --rpcwaittimeout N     seconds --rpcwait retries, 0 for no limit (default 30)\n\
@@ -1020,22 +1023,27 @@ fn connect_stream(
     wait_left: Option<Duration>,
     lookups: &mut HostLookup,
 ) -> Result<RpcStream, ConnectError> {
-    let sock = socket_path(cfg);
-    if cfg.rpc_url.is_none() && (cfg.socket.is_some() || sock.exists()) {
+    let Some((host, port)) = tcp.cloned() else {
+        let sock = socket_path(cfg);
+        if let Ok(false) = sock.try_exists() {
+            let flag = match cfg.socket {
+                Some(_) => "this --rpc-socket",
+                None => "--rpc",
+            };
+            return Err(ConnectError::transient(format!(
+                "no unix socket at {}: start the node with {flag}, or pass --rpc-url host:port",
+                sock.display()
+            )));
+        }
         let timeout = client_timeout(cfg.rpcclienttimeout, false);
         let stream = connect_unix(&sock, connect_bound(timeout, wait_left))?;
         set_request_timeout((&stream).into(), timeout)?;
-        Ok(RpcStream::Unix(stream))
-    } else {
-        let (host, port) = match tcp {
-            Some((h, p)) => (h.clone(), *p),
-            None => ("127.0.0.1".into(), cfg.network.default_rpc_port()),
-        };
-        let timeout = client_timeout(cfg.rpcclienttimeout, true);
-        let stream = connect_tcp(&host, port, connect_bound(timeout, wait_left), lookups)?;
-        set_request_timeout((&stream).into(), timeout)?;
-        Ok(RpcStream::Tcp { stream, host, port })
-    }
+        return Ok(RpcStream::Unix(stream));
+    };
+    let timeout = client_timeout(cfg.rpcclienttimeout, true);
+    let stream = connect_tcp(&host, port, connect_bound(timeout, wait_left), lookups)?;
+    set_request_timeout((&stream).into(), timeout)?;
+    Ok(RpcStream::Tcp { stream, host, port })
 }
 
 /// `None` clears the timeout: a zero `Duration` is refused by the socket.
@@ -1104,7 +1112,14 @@ fn print_stdout(text: &str) -> ExitCode {
 }
 
 fn connect(cfg: &CliConfig) -> Result<RpcStream, String> {
-    let tcp = cfg.rpc_url.as_deref().map(parse_rpc_addr).transpose()?;
+    let tcp = match cfg.rpc_url.as_deref() {
+        Some(addr) => Some(parse_rpc_addr(addr)?),
+        // A node there has no unix socket to default to.
+        None if cfg!(windows) && cfg.socket.is_none() => {
+            Some(("127.0.0.1".into(), cfg.network.default_rpc_port()))
+        }
+        None => None,
+    };
     let mut lookups = HostLookup::default();
     let mut attempt = |wait_left| connect_stream(cfg, tcp.as_ref(), wait_left, &mut lookups);
     if cfg.rpcwait {

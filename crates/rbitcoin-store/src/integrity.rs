@@ -240,11 +240,13 @@ pub(crate) fn cut_or_refuse_confirmed_hole(
     let block_byte = cap_byte & !(FLUSH_SCRATCH as u64 - 1);
     let block_first = block_byte.saturating_sub(FILE_HEADER_LEN as u64) / ELEM;
     if u64::from(hole) < block_first {
-        eprintln!("rbitcoin: confirmed[{hole}] is null below tip {cap}; the store needs a reindex");
+        rbitcoin_log::error!(
+            "store: confirmed[{hole}] is null below tip {cap}; the store needs a reindex"
+        );
         return Err(StoreError::Corrupt("confirmed[] null slot below the tip"));
     }
-    eprintln!(
-        "rbitcoin: confirmed[{hole}] is null in the block that holds tip {cap}; \
+    rbitcoin_log::warn!(
+        "store: confirmed[{hole}] is null in the block that holds tip {cap}; \
          cutting the tip to {}",
         i64::from(hole) - 1
     );
@@ -369,7 +371,7 @@ impl Store {
             self.rebuild_height_fence()?;
             self.persist_class_c_repair()?;
             report.tip_shrunk = true;
-            eprintln!("rbitcoin: trimmed {trimmed} trailing null confirmed[] slots");
+            rbitcoin_log::warn!("store: trimmed {trimmed} trailing null confirmed[] slots");
         }
 
         let Some(tip) = self.confirmed.tip_height() else {

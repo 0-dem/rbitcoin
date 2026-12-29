@@ -52,9 +52,9 @@ TLS is **not** built into the node. Terminate TLS at nginx, Caddy, HAProxy, etc.
 {"ts":"…Z","surface":"electrum","peer":"192.168.88.20:51122","method":"blockchain.tweaks.subscribe","params":"[850000,8,false]","wall_ms":2410,"ok":true,"err":null}
 ```
 
-`tail -f` that file. The same line is also emitted at **TRACE** as `api: …` (so `--log-level trace` shows methods in `mainnet.log`; DEBUG stays usable during a wallet/bench query storm).
+`tail -f` that file. The same line is also emitted as `api: …` (on by default at `--log-level trace`, off at `--log-level debug` so DEBUG stays usable during a wallet/bench query storm, and toggleable at any level with `logging '["api"]'`).
 
-Params are truncated (~384 bytes) so broadcast hex does not fill the disk. An RPC method the node does not serve, such as a wallet call, is logged with `<redacted>` for its params. The node creates the file mode 0600 and refuses to open a path that is a symlink.
+Params, method (including Esplora paths and query strings), and error text are truncated (~384 bytes) and redacted for extended private keys (and silent-payment scan secrets on silent-payment methods) so broadcast hex and secrets do not fill the disk or leak. An RPC method the node does not serve, such as a wallet call, is logged with `<redacted>` for its params. The node creates the file mode 0600, refuses to open a path that is a symlink, and records the client TCP address (or `unix` on the unix socket).
 
 Use this to see whether a client is hitting tweaks vs only scripthash history, and which calls take seconds.
 
@@ -375,7 +375,7 @@ Optional HTTP JSON-RPC subset (default **off**). TCP and the unix socket each ha
 
 `--rpc` binds `{datadir}/rpc.sock` (mode **0600**, filesystem auth, no HTTP header).
 
-`--rpc-socket PATH` binds that socket at PATH instead, mode **0660**, so a client in rbitcoin's group can connect without traversing the `0700` datadir.
+`--rpc-socket PATH` binds that socket at PATH instead, mode **0660**, so a client in rbitcoin's group can connect without traversing the `0700` datadir. A start replaces the socket file of a stopped node. An ordinary file at PATH, or the socket of a running process, is an error and stays. With `--rpc-listen` too, the node logs that error as a warning and serves TCP only. A unix `--esplora-listen` path follows the same rule. An empty `.lock` file stays beside each socket, so that two nodes that start together cannot take the path from each other.
 
 `--rpc-listen` adds TCP on `127.0.0.1:<network port>` when ADDR is omitted (mainnet 8332, testnet 18332, testnet4 48332, testnet5 18352, signet 38332, regtest 18443).
 

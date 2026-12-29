@@ -610,7 +610,7 @@ pub fn misbehaving(ban_score: &mut u32, session: Option<&crate::peers::LivePeer>
     if let Some(s) =
         session.filter(|s| s.conn_type == crate::peers::PeerConnType::Manual && !s.session_noban())
     {
-        rbitcoin_log::info!("Warning: not punishing manually connected peer {}!", s.id);
+        rbitcoin_log::warn!("Warning: not punishing manually connected peer {}!", s.id);
         return;
     }
     punish_disconnect(ban_score, session);
@@ -622,7 +622,7 @@ pub fn misbehaving(ban_score: &mut u32, session: Option<&crate::peers::LivePeer>
 #[doc(hidden)]
 pub fn punish_disconnect(ban_score: &mut u32, session: Option<&crate::peers::LivePeer>) {
     if let Some(s) = session.filter(|s| s.session_noban()) {
-        rbitcoin_log::info!("Warning: not punishing noban peer {}!", s.id);
+        rbitcoin_log::warn!("Warning: not punishing noban peer {}!", s.id);
         return;
     }
     *ban_score = ban_score.saturating_add(BAN_SCORE_THRESHOLD);
@@ -5360,11 +5360,14 @@ pub fn on_addrv2(
         misbehaving(&mut follow.ban_score, session);
         return Ok(());
     }
-    let nbytes =
-        bitcoin::consensus::encode::serialize(&NetworkMessage::AddrV2(list.to_vec())).len();
-    let id = session.map(|s| s.id).unwrap_or(0);
-    // Core `LogDebug(BCLog::NET, "received: %s (%u bytes)")`.
-    rbitcoin_log::debug!(P2p, "{}", received_addrv2_log(nbytes, id));
+    // Core `LogDebug(BCLog::NET, "received: %s (%u bytes)")`. The size takes
+    // a copy and a serialization, so only a line that is kept pays for it.
+    if rbitcoin_log::cat_wanted(rbitcoin_log::Level::Debug, rbitcoin_log::Category::P2p) {
+        let nbytes =
+            bitcoin::consensus::encode::serialize(&NetworkMessage::AddrV2(list.to_vec())).len();
+        let id = session.map(|s| s.id).unwrap_or(0);
+        rbitcoin_log::debug!(P2p, "{}", received_addrv2_log(nbytes, id));
+    }
     if let Some(s) = session.filter(|s| s.conn_type == crate::peers::PeerConnType::AddrFetch) {
         learn_addrfetch_reply(s, list, n);
         return Ok(());
@@ -5438,8 +5441,10 @@ fn relay_addrv2(
         };
         if let Some(tx) = other.writer() {
             let msg = NetworkMessage::AddrV2(batch);
-            let sent = bitcoin::consensus::encode::serialize(&msg).len();
-            rbitcoin_log::debug!(P2p, "{}", sending_addrv2_log(sent, other.id));
+            if rbitcoin_log::cat_wanted(rbitcoin_log::Level::Debug, rbitcoin_log::Category::P2p) {
+                let sent = bitcoin::consensus::encode::serialize(&msg).len();
+                rbitcoin_log::debug!(P2p, "{}", sending_addrv2_log(sent, other.id));
+            }
             // A closed neighbor ends its own session, not the sender's.
             let _ = tx.send(msg);
         }

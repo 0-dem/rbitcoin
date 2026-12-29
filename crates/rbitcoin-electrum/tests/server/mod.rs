@@ -668,46 +668,6 @@ fn assert_block_headers_hex_and_list() {
     assert!(cur.get("hex").is_none(), "{cur}");
 }
 
-fn assert_block_header_cp_height() {
-    use rbitcoin_consensus::Milestone;
-    use rbitcoin_query::accept_and_connect_block;
-
-    let (_dir, q) = tmp_store();
-    let params = ChainParams::regtest();
-    let genesis = regtest_genesis();
-    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
-    let _ = rbitcoin_query::pad_empty_from(
-        &q,
-        &params,
-        genesis.block_hash(),
-        genesis.header.time,
-        1,
-        3,
-        0,
-    );
-    let cfg = local_cfg(&params);
-    let mut conn = ElectrumConn::new();
-    let mut call = |method: &str, args: Value| {
-        dispatch_with_join(method, &args, &q, &cfg, &params, None, &mut conn)
-    };
-    let header = call("blockchain.block.header", json!([2])).unwrap();
-    assert_eq!(header.as_str().map(str::len), Some(160), "{header}");
-    assert_eq!(call("blockchain.block.header", json!([2, 0])), Ok(header));
-    let headers = call("blockchain.block.headers", json!([1, 3])).unwrap();
-    assert_eq!(headers["count"], 3, "{headers}");
-    assert_eq!(
-        call("blockchain.block.headers", json!([1, 3, 0])),
-        Ok(headers)
-    );
-    for (method, args) in [
-        ("blockchain.block.header", json!([2, 5])),
-        ("blockchain.block.headers", json!([1, 3, 5])),
-    ] {
-        let err = call(method, args).unwrap_err();
-        assert!(err.contains("cp_height"), "{method}: {err}");
-    }
-}
-
 /// One line, one byte at a time. A `BufReader` can pull the next server line
 /// into its buffer and drop it, so a later read sees the wrong message.
 async fn read_exact_line(stream: &mut TcpStream) -> String {
@@ -1264,7 +1224,7 @@ async fn read_batch_releases_held_bytes_as_slots_are_written() {
     );
 }
 
-/// Pure config, protocol negotiation, header encoding/`cp_height`,
+/// Pure config, protocol negotiation, header encoding,
 /// scripthash-degraded state, `batch_window`, `ServeLimits`, `sp_chunk_end`,
 /// and verbose transaction formatting checks.
 #[test]
@@ -1274,7 +1234,6 @@ fn pure_config_protocol_headers_and_tx_helpers() {
     assert_sh_degraded_and_stale_join();
     assert_protocol_negotiation();
     assert_block_headers_hex_and_list();
-    assert_block_header_cp_height();
 
     assert_eq!(batch_window(1), 1);
     assert_eq!(batch_window(MIN_BLOCKING_POOL), 2);
@@ -4248,8 +4207,6 @@ async fn param_type_edges_and_subscribe_cap() {
         ("blockchain.block.header", json!([]), "expected number"),
         ("blockchain.block.header", json!([true]), "expected number"),
         ("blockchain.block.headers", json!([]), "expected number"),
-        ("blockchain.block.header", json!([0, 5]), "cp_height"),
-        ("blockchain.block.headers", json!([0, 1, 5]), "cp_height"),
         (
             "blockchain.block.header",
             json!([0, true]),
@@ -6081,4 +6038,77 @@ async fn electrum_disconnect_log_levels_and_unknown_txid_error() {
         .collect();
     rbitcoin_log::capture_logs(false);
     assert_eq!(levels, [Level::Debug, Level::Debug, Level::Warn]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sp_subscribe_logs_api_call_on_error() {
+    use crate::silent_scan::SpChain;
+
+    let chain = SpChain::new("el-sp-api-err", 4, &[]);
+    let mut s = sp_session_with(&chain.q, sp_cfg_short_steps(), 1 << 16);
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "blockchain.silentpayments.subscribe",
+        "params": []
+    });
+    s.send
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+    let reply = sp_next_line(&mut s.client).await;
+    assert!(reply.get("error").is_some(), "{reply}");
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        logs.iter().any(|(level, msg)| {
+            *level == rbitcoin_log::Level::Trace
+                && msg.contains("blockchain.silentpayments.subscribe")
+                && msg.contains("err=")
+        }),
+        "expected api: TRACE error line for failed sp subscribe, got: {logs:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sp_unsubscribe_caps_and_redacts_many_hex64_params() {
+    use crate::silent_scan::SpChain;
+
+    let chain = SpChain::new("el-sp-api-unsub", 4, &[]);
+    let mut s = sp_session_with(&chain.q, sp_cfg_short_steps(), 1 << 16);
+    let secrets: Vec<String> = (0..25u8)
+        .map(|i| format!("{i:02x}{}", "ab".repeat(31)))
+        .collect();
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "blockchain.silentpayments.unsubscribe",
+        "params": secrets,
+    });
+    s.send
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+    let _reply = sp_next_line(&mut s.client).await;
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    let api_line = logs
+        .iter()
+        .find(|(level, msg)| {
+            *level == rbitcoin_log::Level::Trace
+                && msg.contains("blockchain.silentpayments.unsubscribe")
+        })
+        .map(|(_, msg)| msg.as_str())
+        .unwrap_or_else(|| panic!("missing api line for sp unsubscribe: {logs:?}"));
+    assert!(api_line.contains("<redacted>"), "{api_line}");
+    for secret in &secrets {
+        assert!(
+            !api_line.contains(&secret[..16]),
+            "leaked prefix of secret {secret} in {api_line}"
+        );
+    }
 }

@@ -5,7 +5,7 @@ use rbitcoin_consensus::{
     default_milestone_height, default_min_chain_work_be, MAINNET_MILESTONE_HASH,
     TESTNET_MILESTONE_HASH,
 };
-use rbitcoin_log::{self, error, info, warn, Level};
+use rbitcoin_log::{self, error, info, warn, Category, Level};
 use rbitcoin_net::netaddr::ExternalEndpoint;
 use rbitcoin_primitives::Network;
 use rbitcoin_store::HeadScale;
@@ -23,6 +23,8 @@ pub enum OperatorArgs {
     Ready {
         config: NodeConfig,
         log_level_cli: Option<Option<Level>>,
+        log_categories_cli: Option<Vec<Category>>,
+        warn_tor_control_password_cli: bool,
     },
 }
 
@@ -45,8 +47,22 @@ where
                 }
                 config.conf_path = Some(cp.clone());
             }
+            let warn_tor_control_password_cli =
+                parsed.kvs.iter().any(|(k, _)| k == "tor_control_password");
             apply_operator_kvs(&mut config, parsed.kvs)?;
-            finish_operator_config(config, parsed.smoke, parsed.log_level_cli, env)
+            match finish_operator_config(config, parsed.smoke, parsed.log_level_cli, env)? {
+                OperatorArgs::Ready {
+                    config,
+                    log_level_cli,
+                    ..
+                } => Ok(OperatorArgs::Ready {
+                    config,
+                    log_level_cli,
+                    log_categories_cli: parsed.log_categories_cli,
+                    warn_tor_control_password_cli,
+                }),
+                other => Ok(other),
+            }
         }
     }
 }
@@ -63,6 +79,7 @@ pub struct ParsedOperatorFlags {
     pub smoke: bool,
     pub conf_path: Option<PathBuf>,
     pub log_level_cli: Option<Option<Level>>,
+    pub log_categories_cli: Option<Vec<Category>>,
     pub kvs: Vec<(String, String)>,
 }
 
@@ -85,6 +102,7 @@ pub fn parse_operator_flags(args: &[OsString]) -> Result<OperatorFlagEnd, ExitCo
     let mut smoke = false;
     let mut conf_path: Option<PathBuf> = None;
     let mut log_level_cli: Option<Option<Level>> = None;
+    let mut log_categories_cli: Option<Vec<Category>> = None;
     let mut kvs: Vec<(String, String)> = Vec::new();
 
     while i < args.len() {
@@ -122,6 +140,17 @@ pub fn parse_operator_flags(args: &[OsString]) -> Result<OperatorFlagEnd, ExitCo
                 log_level_cli = Some(parse_log_level(&other["--log-level=".len()..])?);
                 i += 1;
             }
+            "--log-categories" => {
+                let raw = take_arg(args, &mut i, "--log-categories")?;
+                log_categories_cli = Some(parse_log_categories(&raw, "--log-categories")?);
+            }
+            other if other.starts_with("--log-categories=") => {
+                log_categories_cli = Some(parse_log_categories(
+                    &other["--log-categories=".len()..],
+                    "--log-categories",
+                )?);
+                i += 1;
+            }
             other => match parse_cli_flag(args, &mut i, other) {
                 Ok(Some(kv)) => kvs.push(kv),
                 Ok(None) => {}
@@ -133,6 +162,7 @@ pub fn parse_operator_flags(args: &[OsString]) -> Result<OperatorFlagEnd, ExitCo
         smoke,
         conf_path,
         log_level_cli,
+        log_categories_cli,
         kvs,
     }))
 }
@@ -173,15 +203,6 @@ pub fn apply_operator_kvs(
         if key == "seed_node" && !saw_seednode {
             config.listen.seednodes.clear();
             saw_seednode = true;
-        }
-        if key == "tor_control_password" {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                rbitcoin_log::warn!(
-                    "node: --tor-control-password puts the password on the command line"
-                );
-            }
         }
         match config.apply_kv(&key, &val) {
             Ok(ConfApply::Applied) => {}
@@ -274,6 +295,8 @@ pub fn finish_operator_config(
     Ok(OperatorArgs::Ready {
         config,
         log_level_cli,
+        log_categories_cli: None,
+        warn_tor_control_password_cli: false,
     })
 }
 
@@ -295,14 +318,22 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
-    let (mut config, log_level_cli) = match operator_config_from_args(args, &env) {
-        Ok(OperatorArgs::Help | OperatorArgs::Version) => return ExitCode::SUCCESS,
-        Ok(OperatorArgs::Ready {
-            config,
-            log_level_cli,
-        }) => (config, log_level_cli),
-        Err(c) => return c,
-    };
+    let (mut config, log_level_cli, log_categories_cli, warn_tor_control_password_cli) =
+        match operator_config_from_args(args, &env) {
+            Ok(OperatorArgs::Help | OperatorArgs::Version) => return ExitCode::SUCCESS,
+            Ok(OperatorArgs::Ready {
+                config,
+                log_level_cli,
+                log_categories_cli,
+                warn_tor_control_password_cli,
+            }) => (
+                config,
+                log_level_cli,
+                log_categories_cli,
+                warn_tor_control_password_cli,
+            ),
+            Err(c) => return c,
+        };
 
     match log_level_cli {
         Some(Some(level)) => rbitcoin_log::init(level),
@@ -318,6 +349,28 @@ where
                 rbitcoin_log::init(Level::Info);
             }
         }
+    }
+
+    let categories_override = match log_categories_cli {
+        Some(cats) => Some(cats),
+        None => match config.conf_log_categories.as_deref() {
+            Some(raw) => match parse_log_categories(raw, "log_categories") {
+                Ok(cats) => Some(cats),
+                Err(c) => return c,
+            },
+            None => None,
+        },
+    };
+    if let Some(include) = categories_override {
+        let exclude: Vec<Category> = Category::ALL
+            .into_iter()
+            .filter(|c| !include.contains(c))
+            .collect();
+        rbitcoin_log::update_categories(&include, &exclude);
+    }
+
+    if warn_tor_control_password_cli {
+        warn!("node: --tor-control-password puts the password on the command line");
     }
 
     // Before anything else opens a file: `ensure_datadir` makes the datadir
@@ -423,11 +476,12 @@ pub fn operator_usage() -> String {
     [--external-ip ENDPOINT] [--ua-comment STR] \\\n\
     [--min-chain-work HEX] [--max-tip-age SECS] [--check-blocks N] [--mock-time UNIX] \\\n\
     [--block-version N] [--block-min-tx-fee BTC] [--bytes-per-sigop N] [--block-reserved-sigops N] [--alert-notify CMD] [--startup-notify CMD] \\\n\
-    [--max-run-secs N] [--log-level LEVEL] [--api-log PATH] [--asmap PATH] \\\n\
+    [--max-run-secs N] [--log-level LEVEL] [--log-categories LIST] [--api-log PATH] [--asmap PATH] \\\n\
     [--no-seeds] [--no-listen] [--no-discover] [--discover-from-peers] [--listen-onion] [--cjdns-reachable] [--smoke] [--inhibit-suspend]\n\n\
 Networks: mainnet|testnet|testnet4|testnet5|signet|regtest.\n\
 Custom Signet: --signet-challenge HEX [--signet-block-time SECS].\n\
 Log level: error|warn|info|debug|trace|off (CLI > conf log_level > RBITCOIN_LOG / RUST_LOG).\n\
+Log categories: comma-separated debug categories, `all`, or `none` (CLI > conf log_categories).\n\
 API log: --api-log PATH writes one JSON line per Electrum/Esplora/RPC call (also TRACE `api:`).\n\
 Asmap: --asmap PATH loads a Core ip_asn.dat (relative to datadir). Unset tries {{datadir}}/ip_asn.dat.\n\
 Milestone: skip script/sig checks at/below HEIGHT.\n\
@@ -438,8 +492,8 @@ Milestone: skip script/sig checks at/below HEIGHT.\n\
   Explicit HEIGHT is height-only. Use 0 for full scripts.\n\
 Check-blocks: --check-blocks N revalidates the last N confirmed heights on open (default 6; 0 = all).\n\
 Mempool: --mempool-size-mb (default 300 → 300e6 WU; N × 1_000_000 weight, not MiB).\n\
-Peer mempool sync: --peer-mempool-sync (default off) sends BIP35 `mempool` once to each --connect or\n\
-  --trust-peer peer that relays transactions, after tx relay turns on, and again after a relay pause.\n\
+Peer mempool sync: --peer-mempool-sync (default off) sends BIP35 `mempool` to each --connect or\n\
+  --trust-peer peer that relays transactions, after tx relay turns on and after a relay pause, and repeats it five times at doubling distances from 1 minute on, each once the reply before is worked off.\n\
   Addrman, addnode-only, block-relay-only, feeler and inbound peers are never asked. The peer must grant whitelist=mempool@<this node> (rbitcoin: --net-permission mempool@<this node>), or it disconnects. With only noban it stays connected and does not answer.\n\
   --peer-mempool-max-mb N is the peer's -maxmempool (default 300); it bounds the reply entries kept per session.\n\
 Peers: --max-outbound (default 16 live download), --max-inbound (default 200; half for tx-relaying peers).\n\
@@ -566,6 +620,39 @@ pub fn parse_log_level(raw: &str) -> Result<Option<Level>, ExitCode> {
 }
 
 #[doc(hidden)]
+pub fn parse_log_categories(raw: &str, source: &str) -> Result<Vec<Category>, ExitCode> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        eprintln!("error: {source} requires a value");
+        return Err(ExitCode::from(2));
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let name = part.trim();
+        if name.is_empty() {
+            eprintln!("error: empty category in {source} `{raw}`");
+            return Err(ExitCode::from(2));
+        }
+        match name {
+            "all" => out.extend(Category::ALL),
+            "none" => out.clear(),
+            _ => match Category::parse(name) {
+                Some(c) => {
+                    if !out.contains(&c) {
+                        out.push(c);
+                    }
+                }
+                None => {
+                    eprintln!("error: unknown logging category `{name}` in {source}");
+                    return Err(ExitCode::from(2));
+                }
+            },
+        }
+    }
+    Ok(out)
+}
+
+#[doc(hidden)]
 pub fn is_bool_key(key: &str) -> bool {
     matches!(
         key,
@@ -642,7 +729,10 @@ pub fn parse_cli_flag(
         None => (rest, None),
     };
     let key = name.replace('-', "_");
-    if key == "smoke" || key == "help" || key == "version" || key == "conf" || key == "log_level" {
+    if matches!(
+        key.as_str(),
+        "smoke" | "help" | "version" | "conf" | "log_level" | "log_categories"
+    ) {
         eprintln!("error: unknown argument `{flag}`");
         return Err(ExitCode::from(2));
     }
@@ -685,7 +775,7 @@ pub fn parse_cli_flag(
 #[doc(hidden)]
 pub fn print_run_err(e: &crate::error::NodeError) {
     match e {
-        crate::error::NodeError::FutureTip | crate::error::NodeError::Init(_) => eprintln!("{e}"),
+        crate::error::NodeError::Init(_) => eprintln!("{e}"),
         crate::error::NodeError::Locked(_) => eprintln!("Error: {e}"),
         _ => error!("{e}"),
     }

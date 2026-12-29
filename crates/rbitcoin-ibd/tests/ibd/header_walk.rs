@@ -123,14 +123,37 @@ fn failed_target_header_drops_sender_and_pow_linked_rejects_bad_chains() {
     );
 
     // 4. `pow_linked` accepts valid chains and rejects broken links or bad PoW.
+    // The batch hashed before the coordinator lock gives the same verdicts,
+    // and each header's own hash.
     let a = mine(BlockHash::from_byte_array([0; 32]), 1);
     let b = mine(a.block_hash(), 2);
     let c = mine(b.block_hash(), 3);
-    assert!(pow_linked(&[a, b, c]) && pow_linked(&[a]));
-    assert!(!pow_linked(&[a, b, mine(a.block_hash(), 9)]));
     let mut bad_pow = c;
     bad_pow.bits = CompactTarget::from_consensus(0x1d00ffff);
-    assert!(!pow_linked(&[a, b, bad_pow]));
+    // (batch, pow_linked, bad_pow)
+    let rows: [(&[Header], bool, bool); 6] = [
+        (&[a, b, c], true, false),
+        (&[a], true, false),
+        (&[], true, false),
+        (&[a, b, mine(a.block_hash(), 9)], false, false),
+        (&[a, b, bad_pow], false, true),
+        (&[bad_pow, a], false, true),
+    ];
+    for (i, (batch, linked, bad)) in rows.into_iter().enumerate() {
+        assert_eq!(pow_linked(batch), linked, "4. pow_linked row {i}");
+        let hashed = BatchHashes::of(batch);
+        assert_eq!(
+            (hashed.linked(), hashed.bad_pow()),
+            (linked, bad),
+            "4. hashed batch row {i}"
+        );
+        let own: Vec<BlockHash> = batch.iter().map(|h| h.block_hash()).collect();
+        assert_eq!(
+            hashed.hashes(),
+            own.as_slice(),
+            "4. hashed batch row {i} hashes"
+        );
+    }
 }
 
 /// A confirmed header whose `bits` decode to a zero target leaves
@@ -5344,7 +5367,8 @@ fn walk_adopt_classify_late_log_and_floor_refill_pins() {
         &hub,
         0,
         HeaderAsk::InWindow,
-        &[g7]
+        &[g7],
+        &BatchHashes::of(&[g7])
     ));
     let on_time = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
@@ -5353,7 +5377,14 @@ fn walk_adopt_classify_late_log_and_floor_refill_pins() {
         .all(|(_, line)| !line.contains("ibd: headers late")));
     let g8 = mine(g7.block_hash(), 8);
     rbitcoin_log::capture_logs(true);
-    assert!(absorb_lookahead(&mut st_c, &hub, 0, HeaderAsk::Late, &[g8]));
+    assert!(absorb_lookahead(
+        &mut st_c,
+        &hub,
+        0,
+        HeaderAsk::Late,
+        &[g8],
+        &BatchHashes::of(&[g8])
+    ));
     let late = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
     assert!(late

@@ -626,9 +626,12 @@ pub fn run_header_batch(
     peer: usize,
     headers: Vec<bitcoin::block::Header>,
 ) {
+    // Every check under the lock reads these, so the batch is hashed once
+    // and before the lock.
+    let hashed = super::header_walk::BatchHashes::of(&headers);
     let (mark, plan) = {
         let mut st = shared.lock().unwrap_or_else(|err| err.into_inner());
-        plan_header_batch(&mut st, hub, peer, headers)
+        plan_hashed_header_batch(&mut st, hub, peer, headers, &hashed)
     };
     match plan {
         HeaderPlan::Done => {}
@@ -694,6 +697,18 @@ pub fn plan_header_batch(
     peer: usize,
     headers: Vec<bitcoin::block::Header>,
 ) -> (BatchMark, HeaderPlan) {
+    let hashed = super::header_walk::BatchHashes::of(&headers);
+    plan_hashed_header_batch(st, hub, peer, headers, &hashed)
+}
+
+/// [`plan_header_batch`] for a batch whose hashes are `hashed`.
+fn plan_hashed_header_batch(
+    st: &mut IbdWorkState,
+    hub: &ChainHub,
+    peer: usize,
+    headers: Vec<bitcoin::block::Header>,
+    hashed: &super::header_walk::BatchHashes,
+) -> (BatchMark, HeaderPlan) {
     let mark = BatchMark {
         tip_before: super::header_walk::candidate_tip(st),
         work_before: super::header_walk::candidate_work(st),
@@ -701,8 +716,8 @@ pub fn plan_header_batch(
         challenger_work_before: st.header_walk.challenger.as_ref().map(|ch| ch.tip.work),
         outer_len: headers.len(),
     };
-    if super::header_walk::answer_witness_ask(st, hub, peer, &headers)
-        || answer_probe(st, hub, peer, &headers)
+    if super::header_walk::answer_witness_ask(st, hub, peer, &headers, hashed)
+        || answer_probe(st, hub, peer, &headers, hashed)
     {
         return (mark, HeaderPlan::Done);
     }
@@ -715,17 +730,14 @@ pub fn plan_header_batch(
         }
         return (mark, plan);
     }
-    note_announcement(st, peer, headers.iter().map(|h| h.block_hash()));
-    note_peer_headers(st, hub, peer, &headers);
+    note_announcement(st, peer, hashed.hashes.iter().copied());
+    note_peer_headers(st, hub, peer, &headers, hashed);
     let clock_refused = st.header_walk.clock_refused;
     // Failed proof disconnects in `plan_header_reply`. This mark is the
     // low-work miss, so a proof failure must not take it. Non-contiguous
     // batches are dropped in `plan_header_reply` without storing.
-    let bad_pow = headers
-        .iter()
-        .any(|hdr| hdr.validate_pow(hdr.target()).is_err());
-    let plan = plan_header_reply(st, hub, peer, headers);
-    if matches!(plan, HeaderPlan::Done) && !clock_refused && !bad_pow {
+    let plan = plan_header_reply(st, hub, peer, headers, hashed);
+    if matches!(plan, HeaderPlan::Done) && !clock_refused && !hashed.bad_pow {
         finish_mark(st, hub, peer, &mark);
     }
     (mark, plan)
@@ -806,13 +818,11 @@ pub fn plan_header_reply(
     hub: &ChainHub,
     peer: usize,
     headers: Vec<bitcoin::block::Header>,
+    hashed: &super::header_walk::BatchHashes,
 ) -> HeaderPlan {
     // Failed proof is not a low-work miss. Drop the sender and the ask so
     // the next live peer can walk. Leaving the ask in flight blocks that peer.
-    if headers
-        .iter()
-        .any(|hdr| hdr.validate_pow(hdr.target()).is_err())
-    {
+    if hashed.bad_pow {
         let _ = super::header_walk::take_lane_ask(st, peer);
         super::header_walk::forget_walk_peer(st, peer);
         super::header_walk::punish_header_peer(st, peer);
@@ -833,26 +843,25 @@ pub fn plan_header_reply(
         super::header_walk::take_lane_ask(st, peer)
     };
     let inflight = super::header_walk::InFlight::capture(st);
-    if super::header_walk::short_below_floor(st, hub, &headers) {
+    if super::header_walk::short_hashed_below_floor(st, hub, &headers, hashed) {
         return HeaderPlan::Done;
     }
-    let linked = super::header_walk::pow_linked(&headers);
-    if !headers.is_empty() && !linked {
+    if !headers.is_empty() && !hashed.linked {
         return HeaderPlan::Done;
     }
     super::header_walk::note_header_witness(st, hub, peer, ask, &headers, true);
-    if super::header_walk::refuse_invalid_linked(st, peer, &headers, true) {
+    if super::header_walk::refuse_invalid_linked(st, peer, &headers, hashed) {
         return HeaderPlan::Done;
     }
     // Before the batch is judged: a fork or alternate that starts at an
     // abandoned header is refused while it stays abandoned. A header the
     // plan then does not store would be left off the path with a reopen
     // spent, so it is abandoned again.
-    let reopened = reopen_announced(st, peer, &headers);
-    let hashes: Vec<BlockHash> = headers.iter().map(|h| h.block_hash()).collect();
+    let reopened = reopen_announced(st, peer, &hashed.hashes);
+    let hashes = &hashed.hashes;
     let before = super::header_walk::candidate_tip(st);
     let challenger = st.header_walk.challenger.clone();
-    let plan = plan_linked(st, hub, peer, ask, headers, inflight);
+    let plan = plan_linked(st, hub, peer, ask, headers, hashed, inflight);
     // A candidate that moved onto the batch holds it up to its new tip, at
     // the soft cap with nothing stored.
     let after = super::header_walk::candidate_tip(st);
@@ -898,6 +907,7 @@ fn plan_linked(
     peer: usize,
     ask: super::header_walk::HeaderAsk,
     headers: Vec<bitcoin::block::Header>,
+    hashed: &super::header_walk::BatchHashes,
     inflight: super::header_walk::InFlight,
 ) -> HeaderPlan {
     st.header_walk.refetched = false;
@@ -906,7 +916,8 @@ fn plan_linked(
     let keep = match class {
         super::header_walk::HeaderClass::WalkAbsorb => {
             let before = super::header_walk::candidate_tip(st);
-            let absorbed = super::header_walk::absorb_lookahead(st, hub, peer, ask, &headers);
+            let absorbed =
+                super::header_walk::absorb_lookahead(st, hub, peer, ask, &headers, hashed);
             let extended = super::header_walk::candidate_tip(st) != before;
             // At the soft cap the checkpoint is the record. Under it, the
             // confirm window still stores the headers.
@@ -955,9 +966,9 @@ fn plan_linked(
         return HeaderPlan::Done;
     }
     headers.truncate(keep);
-    let known = headers
+    let known = hashed.hashes[..headers.len()]
         .iter()
-        .map_while(|h| st.header_fks.get(&h.block_hash()).copied())
+        .map_while(|h| st.header_fks.get(h).copied())
         .collect();
     HeaderPlan::Store {
         headers,
@@ -1157,6 +1168,7 @@ fn note_peer_headers(
     hub: &ChainHub,
     peer: usize,
     headers: &[bitcoin::block::Header],
+    hashed: &super::header_walk::BatchHashes,
 ) {
     let Some(height) = headers
         .first()
@@ -1167,12 +1179,13 @@ fn note_peer_headers(
     let tip = hub.tip_height().unwrap_or(0);
     let path = &st.height_to_hash;
     if let Some(s) = st.slots.iter_mut().find(|s| s.id == peer) {
-        s.chain.note_headers(
+        s.chain.note_hashed_headers(
             path,
             |ht| super::peer_chain::confirmed_at(hub, ht),
             tip,
             height,
             headers,
+            &hashed.hashes,
         );
     }
 }
@@ -1188,6 +1201,7 @@ fn answer_probe(
     hub: &ChainHub,
     peer: usize,
     headers: &[bitcoin::block::Header],
+    hashed: &super::header_walk::BatchHashes,
 ) -> bool {
     if st.header_walk.probe_open != Some(peer) {
         return false;
@@ -1195,10 +1209,7 @@ fn answer_probe(
     // A failed target is not this peer's chain. Consuming it would leave
     // them connected and queue them as the next challenge. The reply path
     // drops that peer.
-    if headers
-        .iter()
-        .any(|hdr| hdr.validate_pow(hdr.target()).is_err())
-    {
+    if hashed.bad_pow {
         return false;
     }
     let tip = hub.tip_height().unwrap_or(0);
@@ -1233,17 +1244,16 @@ fn answer_probe(
             .is_some_and(|h| h.saturating_add(headers.len() as u32) > tip.saturating_add(1))
     });
     if !headers.is_empty() {
-        note_announcement(st, peer, headers.iter().map(|h| h.block_hash()));
-        note_peer_headers(st, hub, peer, headers);
+        note_announcement(st, peer, hashed.hashes.iter().copied());
+        note_peer_headers(st, hub, peer, headers, hashed);
         if !st.header_walk.proven {
-            let linked = super::header_walk::pow_linked(headers);
             super::header_walk::note_header_witness(
                 st,
                 hub,
                 peer,
                 super::header_walk::HeaderAsk::InWindow,
                 headers,
-                linked,
+                hashed.linked,
             );
         }
         // An abandoned header this peer may reopen is not reopened here: this
@@ -1256,18 +1266,17 @@ fn answer_probe(
             .find(|s| s.id == peer)
             .map(|s| s.copy_sender());
         let reopenable = ip.is_some_and(|ip| {
-            headers.iter().any(|h| {
-                let hash = h.block_hash();
-                st.unservable.contains(&hash)
+            hashed.hashes.iter().any(|hash| {
+                st.unservable.contains(hash)
                     && st
                         .mutated_copies
-                        .get(&hash)
+                        .get(hash)
                         .is_some_and(|c| c.may_reopen(ip))
             })
         });
         // A header this node has not seen: the peer's chain leaves this one
         // or runs past the path. The walk asks it, as after a block inv.
-        let last = headers[headers.len() - 1].block_hash();
+        let last = hashed.hashes[headers.len() - 1];
         let seen = st.hash_height.contains_key(&last)
             || matches!(hub.query.height_of_hash(&last.to_byte_array()), Ok(Some(_)));
         if reopenable || !seen {
@@ -2054,11 +2063,10 @@ pub fn reopen_for_announcer(st: &mut IbdWorkState, peer: usize, hash: BlockHash)
 fn reopen_announced(
     st: &mut IbdWorkState,
     peer: usize,
-    headers: &[bitcoin::block::Header],
+    hashes: &[BlockHash],
 ) -> Vec<(BlockHash, super::state::MutatedCopies)> {
     let mut reopened = Vec::new();
-    for hdr in headers {
-        let hash = hdr.block_hash();
+    for &hash in hashes {
         if !st.unservable.contains(&hash) {
             continue;
         }

@@ -1749,3 +1749,128 @@ fn output_cap_counts_outputs_not_transactions() {
     let hist = call("blockchain.scripthash.get_history", at).unwrap();
     assert_eq!(hist.as_array().unwrap().len(), 2, "{hist}");
 }
+
+/// A wallet checks headers against its checkpoint: with a non-zero
+/// `cp_height`, `block.header` and `block.headers` add `branch` and `root`
+/// over block hashes `0..=cp_height`, display hex, deepest pairing first.
+/// `headers` proves its last returned header, adds nothing when it returns
+/// none, and keeps the 1.6 list shape. Out of bounds is an error.
+#[tokio::test]
+async fn checkpoint_proofs_over_tcp() {
+    use rbitcoin_primitives::{merkle_branch, merkle_root_from_txids, parse_display_hash32};
+
+    let (_dir, q) = tmp_store();
+    let q = Arc::new(q);
+    let params = ChainParams::regtest();
+    let genesis = regtest_genesis();
+    accept_and_connect_block(&q, &params, Height::GENESIS, &genesis, Milestone::NONE).unwrap();
+    rbitcoin_query::pad_empty_from(
+        &q,
+        &params,
+        genesis.block_hash(),
+        genesis.header.time,
+        1,
+        12,
+        0,
+    );
+    let hashes: Vec<[u8; 32]> = (0..=12)
+        .map(|h| {
+            q.wire_header_at_height(Height(h))
+                .unwrap()
+                .block_hash()
+                .to_byte_array()
+        })
+        .collect();
+    let proof_of = |cp: usize, height: usize| {
+        let leaves = &hashes[..=cp];
+        json!({
+            "branch": merkle_branch(leaves, height).iter().map(hash_hex_rev).collect::<Vec<_>>(),
+            "root": hash_hex_rev(&merkle_root_from_txids(leaves)),
+        })
+    };
+    let (handle, mut stream) = electrum_tcp_client(&q, local_cfg(&params), None).await;
+
+    let plain = electrum_tcp_call(&mut stream, "blockchain.block.header", json!([5]))
+        .await
+        .unwrap();
+    assert_eq!(
+        electrum_tcp_call(&mut stream, "blockchain.block.header", json!([5, 0])).await,
+        Ok(plain.clone())
+    );
+    let at5 = electrum_tcp_call(&mut stream, "blockchain.block.header", json!([5, 8]))
+        .await
+        .unwrap();
+    let mut want = proof_of(8, 5);
+    want["header"] = plain;
+    assert_eq!(at5, want);
+    assert_eq!(
+        parse_display_hash32(at5["branch"][0].as_str().unwrap()).unwrap(),
+        hashes[4],
+        "deepest pairing first, display order"
+    );
+    let at_cp = electrum_tcp_call(&mut stream, "blockchain.block.header", json!([12, 12]))
+        .await
+        .unwrap();
+    assert_eq!(at_cp["root"], proof_of(12, 12)["root"]);
+
+    let bare = electrum_tcp_call(&mut stream, "blockchain.block.headers", json!([1, 3]))
+        .await
+        .unwrap();
+    assert_eq!(bare["count"], 3, "{bare}");
+    assert_eq!(
+        electrum_tcp_call(&mut stream, "blockchain.block.headers", json!([1, 3, 0])).await,
+        Ok(bare.clone())
+    );
+    let mut want = bare;
+    want["branch"] = proof_of(8, 3)["branch"].clone();
+    want["root"] = proof_of(8, 3)["root"].clone();
+    assert_eq!(
+        electrum_tcp_call(&mut stream, "blockchain.block.headers", json!([1, 3, 8])).await,
+        Ok(want),
+        "the bare reply plus the last returned header's proof"
+    );
+    let clamped = electrum_tcp_call(&mut stream, "blockchain.block.headers", json!([10, 5, 12]))
+        .await
+        .unwrap();
+    assert_eq!(clamped["count"], 3, "{clamped}");
+    assert_eq!(clamped["branch"], proof_of(12, 12)["branch"]);
+    for (args, bare) in [
+        (json!([1, 0, 8]), json!([1, 0])),
+        (json!([20, 3, 8]), json!([20, 3])),
+    ] {
+        let with_cp = electrum_tcp_call(&mut stream, "blockchain.block.headers", args.clone())
+            .await
+            .unwrap();
+        let without = electrum_tcp_call(&mut stream, "blockchain.block.headers", bare)
+            .await
+            .unwrap();
+        assert_eq!(with_cp, without, "{args}: no header returned, no proof");
+    }
+    for (method, args) in [
+        ("blockchain.block.header", json!([9, 8])),
+        ("blockchain.block.header", json!([5, 13])),
+        ("blockchain.block.headers", json!([1, 3, 2])),
+        ("blockchain.block.headers", json!([10, 5, 11])),
+    ] {
+        let err = electrum_tcp_call(&mut stream, method, args.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("cp_height") && err.contains("chain height 12"),
+            "{method} {args}: {err}"
+        );
+    }
+
+    let mut v16 = TcpStream::connect(handle.local_addr).await.unwrap();
+    electrum_tcp_call(&mut v16, "server.version", json!(["c", "1.6"]))
+        .await
+        .unwrap();
+    let list = electrum_tcp_call(&mut v16, "blockchain.block.headers", json!([1, 3, 8]))
+        .await
+        .unwrap();
+    assert_eq!(list["headers"].as_array().map(Vec::len), Some(3), "{list}");
+    assert_eq!(list["branch"], proof_of(8, 3)["branch"]);
+    drop(stream);
+    drop(v16);
+    handle.shutdown().await;
+}

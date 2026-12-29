@@ -121,11 +121,11 @@ curl -H "Authorization: Bearer $TOKEN" --data-binary \
 
 ### rbitcoin-cli
 
-`--datadir` (default `./datadir`) prefers `{datadir}/rpc.sock`. `--rpc-socket PATH` talks to a node started with `--rpc-socket PATH`. TCP uses `--rpc-url host:port` (plain HTTP; no scheme).
+`--datadir` (default `./datadir`) talks to `{datadir}/rpc.sock`. `--rpc-socket PATH` talks to a node started with `--rpc-socket PATH`. A missing socket is an error. TCP is used only with `--rpc-url host:port` (plain HTTP; no scheme). On Windows, which has no unix socket, that defaults to `127.0.0.1` and the RPC port of `--network`.
 
-An IP is a strict address (`10.0.0.1`, `[::1]`); leading zeros and hex forms are rejected. When the flag is omitted and no socket is present, the client uses `127.0.0.1` and the network RPC port. Bearer comes from `{datadir}/rpc.token` or `--rpc-token-file`.
+An IP is a strict address (`10.0.0.1`, `[::1]`); leading zeros and hex forms are rejected. Bearer comes from `{datadir}/rpc.token` or `--rpc-token-file`.
 
-Prints the JSON-RPC `result` (strings unquoted). `--stdin` reads extra arguments from standard input, one per line until EOF, appended after the command-line arguments (Core-compatible; for values that should not appear in the process list). `--rpcwait` retries a refused connection once a second until `--rpcwaittimeout N` seconds have passed (default 30, `0` for no limit).
+Prints the JSON-RPC `result` (strings unquoted). `--stdin` reads extra arguments from standard input, one per line until EOF, appended after the command-line arguments (Core-compatible; for values that should not appear in the process list). `--rpcwait` retries a missing socket or a refused connection once a second until `--rpcwaittimeout N` seconds have passed (default 30, `0` for no limit).
 
 `--rpcclienttimeout N` is how long one socket read or write may wait before the call fails: 900 seconds by default on TCP, no limit by default on the unix socket, `0` for no limit. The connect and the host name lookup are bounded too, by that timeout or by what is left of `--rpcwait`, whichever is shorter. A negative value is refused (Core reads it as no limit).
 
@@ -208,9 +208,9 @@ still wait for durable SH when shindex is on.
 
 A name in both ends up off. `"all"`, `"1"`, and `""` are every category, as in Core `GetLogCategory`. Every name is checked first: an unknown one is `-8` `unknown logging category NAME` and changes nothing (Core may have applied `include` already).
 
-A category gates DEBUG lines. TRACE lines also need `--log-level trace`. INFO and above are never gated.
+A category gates DEBUG lines. TRACE lines also need `--log-level trace`, except `api`, which takes effect at any log level. INFO and above are never gated.
 
-Process-local: a restart starts from `--log-level` (all on at `debug` / `trace`, all off below). Categories are rbitcoin's message prefixes, not Core's BCLog set: `api` (per-call `api:` lines, TRACE only), `electrum`, `i2p`, `ibd`, `mempool`, `node`, `p2p`, `query`, `store`, `sv2`, `tip`, `tor`, `txrelay`.
+Process-local: a restart starts from `--log-categories` / `log_categories=` or `--log-level` (all on at `trace`, all except `api` at `debug`, all off below). Categories are rbitcoin's message prefixes, not Core's BCLog set: `api` (per-call `api:` lines, TRACE), `electrum`, `i2p`, `ibd`, `mempool`, `node`, `p2p`, `query`, `store`, `sv2`, `tip`, `tor`, `txrelay`.
 
 ### `echo` / `echojson`
 

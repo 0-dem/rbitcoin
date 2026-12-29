@@ -84,6 +84,12 @@ pub struct MempoolShStats {
     pub spent_txo_sum: i64,
 }
 
+///
+/// A pooled tx is indexed under the scripts of its outputs and of the coins
+/// it spends, so a script with no pooled tx has no pooled spend either: the
+/// stats are zero and the confirmed join is not read. Otherwise the join is
+/// read at `read`'s pinned view, so a `slot` the caller filled at that view
+/// is reused.
 pub fn scripthash_mempool_stats_slot(
     read: &JoinedRead<'_>,
     sh: &[u8; 32],
@@ -92,7 +98,14 @@ pub fn scripthash_mempool_stats_slot(
     let query = read.query();
     let items = read.pool_script_txs(sh);
     let mut stats = MempoolShStats::default();
-    for u in query.scripthash_listunspent_slot(sh, slot)? {
+    if items.is_empty() {
+        return Ok(stats);
+    }
+    let confirmed = match read.view() {
+        Some(view) => query.scripthash_listunspent_slot_in(sh, slot, &view)?,
+        None => query.scripthash_listunspent_slot(sh, slot)?,
+    };
+    for u in confirmed {
         let op = OutPoint {
             txid: bitcoin::Txid::from_byte_array(u.tx_hash),
             vout: u.tx_pos,
@@ -102,11 +115,7 @@ pub fn scripthash_mempool_stats_slot(
             stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(u.value);
         }
     }
-    let visible = if items.is_empty() {
-        None
-    } else {
-        query.sh_visible_through_height()
-    };
+    let visible = query.sh_visible_through_height();
     // Pooled txs of `sh` the view does not cover. A coin one of them pays is
     // not in the confirmed listunspent above, so its pooled spend counts here.
     // Each body is dropped once its coins of `sh` and its input outpoints are

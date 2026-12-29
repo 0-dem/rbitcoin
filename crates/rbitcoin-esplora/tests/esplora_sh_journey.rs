@@ -188,10 +188,11 @@ fn row_txids(rows: &[Value]) -> Vec<&str> {
     rows.iter().filter_map(|v| v["txid"].as_str()).collect()
 }
 
-/// Script A has 30 creates, all newer than script B's 30. The merged page is
-/// 25. The second page is A's remainder plus the front of B, and the third
-/// page is the rest of B. One script over the create cap still returns 200
-/// and leaves the wallet join slot empty.
+/// Script A has 30 creates, all newer than script B's 30. The merged `/txs`
+/// page is 50: all of A and the front of B. The second page is the rest of B.
+/// The merged `/txs/summary` page is 5000, so it holds all 60, and a cursor
+/// continues in the merged order. One script over the create cap still
+/// returns 200 and leaves the wallet join slot empty.
 #[tokio::test]
 async fn multi_page_is_one_newest_window_per_script() {
     let (_a, spk_a) = regtest_p2wpkh();
@@ -232,38 +233,34 @@ async fn multi_page_is_one_newest_window_per_script() {
 
     #[cfg(debug_assertions)]
     let _ = q.store().txs.sample_reset_body_decodes();
+    let all: Vec<&str> = [&page1[..], &page2[..], &page3[..]].concat();
     let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, None).await;
-    assert_eq!(row_txids(&rows), page1);
+    assert_eq!(row_txids(&rows), all[..50]);
     #[cfg(debug_assertions)]
     assert_eq!(
         q.store().txs.sample_reset_body_decodes(),
-        25,
-        "page 1 must reconstruct only the 25 surviving confirmed txs"
+        50,
+        "page 1 must reconstruct only the 50 surviving confirmed txs"
     );
     assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
-    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page1[24])).await;
-    assert_eq!(row_txids(&rows), page2);
-    #[cfg(debug_assertions)]
-    assert_eq!(
-        q.store().txs.sample_reset_body_decodes(),
-        25,
-        "page 2 must reconstruct only the 25 surviving confirmed txs"
-    );
-    assert_eq!(cache.lock().unwrap().bulk_len("wallet"), 0);
-    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(page2[24])).await;
-    assert_eq!(row_txids(&rows), page3);
+    let rows = post_wallet_rows(&app, "/scripthashes/txs", &body, Some(all[49])).await;
+    assert_eq!(row_txids(&rows), all[50..]);
     #[cfg(debug_assertions)]
     assert_eq!(
         q.store().txs.sample_reset_body_decodes(),
         10,
-        "page 3 must reconstruct only the 10 surviving confirmed txs"
+        "page 2 must reconstruct only the 10 surviving confirmed txs"
     );
 
+    // `/txs/summary` pages are 5000 rows: all 60 in the merged order, and
+    // from a cursor the rest of that order.
+    let mut all: Vec<&str> = a_new.clone();
+    all.extend_from_slice(&b_new);
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, None).await;
-    assert_eq!(row_txids(&rows), page1);
+    assert_eq!(row_txids(&rows), all);
     assert!(rows.iter().all(|v| v["value"] == 1_0000_0000));
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(page1[24])).await;
-    assert_eq!(row_txids(&rows), page2);
+    assert_eq!(row_txids(&rows), all[25..].to_vec());
     assert!(rows.iter().all(|v| v["value"] == 1_0000_0000));
     let rows = post_wallet_rows(&app, "/scripthashes/txs/summary", &body, Some(page2[24])).await;
     assert_eq!(row_txids(&rows), page3);
@@ -1160,7 +1157,18 @@ async fn limit_and_order_are_validated_and_default_to_the_esplora_page() {
             }
             let (st, plain) = http_get(handle.local_addr, r).await;
             assert_eq!(st, 200, "{r}: {plain}");
-            for same in ["order=desc", "limit=25", "limit=25&order=desc"] {
+            let page = if r.ends_with("/txs") {
+                50
+            } else if r.contains("/txs/summary") {
+                5000
+            } else {
+                25
+            };
+            for same in [
+                "order=desc".to_string(),
+                format!("limit={page}"),
+                format!("limit={page}&order=desc"),
+            ] {
                 let (st, body) = http_get(handle.local_addr, &format!("{r}?{same}")).await;
                 assert_eq!(st, 200, "{r}?{same}: {body}");
                 assert_eq!(body, plain, "{r}?{same}");
@@ -1401,10 +1409,23 @@ async fn the_byte_limit_of_txs_counts_its_mempool_rows() {
         q,
         tip: (mut prev, mut parent, tip),
     } = paid_address("esplora-pool-bytes", &spk, 28);
-    // Coinbase maturity for the mempool tx.
+    let long_pay = |tag: u32| {
+        let mut tx = fixture_pay(tag, spk.as_bytes());
+        let mut long = tx.outputs[0].clone();
+        long.script = vec![0x61; 16_250];
+        tx.outputs.push(long);
+        tx.tx.output_count = 2;
+        tx
+    };
+    // Coinbase maturity for the mempool tx. The last of these blocks holds
+    // four more long rows, which only the page without a limit reaches.
     for h in tip + 1..=tip + 100 {
         let (header, cb) = coinbase(h, prev, Some(parent));
-        prev = q.connect_block(Height(h), &header, &[cb]).unwrap();
+        let mut txs = vec![cb];
+        if h == tip + 100 {
+            txs.extend((0..4).map(|i| long_pay(i + 6_000)));
+        }
+        prev = q.connect_block(Height(h), &header, &txs).unwrap();
         parent = header.hash;
     }
     // The newest block holds the 26 confirmed rows of the page. An `OP_NOP`
@@ -1412,14 +1433,7 @@ async fn the_byte_limit_of_txs_counts_its_mempool_rows() {
     // The mempool tx has 1,500 outputs of over 200 bytes each.
     let (header, cb) = coinbase(tip + 101, prev, Some(parent));
     let mut txs = vec![cb];
-    for i in 0..26u32 {
-        let mut tx = fixture_pay(i + 5_000, spk.as_bytes());
-        let mut long = tx.outputs[0].clone();
-        long.script = vec![0x61; 16_250];
-        tx.outputs.push(long);
-        tx.tx.output_count = 2;
-        txs.push(tx);
-    }
+    txs.extend((0..26).map(|i| long_pay(i + 5_000)));
     q.connect_block(Height(tip + 101), &header, &txs).unwrap();
     let q = Arc::new(q);
     let mp_dir = dir.join("mp");
@@ -1447,9 +1461,12 @@ async fn the_byte_limit_of_txs_counts_its_mempool_rows() {
     assert!(alone.len() < max, "{} bytes alone", alone.len());
     assert_eq!(st, 400, "{} bytes", over.len());
     let (st, default) = http_get(handle.local_addr, &format!("/address/{addr}/txs")).await;
-    assert_eq!(st, 200, "a page of 25");
+    assert_eq!(st, 200, "a page without a limit");
     let ids = page_txids(&default);
-    assert_eq!((ids.len(), &ids[0]), (26, &pending));
+    assert_eq!((ids.len(), &ids[0]), (50, &pending));
+    let rows: Vec<Value> = serde_json::from_str(&default).unwrap();
+    let confirmed = serde_json::to_string(&rows[1..]).unwrap();
+    assert!(confirmed.len() > max, "{} bytes confirmed", confirmed.len());
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

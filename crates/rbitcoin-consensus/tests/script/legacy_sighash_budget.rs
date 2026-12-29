@@ -3,14 +3,20 @@
 //! spend of any input count and any mix of hash types fits, and a
 //! transaction that asks for more hashing than a standard spend can need is
 //! refused. Inputs that never hash earn no credit. The consensus check never
-//! applies the budget.
+//! applies the budget. In both, a check reuses the hash of an earlier check of
+//! the same script with the same hash type and scriptCode.
 use bitcoin::secp256k1::{Message, Secp256k1, SecretKey};
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+use rbitcoin_consensus::block::ScriptVerifyFlags;
+use rbitcoin_consensus::script::crypto::legacy_hashes;
 use rbitcoin_consensus::script::interpreter::{
     LegacyPreimageSizes, MAX_UNCONFIRMED_LEGACY_SIGHASH_BYTES,
 };
-use rbitcoin_consensus::{verify_tx_scripts_detached, verify_tx_scripts_unconfirmed};
+use rbitcoin_consensus::script::verify_job_all_inputs;
+use rbitcoin_consensus::{
+    verify_tx_scripts_detached, verify_tx_scripts_unconfirmed, ScriptCheckJob,
+};
 
 use bitcoin::hashes::Hash;
 
@@ -410,6 +416,56 @@ fn a_repeated_hash_type_and_script_code_is_hashed_and_paid_once() {
     let (tx, prevouts) = checksig_spend(5, 99, 8_000, |_| 1);
     assert!(charged(&tx, &prevouts, 99) > MAX_UNCONFIRMED_LEGACY_SIGHASH_BYTES);
     verify_tx_scripts_unconfirmed(prevouts, tx, true).expect("one hash serves every check");
+}
+
+/// Legacy hashes that a consensus check of `tx` computes.
+fn consensus_hashes(tx: Transaction, prevouts: Vec<TxOut>) -> u64 {
+    let flags = ScriptVerifyFlags::buried(true, true, true, true, true);
+    let job = ScriptCheckJob::try_new(prevouts, tx, flags).unwrap();
+    let before = legacy_hashes();
+    verify_job_all_inputs(&job).expect("consensus valid");
+    legacy_hashes() - before
+}
+
+/// The consensus check has no budget. A script's checks that share a hash type
+/// and scriptCode still share one hash.
+#[test]
+fn a_consensus_check_reuses_the_hash_of_an_earlier_check() {
+    // Keys 1 and 3 of a 2-of-3 sign, so each input has three checks.
+    let (tx, prevouts) = multisig_spend(2);
+    assert_eq!(consensus_hashes(tx, prevouts), 2, "one for each input");
+
+    let two_types = [
+        (0usize, EcdsaSighashType::All),
+        (2, EcdsaSighashType::AllPlusAnyoneCanPay),
+    ];
+    let (tx, prevouts) = multisig_spend_with(1, 2, &two_types, 0);
+    assert_eq!(consensus_hashes(tx, prevouts), 2);
+
+    let (tx, prevouts) = checksig_spend(1, 6, 0, |i| [1, 2, 3][i % 3]);
+    assert_eq!(consensus_hashes(tx, prevouts), 3);
+
+    // An executed OP_CODESEPARATOR shortens the scriptCode of what follows.
+    let (tx, _) = checksig_spend(1, 4, 0, |_| 1);
+    let two_checks = [0xac, 0x75, 0xac, 0x75];
+    let split = [&two_checks[..], &[0xab], &two_checks, &[0x51]].concat();
+    let prevouts = vec![txout(&ScriptBuf::from_bytes(split))];
+    assert_eq!(consensus_hashes(tx, prevouts), 2);
+
+    // Each check deletes its own signature from the script, which leaves two
+    // scriptCodes of one length.
+    let mut own_sigs = Vec::new();
+    for r in [1, 2] {
+        let mut sig = dummy_sig(1);
+        sig[4] = r;
+        push(&mut own_sigs, &sig);
+        push(&mut own_sigs, &PUBKEY);
+        own_sigs.extend_from_slice(&[0xac, 0x75]);
+    }
+    own_sigs.push(0x51);
+    let prevouts = vec![txout(&ScriptBuf::from_bytes(own_sigs))];
+    let tx = shell(vec![input(0, Vec::new())], 0);
+    assert_eq!(consensus_hashes(tx, prevouts), 2);
 }
 
 #[test]

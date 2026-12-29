@@ -343,3 +343,189 @@ fn stderr_line_is_plain_when_not_a_terminal() {
     );
     assert!(body.ends_with('\n'));
 }
+
+#[test]
+fn log_macros_skip_arguments_when_disabled() {
+    let _g = lock_log_init();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let bump = || calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    init(Level::Info);
+    capture_logs(false);
+    debug!(P2p, "{}", bump());
+    trace!(Api, "{}", bump());
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "disabled debug/trace must not evaluate arguments"
+    );
+    init_off();
+    error!("{}", bump());
+    warn!("{}", bump());
+    info!("{}", bump());
+    info_bold!("{}", bump());
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "init_off must not evaluate arguments"
+    );
+    capture_logs(true);
+    debug!(P2p, "{}", bump());
+    let logs = take_logs();
+    capture_logs(false);
+    init(Level::Info);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(logs.len(), 1);
+}
+
+#[test]
+fn repeated_info_rate_limits_across_threads() {
+    let _g = lock_log_init();
+    let path = std::env::temp_dir().join(format!(
+        "rbtc-debug-log-repeat-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&path);
+    reset_debug_log();
+    std::env::set_var("RBITCOIN_DEBUG_LOG", &path);
+    init(Level::Info);
+    reset_repeated_info();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = (0..2)
+        .map(|i| {
+            let b = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                info_repeated(
+                    RepeatedInfo::HeaderReject,
+                    format_args!("cross-thread-repeat-{i}"),
+                );
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let body = std::fs::read_to_string(&path).unwrap_or_default();
+    reset_debug_log();
+    std::env::remove_var("RBITCOIN_DEBUG_LOG");
+    let _ = std::fs::remove_file(&path);
+    let hits = body
+        .lines()
+        .filter(|l| l.contains("cross-thread-repeat-"))
+        .count();
+    assert_eq!(hits, 1, "expected 1 line across threads, got: {body}");
+}
+
+#[cfg(unix)]
+#[test]
+fn stderr_escapes_c1_control_characters() {
+    let _g = lock_log_init();
+    init(Level::Error);
+    let path = std::env::temp_dir().join(format!(
+        "rbitcoin-log-c1-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let file = std::fs::File::create(&path).unwrap();
+    use std::os::fd::AsRawFd;
+    let saved = dup(2);
+    assert!(saved >= 0);
+    assert_eq!(dup2(file.as_raw_fd(), 2), 2);
+    log_at(
+        Level::Error,
+        format_args!("c1=\u{0080}\u{009b}31mred\u{009f}"),
+    );
+    let _ = io::stderr().flush();
+    assert_eq!(dup2(saved, 2), 2);
+    // SAFETY: `saved` is the fd from `dup` above, and stderr is already restored.
+    unsafe { close(saved) };
+    let body = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    init(Level::Info);
+    assert!(!body.contains('\u{0080}'), "{body:?}");
+    assert!(!body.contains('\u{009b}'), "{body:?}");
+    assert!(!body.contains('\u{009f}'), "{body:?}");
+    assert!(
+        body.contains(r"c1=\u{0080}\u{009b}31mred\u{009f}"),
+        "{body:?}"
+    );
+}
+
+#[test]
+fn disabled_info_repeated_does_not_suppress_warn_repeated() {
+    let _g = lock_log_init();
+    let path = std::env::temp_dir().join(format!(
+        "rbtc-debug-log-warn-slot-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&path);
+    reset_debug_log();
+    std::env::set_var("RBITCOIN_DEBUG_LOG", &path);
+    capture_logs(false);
+    init(Level::Warn);
+    reset_repeated_info_slot(RepeatedInfo::P2pInboundReject);
+    info_repeated(
+        RepeatedInfo::P2pInboundReject,
+        format_args!("suppressed-info-reject"),
+    );
+    warn_repeated(
+        RepeatedInfo::P2pInboundReject,
+        format_args!("important-warn-reject"),
+    );
+    let body = std::fs::read_to_string(&path).unwrap_or_default();
+    reset_debug_log();
+    std::env::remove_var("RBITCOIN_DEBUG_LOG");
+    let _ = std::fs::remove_file(&path);
+    init(Level::Info);
+    assert!(
+        !body.contains("suppressed-info-reject"),
+        "info leaked at warn level: {body}"
+    );
+    assert!(
+        body.contains("important-warn-reject"),
+        "disabled info_repeated consumed the process-wide warn slot: {body}"
+    );
+}
+
+#[test]
+fn repeated_info_sibling_slots_do_not_suppress_each_other() {
+    let _g = lock_log_init();
+    init(Level::Info);
+    capture_logs(true);
+    let _ = take_logs();
+    reset_repeated_info();
+    info_repeated(RepeatedInfo::P2pInboundReject, format_args!("inbound-info"));
+    warn_repeated(
+        RepeatedInfo::P2pInboundCapReject,
+        format_args!("inbound-cap-warn"),
+    );
+    info_repeated(RepeatedInfo::Sv2BadFrame, format_args!("sv2-bad-frame"));
+    info_repeated(
+        RepeatedInfo::Sv2SolutionReject,
+        format_args!("sv2-solution-reject"),
+    );
+    let logs = take_logs();
+    capture_logs(false);
+    for needle in [
+        "inbound-info",
+        "inbound-cap-warn",
+        "sv2-bad-frame",
+        "sv2-solution-reject",
+    ] {
+        assert!(
+            logs.iter().any(|(_, msg)| msg == needle),
+            "missing sibling slot line {needle:?}: {logs:?}"
+        );
+    }
+}

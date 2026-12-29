@@ -1374,7 +1374,7 @@ pub fn savemempool(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value>
     let mut key = [0u8; 8];
     getrandom::fill(&mut key).expect("CSPRNG for mempool.dat key");
     let path = mp.save_core_mempool_dat(key).map_err(|e| {
-        rbitcoin_log::info!("Failed to dump mempool: {e}. Continuing anyway.");
+        rbitcoin_log::warn!("Failed to dump mempool: {e}. Continuing anyway.");
         rpc_error(ERR_MISC, "Unable to dump mempool to disk")
     })?;
     Ok(json!({ "filename": path.display().to_string() }))
@@ -1430,7 +1430,7 @@ pub fn importmempool(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Valu
         ));
     }
     let dat = rbitcoin_net::CoreMempoolDat::read(std::path::Path::new(path)).map_err(|e| {
-        rbitcoin_log::info!("Failed to import mempool file {path}: {e}. Continuing anyway.");
+        rbitcoin_log::warn!("Failed to import mempool file {path}: {e}. Continuing anyway.");
         rpc_error(
             ERR_MISC,
             "Unable to import mempool file, see debug.log for details.",

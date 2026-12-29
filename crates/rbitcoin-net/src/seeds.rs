@@ -421,6 +421,17 @@ impl std::fmt::Debug for AddrAdded {
     }
 }
 
+/// Where each of the four victim scans of a full book resumes
+/// over `order` within one batch of learned rows, such as one `addrv2`
+/// message. Rows before a scan's index are not of its kind. That holds while
+/// the batch only appends and evicts rows: a learned row changes no flags.
+/// A full book then pays one pass over `order` per batch, not one per row.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct EvictScan {
+    from: [usize; 4],
+}
+
 /// Peer book: seeds, learned addrs, and dial ranking.
 #[derive(Debug, Default, Clone)]
 pub struct AddrMan {
@@ -592,17 +603,18 @@ impl AddrMan {
             && self.reachable(OnlyNet::of(addr))
     }
 
+    /// Drop every row this process cannot dial, in one pass over `order`.
     #[doc(hidden)]
     pub fn retain_dialable(&mut self) {
-        let gone: Vec<NetAddr> = self
-            .order
-            .iter()
-            .copied()
-            .filter(|a| !self.dialable(*a))
-            .collect();
-        for addr in gone {
-            self.evict_one(addr);
-        }
+        let mut order = std::mem::take(&mut self.order);
+        order.retain(|a| {
+            let keep = self.dialable(*a);
+            if !keep {
+                self.forget_row(*a);
+            }
+            keep
+        });
+        self.order = order;
     }
 
     /// The networks with this many rows dialled within
@@ -867,6 +879,29 @@ impl AddrMan {
         now: u64,
         cap: usize,
     ) -> bool {
+        self.learn_row(
+            addr,
+            source,
+            claimed,
+            penalty,
+            now,
+            cap,
+            &mut EvictScan::default(),
+        )
+    }
+
+    /// [`Self::add_learned_addr_at`] for one row of the batch `scan` follows.
+    #[allow(clippy::too_many_arguments)] // add_learned_addr_at's args, plus the batch scan
+    fn learn_row(
+        &mut self,
+        addr: NetAddr,
+        source: NetAddr,
+        claimed: u32,
+        penalty: u32,
+        now: u64,
+        cap: usize,
+        scan: &mut EvictScan,
+    ) -> bool {
         let last_seen = claimed.saturating_sub(penalty);
         if !self.dialable(addr) {
             return false;
@@ -882,7 +917,7 @@ impl AddrMan {
             return false;
         }
         let group = netgroup_net(source, self.asmap());
-        if self.order.len() == cap && (self.at_share(group) || !self.evict_for_learn()) {
+        if self.order.len() == cap && (self.at_share(group) || !self.evict_for_learn_in(scan)) {
             return false;
         }
         self.by_addr.insert(addr, PeerFlags::empty());
@@ -933,13 +968,28 @@ impl AddrMan {
         now: u64,
         cap: usize,
     ) -> bool {
+        self.add_gossiped_addr_in(addr, source, time, now, cap, &mut EvictScan::default())
+    }
+
+    /// [`Self::add_gossiped_addr`] for one row of a message. Pass the same
+    /// `scan` for every row of that message, under one lock.
+    #[doc(hidden)]
+    pub fn add_gossiped_addr_in(
+        &mut self,
+        addr: NetAddr,
+        source: NetAddr,
+        time: u32,
+        now: u64,
+        cap: usize,
+        scan: &mut EvictScan,
+    ) -> bool {
         let claimed = learned_addr_time(time, now);
         let penalty = if same_host(addr, source) {
             0
         } else {
             GOSSIP_TIME_PENALTY_SECS
         };
-        self.add_learned_addr_at(addr, source, claimed, penalty, now, cap)
+        self.learn_row(addr, source, claimed, penalty, now, cap, scan)
     }
 
     /// `group` already taught its share of the rows.
@@ -973,9 +1023,7 @@ impl AddrMan {
             return;
         }
         self.add_with_flags_addr(addr, flags);
-        if self.by_addr.contains_key(&addr) {
-            self.merge_seen_from(other, addr);
-        }
+        self.merge_seen_from(other, addr);
         if held || !self.by_addr.contains_key(&addr) {
             return;
         }
@@ -988,6 +1036,9 @@ impl AddrMan {
     /// the normalized value for a time this book replaced (a future time
     /// reset to the backdate is lower, not newer).
     pub fn merge_seen_from(&mut self, other: &AddrMan, addr: NetAddr) {
+        if !self.by_addr.contains_key(&addr) {
+            return;
+        }
         let other_seen = other.last_seen_of(&addr);
         if other_seen == 0 {
             return;
@@ -1014,6 +1065,18 @@ impl AddrMan {
 
     #[doc(hidden)]
     pub fn evict_one(&mut self, addr: NetAddr) {
+        self.forget_row(addr);
+        self.order.retain(|a| *a != addr);
+    }
+
+    /// [`Self::evict_one`] for the row at `order[i]`.
+    fn evict_at(&mut self, i: usize) {
+        let addr = self.order.remove(i);
+        self.forget_row(addr);
+    }
+
+    /// Everything the book keeps for `addr` except its place in `order`.
+    fn forget_row(&mut self, addr: NetAddr) {
         self.by_addr.remove(&addr);
         self.seen.remove(&addr);
         self.seen_replaced.remove(&addr);
@@ -1026,7 +1089,6 @@ impl AddrMan {
                 }
             }
         }
-        self.order.retain(|a| *a != addr);
     }
 
     #[doc(hidden)]
@@ -1043,26 +1105,41 @@ impl AddrMan {
         true
     }
 
-    #[doc(hidden)]
-    pub fn evict_for_learn(&mut self) -> bool {
-        let first = |book: &Self, pred: fn(PeerFlags) -> bool| {
-            book.order.iter().copied().find(|a| pred(book.flags_of(a)))
-        };
-        // An address that has connected before outlives every untried one:
-        // one missed dial must not make it the first to go.
-        if let Some(addr) = first(self, PeerFlags::is_incompatible)
-            .or_else(|| first(self, |f| f.failed_last_connect() && !f.has_connected()))
-        {
-            self.evict_one(addr);
-            return true;
-        }
-        if self.evict_oldest_new() {
-            return true;
-        }
-        let Some(addr) = first(self, PeerFlags::failed_last_connect) else {
+    /// Evict one row to make room for a learned one, resuming each victim
+    /// scan where `scan` left it. The victim is the first row in `order` of
+    /// the first kind that has one:
+    /// 1. incompatible;
+    /// 2. failed its last dial and never connected;
+    /// 3. never connected (the oldest new row);
+    /// 4. failed its last dial.
+    ///
+    /// An address that has connected before outlives every untried one: one
+    /// missed dial must not make it the first to go.
+    fn evict_for_learn_in(&mut self, scan: &mut EvictScan) -> bool {
+        const KINDS: [fn(PeerFlags) -> bool; 4] = [
+            PeerFlags::is_incompatible,
+            |f| f.failed_last_connect() && !f.has_connected(),
+            |f| !f.has_connected(),
+            PeerFlags::failed_last_connect,
+        ];
+        let victim = KINDS.iter().zip(&mut scan.from).find_map(|(kind, from)| {
+            let found = self.order[*from..]
+                .iter()
+                .position(|a| kind(self.flags_of(a)))
+                .map(|at| *from + at);
+            // Every row before `from` is not of this kind.
+            *from = found.unwrap_or(self.order.len());
+            found
+        });
+        let Some(i) = victim else {
             return false;
         };
-        self.evict_one(addr);
+        self.evict_at(i);
+        for from in &mut scan.from {
+            if *from > i {
+                *from -= 1;
+            }
+        }
         true
     }
 
@@ -1167,6 +1244,9 @@ impl AddrMan {
     /// minutes old.
     pub fn note_disconnected_addr(&mut self, addr: NetAddr, now: u32) {
         const REFRESH_SECS: u32 = 20 * 60;
+        if !self.by_addr.contains_key(&addr) {
+            return;
+        }
         let stored = self.seen.get(&addr).copied().unwrap_or(0);
         if now.saturating_sub(stored) > REFRESH_SECS {
             self.seen.insert(addr, now);

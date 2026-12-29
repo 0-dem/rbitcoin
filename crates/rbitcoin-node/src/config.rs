@@ -592,6 +592,9 @@ pub struct NodeConfig {
     pub conf_path: Option<PathBuf>,
     /// Log level from conf (`log_level=…`), if any. CLI `--log-level` overrides.
     pub conf_log_level: Option<String>,
+    /// Comma-separated debug categories from conf (`log_categories=…`), if any.
+    /// CLI `--log-categories` overrides.
+    pub conf_log_categories: Option<String>,
     /// Optional JSONL API call log (`--api-log` / `api_log=`).
     pub api_log: Option<PathBuf>,
     /// `--asmap` path. `None` = try `{datadir}/ip_asn.dat` if present.
@@ -641,7 +644,7 @@ pub struct NodeConfig {
     pub block_min_tx_fee_btc: Option<String>,
     /// BIP152 extra compact-block prefill (default **on**; `--prefill-compact=0` disables).
     pub prefill_compact: bool,
-    /// Send BIP35 `mempool` once to each `--connect` or `--trust-peer` peer
+    /// Send BIP35 `mempool` to each `--connect` or `--trust-peer` peer
     /// that relays transactions, after tx relay turns on
     /// (`--peer-mempool-sync`, default off). The peer needs Core's
     /// `whitelist=mempool@<addr>` for this node.
@@ -754,6 +757,7 @@ impl Default for NodeConfig {
             inhibit_suspend: false,
             conf_path: None,
             conf_log_level: None,
+            conf_log_categories: None,
             api_log: None,
             asmap: None,
             uacomments: Vec::new(),
@@ -1585,6 +1589,7 @@ impl NodeConfig {
             NodeError::Config(format!("read conf {}: {source}", path.display()))
         })?;
         self.conf_path = Some(path.to_path_buf());
+        let mut rpc_off = false;
         for (lineno, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -1642,6 +1647,13 @@ impl NodeConfig {
                     )));
                 }
             }
+            if key.eq_ignore_ascii_case("rpc") {
+                rpc_off = !self.rpc.socket;
+            }
+        }
+        if rpc_off {
+            // Also closes a listener the file sets below `rpc=0`.
+            self.apply_kv("rpc", "0")?;
         }
         Ok(())
     }
@@ -2030,7 +2042,13 @@ impl NodeConfig {
                     })?
                     .into();
             }
-            "rpc" => self.rpc.socket = conf_bool("rpc", val)?,
+            "rpc" => {
+                self.rpc.socket = conf_bool("rpc", val)?;
+                if !self.rpc.socket {
+                    self.rpc.listen = None;
+                    self.rpc.listen_default = false;
+                }
+            }
             "rpc_listen" => {
                 self.rpc.socket = true;
                 self.rpc.listen_default = val.is_empty();
@@ -2265,6 +2283,14 @@ impl NodeConfig {
                     return Err(NodeError::Config("conf log_level requires a value".into()));
                 }
                 self.conf_log_level = Some(val.to_string());
+            }
+            "log_categories" => {
+                if val.is_empty() {
+                    return Err(NodeError::Config(
+                        "conf log_categories requires a value".into(),
+                    ));
+                }
+                self.conf_log_categories = Some(val.to_string());
             }
             "api_log" => {
                 if val.is_empty() {

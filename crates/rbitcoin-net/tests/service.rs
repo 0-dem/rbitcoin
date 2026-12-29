@@ -1061,6 +1061,7 @@ async fn proxied_name_connect_gets_the_socks_bound() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn listener_cap_silent_inbound_releases_the_slot() {
     use tokio::io::AsyncWriteExt;
+    let _off_pool_g = crate::tx_relay::OFF_POOL_LOG.lock().await;
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("inbound-deadline");
     let node = P2PNode::start_with_agent(
         "127.0.0.1:0".parse().unwrap(),
@@ -1219,6 +1220,8 @@ async fn marked_onion_listener_ignores_the_ordinary_source_cap() {
     use rbitcoin_net::peer::V2PlainSession;
     use rbitcoin_net::peers::MAX_INCOMPLETE_INBOUND_PER_ADDR;
     use tokio::net::TcpStream;
+
+    let _off_pool_g = crate::tx_relay::OFF_POOL_LOG.lock().await;
 
     let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("onion-inbound-limit");
     let loopback = "127.0.0.1:0".parse().unwrap();
@@ -1946,7 +1949,7 @@ async fn handshakes_refresh_only_outbound_rows() {
     );
 
     // Close the outbound peer: Core `FinalizeNode` refreshes at disconnect.
-    srv.shutdown().await;
+    assert!(cli.peers.disconnect_net(target));
     tokio::time::timeout(Duration::from_secs(10), task)
         .await
         .expect("outbound session ends")
@@ -1957,6 +1960,129 @@ async fn handshakes_refresh_only_outbound_rows() {
         now as u32,
         "the outbound row refreshes when the session ends"
     );
+
+    // Evicted/manual target absent from book leaves no orphan seen time at disconnect.
+    book.lock().unwrap().evict_one(target);
+    let later = now + 3600;
+    cli.peers.set_mock_now(later);
+    let prepared2 = prepare_outbound_session(
+        DialTarget::from_net(target),
+        None,
+        Magic::REGTEST,
+        cli.local_addr,
+        Arc::clone(&cli.hub),
+        Arc::clone(&cli.peers),
+        cli.user_agent.clone(),
+        Arc::clone(&cli.follow_live),
+        PeerConnType::Manual,
+        Dialer::Direct,
+    )
+    .await
+    .expect("manual outbound handshake");
+    let live2 = first_handshaken(cli.peers.clone(), false);
+    let task2 = tokio::spawn(run_prepared_outbound(prepared2));
+    live2.await.unwrap().expect("live manual outbound row");
+    assert!(cli.peers.disconnect_net(target));
+    tokio::time::timeout(Duration::from_secs(10), task2)
+        .await
+        .expect("manual outbound session ends")
+        .expect("manual outbound task")
+        .expect("manual outbound session result");
+    {
+        let mut g = book.lock().unwrap();
+        assert!(g.entry_of(&target).is_none());
+        assert_eq!(g.last_seen_of(&target), 0);
+        let serve_at = later + 3600;
+        g.add_addr(target);
+        assert_eq!(g.last_seen_of(&target), 0);
+        g.stamp_missing_seen_for(&[target], serve_at);
+        assert_eq!(
+            g.last_seen_of(&target),
+            (serve_at - rbitcoin_net::seeds::UNKNOWN_SEEN_AGE_SECS) as u32
+        );
+    }
+
+    // Proxy-name outbound disconnect leaves no orphan seen time.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (proxy_listener, proxy_addr) = rbitcoin_net::testutil::bind_loopback().await;
+        let srv_addr = srv.local_addr;
+        let proxy_name = rbitcoin_net::NetAddr::name("peer.example", srv_addr.port()).unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut s, _) = proxy_listener.accept().await.unwrap();
+            let mut ver_n = [0u8; 2];
+            s.read_exact(&mut ver_n).await.unwrap();
+            let mut methods = vec![0u8; ver_n[1] as usize];
+            s.read_exact(&mut methods).await.unwrap();
+            s.write_all(&[5, 0x00]).await.unwrap();
+            let mut hdr = [0u8; 4];
+            s.read_exact(&mut hdr).await.unwrap();
+            assert_eq!((hdr[0], hdr[1], hdr[3]), (5, 1, 3));
+            let mut n = [0u8; 1];
+            s.read_exact(&mut n).await.unwrap();
+            let mut name = vec![0u8; n[0] as usize];
+            s.read_exact(&mut name).await.unwrap();
+            let mut p = [0u8; 2];
+            s.read_exact(&mut p).await.unwrap();
+            assert_eq!(name, b"peer.example");
+            assert_eq!(u16::from_be_bytes(p), srv_addr.port());
+            let mut upstream = tokio::net::TcpStream::connect(srv_addr).await.unwrap();
+            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut s, &mut upstream).await;
+        });
+
+        let prepared3 = prepare_outbound_session(
+            DialTarget::from_net(proxy_name),
+            None,
+            Magic::REGTEST,
+            cli.local_addr,
+            Arc::clone(&cli.hub),
+            Arc::clone(&cli.peers),
+            cli.user_agent.clone(),
+            Arc::clone(&cli.follow_live),
+            PeerConnType::Manual,
+            Dialer::socks(proxy_addr, false),
+        )
+        .await
+        .expect("proxy-name outbound handshake");
+        let live3 = first_handshaken(cli.peers.clone(), false);
+        let task3 = tokio::spawn(run_prepared_outbound(prepared3));
+        let row3 = live3.await.unwrap().expect("live proxy-name outbound row");
+        assert_eq!(row3.net, proxy_name);
+        srv.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(10), task3)
+            .await
+            .expect("proxy-name outbound session ends")
+            .expect("proxy-name outbound task")
+            .expect("proxy-name outbound session result");
+        let _ = tokio::time::timeout(Duration::from_secs(5), proxy_task).await;
+        assert!(book.lock().unwrap().entry_of(&proxy_name).is_none());
+        assert_eq!(
+            book.lock().unwrap().last_seen_of(&proxy_name),
+            0,
+            "disconnecting a proxy-name target leaves no orphan seen time"
+        );
+    }
+
+    // Merging a seen time for an absent row leaves no orphan entry either.
+    let absent = rbitcoin_net::NetAddr::from_socket("1.99.3.4:8333".parse().unwrap());
+    let mut other = AddrMan::new();
+    assert!(other.add_learned_addr_at(absent, absent, later as u32, 0, later, 8));
+    {
+        let mut g = book.lock().unwrap();
+        assert!(g.entry_of(&absent).is_none());
+        g.merge_seen_from(&other, absent);
+        assert_eq!(g.last_seen_of(&absent), 0);
+        g.add_addr(absent);
+        assert_eq!(g.last_seen_of(&absent), 0);
+        let serve_at = later + 3600;
+        g.stamp_missing_seen_for(&[absent], serve_at);
+        assert_eq!(
+            g.last_seen_of(&absent),
+            (serve_at - rbitcoin_net::seeds::UNKNOWN_SEEN_AGE_SECS) as u32
+        );
+    }
 
     // Close the inbound peer: an inbound session never refreshes a row.
     drop(hs);
@@ -2529,4 +2655,55 @@ async fn ban_added_during_dial_blocks_session_publication() {
     );
     far_side.abort();
     gate.abort();
+}
+
+#[tokio::test]
+async fn repeated_inbound_rejects_are_rate_limited() {
+    use tokio::io::AsyncReadExt;
+
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("inbound-log-burst");
+    let node = P2PNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    node.peers
+        .note_misbehavior_addr(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
+    let _off_pool_g = crate::tx_relay::OFF_POOL_LOG.lock().await;
+    rbitcoin_net::reactor::off_pool(|| {
+        rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::P2pInboundReject);
+        rbitcoin_log::capture_logs(true);
+        let _ = rbitcoin_log::take_logs();
+    })
+    .await;
+
+    for _ in 0..6 {
+        let mut s = tokio::net::TcpStream::connect(node.local_addr)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let _ = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await;
+    }
+
+    let lines = rbitcoin_net::reactor::off_pool(|| {
+        let lines = rbitcoin_log::take_logs();
+        rbitcoin_log::capture_logs(false);
+        lines
+    })
+    .await;
+    node.shutdown().await;
+
+    let hits = lines
+        .iter()
+        .filter(|(_, l)| l.contains("p2p: reject discouraged inbound"))
+        .count();
+    assert!(
+        (1..6).contains(&hits),
+        "expected 1..6 throttled inbound reject lines, got {hits}: {lines:?}"
+    );
 }

@@ -172,7 +172,8 @@ async fn ibd_header_height_survives_resume() {
             &hub,
             0,
             header_walk::HeaderAsk::InWindow,
-            &headers
+            &headers,
+            &header_walk::BatchHashes::of(&headers)
         ));
         assert!(!hub.knows_header(&parent.block_hash()));
         assert_rpc_headers(&hub, 1, 6);
@@ -217,7 +218,8 @@ async fn ibd_header_height_survives_resume() {
             &hub,
             0,
             header_walk::HeaderAsk::InWindow,
-            &[next]
+            &[next],
+            &header_walk::BatchHashes::of(&[next])
         ));
         assert_rpc_headers(&hub, 1, 7);
         let unstored_interior = headers[0];

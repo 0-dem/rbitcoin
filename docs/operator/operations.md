@@ -91,6 +91,7 @@ Clean smoke:
 | `--mempool-size-mb N` | `mempool_size_mb=` | **300** → 300e6 WU (`N × 1_000_000` weight, not MiB) |
 | `--conf FILE` | | none |
 | `--log-level LEVEL` | `log_level=` | `info` |
+| `--log-categories LIST` | `log_categories=` | per `--log-level` — comma-separated debug categories (`all`, `none`, or names); overrides level defaults, CLI overrides conf |
 | `--api-log PATH` | `api_log=` | off — JSONL of Electrum / Esplora / RPC calls |
 | `--asmap PATH` | `asmap=` | unset — try `{datadir}/ip_asn.dat` if present; else prefix groups |
 | `--no-seeds` | `no_seeds=` | seeds on |
@@ -121,7 +122,7 @@ Clean smoke:
 | `--wallet-trusted-proxy ADDR` | `wallet_trusted_proxy=` | repeatable. IP address of a reverse proxy exempt from both wallet listeners' per-source cap (Electrum and Esplora). Loopback is already exempt. |
 | `--esplora-min-drain-rate BYTES` | `esplora_min_drain_rate=` | **16384** — minimum average rate an Esplora response write must sustain, in bytes per second (>= 1). A write may stall for the request timeout. Its total stalled time must stay under that timeout plus bytes-written/rate, so a client that accepts a little before each no-progress deadline is still closed. Lower it for slow clients on large histories. Raise it on a busy public listener. |
 | `--esplora-block-template` | `esplora_block_template=` | **off** — `GET /block-template` is 404; on = GBT JSON (same as RPC template mode) |
-| `--rpc` | `rpc=` | **off** — unix JSON-RPC `{datadir}/rpc.sock` (mode 0600) |
+| `--rpc` | `rpc=` | **off** — unix JSON-RPC `{datadir}/rpc.sock` (mode 0600). `rpc=0` also turns off an `rpc_listen=` or `rpc_socket=` in the same file |
 | `--rpc-listen [ADDR]` | `rpc_listen=` | disabled — implies `--rpc`; omit ADDR → `127.0.0.1` and Core-matching RPC port |
 | `--rest` | `rest=` | **off** — unauthenticated `/rest/` on the RPC listener. Own queue. Needs `--rpc` or `--rpc-listen` |
 | `--rpc-token-file PATH` | `rpc_token_file=` | `{datadir}/rpc.token` (CSPRNG hex; TCP Bearer). Created mode 0600. An existing file must stay owner-only on Unix. Delete a wider file and start again. A new token is minted only when the file is gone or zero-length. chmod 0600 keeps a secret that may already have been readable. Windows has no mode bits |
@@ -134,7 +135,7 @@ Clean smoke:
 | `--mempool-expiry HOURS` | `mempool_expiry=` | unset — hub default; min 1 |
 | `--blocks-only` | `blocks_only=` | off |
 | `--prefill-compact[=0\|1]` | `prefill_compact=` | **on** — extra BIP152 compact prefills (10 KiB cap); `=0` disables |
-| `--peer-mempool-sync[=0\|1]` | `peer_mempool_sync=` | off. On: once tx relay is on, send BIP35 `mempool` once to each `--connect` or `--trust-peer` peer that relays transactions, and once more when tx relay returns after a pause (addrman, `addnode`-only, block-relay-only, feeler and inbound peers are never asked), so the node learns the peer's mempool after a restart. The peer must grant this node the `mempool` permission, or it disconnects (with only `noban` it stays connected and does not answer): `whitelist=mempool@<this node's address>` on Core, `--net-permission mempool@<this node's address>` on rbitcoin. NixOS `services.rbitcoin.mempool.peerMempoolSync` |
+| `--peer-mempool-sync[=0\|1]` | `peer_mempool_sync=` | off. On: once tx relay is on, send BIP35 `mempool` to each `--connect` or `--trust-peer` peer that relays transactions, and five times more, 1, 2, 4, 8 and 16 minutes after the request before or once its reply is worked off, for a peer that is still loading its own saved mempool, and anew when tx relay returns after a pause (addrman, `addnode`-only, block-relay-only, feeler and inbound peers are never asked), so the node learns the peer's mempool after a restart. The peer must grant this node the `mempool` permission, or it disconnects (with only `noban` it stays connected and does not answer): `whitelist=mempool@<this node's address>` on Core, `--net-permission mempool@<this node's address>` on rbitcoin. NixOS `services.rbitcoin.mempool.peerMempoolSync` |
 | `--peer-mempool-max-mb N` | `peer_mempool_max_mb=` | **300** (Core's `-maxmempool` default). Set it to the peer's `-maxmempool`. A session keeps at most N × 1,000,000 / 584 reply entries waiting for the tx request tracker (584 bytes is the least a 64-bit Core counts per mempool transaction), 33 bytes each: 513,698 entries and 16,952,034 bytes at 300. Must be at least 1. NixOS `services.rbitcoin.mempool.peerMempoolMaxMb` (null omits the flag) |
 | `--persist-mempool[=0\|1]` | `persist_mempool=` | on |
 | `--trusted` | `trusted=` | off — inbound is not evicted/banned |
@@ -554,6 +555,9 @@ own indexes.
 A hot-store sidecar `seqsigwit.reloc` records the split. Opening without
 `--datadir-cold` then refuses. Do not leave a cold file in both places.
 
+A first start refuses a `{datadir}/store` that holds files of something else,
+names the first one, and changes none of them.
+
 One cold directory belongs to one datadir. `{datadir-cold}/store/cold.owner`
 records which, and a node started with another datadir's cold directory, or
 with an empty mount point, refuses to start and changes no file in
@@ -605,12 +609,15 @@ Operational logs go to **stderr** with UTC timestamps:
 | Control | Values |
 |---------|--------|
 | `--log-level LEVEL` | `error` `warn` `info` `debug` `trace` `off` |
+| `--log-categories LIST` | comma-separated categories, `all`, or `none` (conf `log_categories=`) |
 | `RBITCOIN_LOG` / `RUST_LOG` | advanced fallback if CLI omits `--log-level` |
 
-Default: **info**. CLI wins over env.
+Default: **info**. CLI wins over conf and env.
 
 DEBUG and TRACE lines belong to a category (`mempool`, `p2p`, `ibd`, …). At
-`debug` or `trace` every category starts on. Below that every one starts off.
+`trace` every category starts on; at `debug` every category except `api` starts
+on; below that every one starts off. `--log-categories` replaces that initial
+set (for example `--log-level info --log-categories ibd,p2p`).
 Turn one on for a while without a restart, then put it back:
 
 ```bash
@@ -618,8 +625,9 @@ rbitcoin-cli logging '["mempool"]'
 rbitcoin-cli logging '[]' '["mempool"]'
 ```
 
-A TRACE line also needs `--log-level trace`. The change does not survive a
-restart. Names and rules: [`docs/rpc.md`](../rpc.md) (`logging`).
+A TRACE line also needs `--log-level trace`, except `api`, which emits as soon
+as it is included. The change does not survive a restart. Names and rules:
+[`docs/rpc.md`](../rpc.md) (`logging`).
 
 ### Tip-follow (every block)
 

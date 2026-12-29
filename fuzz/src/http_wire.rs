@@ -79,7 +79,7 @@ pub fn exchange(input: &[u8], cuts: &[u8]) -> Exchange {
             });
             let (server, client) = tokio::io::duplex(PIPE);
             let (mut rx, mut tx) = tokio::io::split(client);
-            let served = serve_http1_connection(server, app, IDLE, IDLE, 1, None);
+            let served = serve_http1_connection(server, app, IDLE, IDLE, 1, None, None);
             let write = async {
                 for segment in segments(input, cuts) {
                     if tx.write_all(segment).await.is_err() {
