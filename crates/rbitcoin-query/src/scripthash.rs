@@ -3034,6 +3034,44 @@ impl Query {
     /// `view` only once that view is at or above the watermark. Blocks the
     /// watermark has not applied yet are folded on top. An older pin
     /// recomputes from the rows that view confirms.
+    /// Live outputs from the header when `view` is at or above the watermark.
+    /// `None` when the shortcut must not run. The replay path recomputes.
+    #[doc(hidden)]
+    pub fn covered_history_utxo_count(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Option<u32>, QueryError> {
+        if self.history_stats_of(scripthash)?.is_none() || !self.history_indexed_covers(view) {
+            return Ok(None);
+        }
+        let stats = self.history_totals_in(scripthash, view)?;
+        Ok(Some(
+            stats.funded_txo_count.saturating_sub(stats.spent_txo_count),
+        ))
+    }
+
+    /// Esplora `/utxo` refusal from covered `U`, before the pack and the pool.
+    /// `None` when this request should be served. Electrum does not call this.
+    #[doc(hidden)]
+    pub fn utxo_serve_refusal(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Option<String>, QueryError> {
+        let limit = self.utxos_limit();
+        if limit == 0 {
+            return Ok(None);
+        }
+        let Some(live) = self.covered_history_utxo_count(scripthash, view)? else {
+            return Ok(None);
+        };
+        if live > limit {
+            return Ok(Some(crate::utxos_limit_message(limit)));
+        }
+        Ok(None)
+    }
+
     fn history_indexed_covers(&self, view: &ChainView) -> bool {
         self.sh_indexed_through_height()
             .is_some_and(|through| view.height.0 >= through)
@@ -3803,6 +3841,16 @@ impl Query {
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
+        self.note_utxo_reseed(scripthash)?;
+        if let Some(live) = self.covered_history_utxo_count(scripthash, view)? {
+            if live == 0 {
+                return Ok(Vec::new());
+            }
+            let cap = self.max_sh_creates();
+            if cap > 0 && live > cap {
+                return Err(StoreError::ShCreatesCap { creates: live, cap });
+            }
+        }
         let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
         let items = self.history_confirmed_items(scripthash, view)?;
         let mut out = Vec::new();

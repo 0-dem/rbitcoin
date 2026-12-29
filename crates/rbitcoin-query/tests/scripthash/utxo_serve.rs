@@ -1,0 +1,190 @@
+//! A ver=3 key inside the enter band is re-seeded off the appender.
+//! Esplora `/utxo` stops at `--utxos-limit`. Electrum `listunspent` of that
+//! key stops at `--max-sh-creates`.
+
+use rbitcoin_primitives::{Fk, Height};
+use rbitcoin_query::testutil::FixtureChain;
+use rbitcoin_query::TxApply;
+use rbitcoin_store::scripthash_pages::ShHistoryStats;
+use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+use rbitcoin_store::{script_hash, HeaderRecord, InputRecord, OutputRecord, TxRecord};
+
+fn coinbase(
+    h: u32,
+    prev: Fk,
+    parent_hash: Option<[u8; 32]>,
+    script: Vec<u8>,
+    n_out: u32,
+) -> (HeaderRecord, TxApply) {
+    let version = 1;
+    let timestamp = h + 1;
+    let bits = 0x207fffff;
+    let nonce = h;
+    let mut merkle = [0u8; 32];
+    merkle[0..4].copy_from_slice(&h.to_le_bytes());
+    merkle[4] = 0xab;
+    let hash = match parent_hash {
+        None => merkle,
+        Some(ph) => {
+            rbitcoin_store::block_header_hash(version, &ph, &merkle, timestamp, bits, nonce)
+        }
+    };
+    let header = HeaderRecord {
+        prev_fk: prev,
+        version,
+        timestamp,
+        bits,
+        nonce,
+        merkle_root: merkle,
+        hash,
+        size: 0,
+        weight: 0,
+    };
+    let mut txid = [0u8; 32];
+    txid[0..4].copy_from_slice(&h.to_le_bytes());
+    txid[31] = 0xcb;
+    let outputs = (0..n_out)
+        .map(|_| OutputRecord::unspent(1, script.clone()))
+        .collect();
+    let ta = TxApply {
+        tx: TxRecord {
+            txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: n_out,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![h as u8],
+            witness: vec![],
+        }],
+        outputs,
+    };
+    (header, ta)
+}
+
+fn connect_heights(q: &rbitcoin_query::Query, n: u32, pay: impl Fn(u32) -> (Vec<u8>, u32)) {
+    let mut prev = Fk::NULL;
+    let mut parent = None;
+    for h in 0..n {
+        let (script, n_out) = pay(h);
+        let (header, ta) = coinbase(h, prev, parent, script, n_out);
+        parent = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+    q.apply_sh_pending().unwrap();
+}
+
+fn install_padded(q: &rbitcoin_query::Query, sh: &[u8; 32], live: &[Fk], funded: u32) {
+    let mut rows = live.to_vec();
+    rows.sort_by_key(|fk| fk.0);
+    let mut next = rows
+        .last()
+        .map(|fk| fk.0)
+        .unwrap_or(0)
+        .saturating_add(1_000_000);
+    while rows.len() < SH_MEGAKEY_MIN_FKS as usize {
+        rows.push(Fk(next));
+        next += 1;
+    }
+    let stats = ShHistoryStats {
+        tx_count: rows.len() as u32,
+        funded_txo_count: funded,
+        funded_txo_sum: i64::from(funded),
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    q.store
+        .scripthash
+        .install_history(sh, &rows, live.len() as u32, &stats)
+        .unwrap();
+}
+
+fn fk_of(q: &rbitcoin_query::Query, h: u32) -> Fk {
+    let mut txid = [0u8; 32];
+    txid[0..4].copy_from_slice(&h.to_le_bytes());
+    txid[31] = 0xcb;
+    q.store.get_fk_by_txid_tip(&txid).unwrap().expect("txid")
+}
+
+#[test]
+fn reseed_stamps_off_the_appender_after_the_query_returns() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-reseed");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x51];
+    let other = vec![0x52];
+    let sh = script_hash(&script);
+    connect_heights(&q, 8, |h| {
+        if h <= 1 {
+            (script.clone(), 1)
+        } else {
+            (other.clone(), 1)
+        }
+    });
+    assert_eq!(q.sh_indexed_through_height(), Some(7));
+    let live = [fk_of(&q, 0), fk_of(&q, 1)];
+    install_padded(&q, &sh, &live, 2);
+    assert_eq!(
+        q.store.scripthash.utxo_ckpt_height(&sh).unwrap(),
+        u32::MAX,
+        "install leaves the pack NONE"
+    );
+    let got = q.scripthash_listunspent(&sh).unwrap();
+    assert_eq!(got.len(), 2, "the query answers before the worker");
+    assert_eq!(
+        q.store.scripthash.utxo_ckpt_height(&sh).unwrap(),
+        u32::MAX,
+        "listunspent does not walk the re-seed"
+    );
+    assert!(q.utxo_reseed_queued(&sh), "the touch queued a re-seed");
+    assert!(q.run_utxo_ckpt_once().unwrap(), "one worker step");
+    let pack = q.store.scripthash.read_utxo_checkpoint(&sh).unwrap();
+    let mut want = vec![live[0].0, live[1].0];
+    want.sort_unstable();
+    let mut got_fks: Vec<u64> = pack.fks.iter().map(|fk| fk.0).collect();
+    got_fks.sort_unstable();
+    assert_eq!(got_fks, want);
+    assert_eq!(q.store.scripthash.utxo_ckpt_height(&sh).unwrap(), 1);
+    assert!(!q.run_utxo_ckpt_once().unwrap(), "the queue is empty");
+}
+
+#[test]
+fn esplora_utxo_limit_is_not_the_electrum_create_cap() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-limit");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x53];
+    let sh = script_hash(&script);
+    connect_heights(&q, 1, |_| (script.clone(), 600));
+    assert_eq!(q.sh_indexed_through_height(), Some(0));
+    let live = fk_of(&q, 0);
+    install_padded(&q, &sh, &[live], 600);
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    assert_eq!(q.utxos_limit(), 500);
+    let refusal = q.utxo_serve_refusal(&sh, &view).unwrap().expect("http 400");
+    assert!(
+        refusal.contains("Too many unspent transaction outputs (>500)"),
+        "{refusal}"
+    );
+    let coins = q.scripthash_listunspent(&sh).unwrap();
+    assert_eq!(
+        coins.len(),
+        600,
+        "Electrum listunspent of 600 UTXOs stays under --max-sh-creates"
+    );
+    q.set_max_sh_creates(100);
+    let err = q.scripthash_listunspent(&sh).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            rbitcoin_store::StoreError::ShCreatesCap { cap: 100, .. }
+        ),
+        "the Electrum cap is --max-sh-creates: {err}"
+    );
+    q.set_utxos_limit(0);
+    assert!(q.utxo_serve_refusal(&sh, &view).unwrap().is_none());
+}

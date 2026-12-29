@@ -51,6 +51,8 @@ pub mod stamp;
 #[doc(hidden)]
 pub mod testutil;
 #[doc(hidden)]
+pub mod utxo_ckpt;
+#[doc(hidden)]
 pub mod wave_prevout;
 #[doc(hidden)]
 pub mod write_create_loc;
@@ -248,6 +250,23 @@ pub use sh_degraded::{
 
 /// Default unpaged scripthash join cap. `0` stays unlimited.
 pub const DEFAULT_MAX_SH_CREATES: u32 = 10_000;
+/// Esplora `/utxo` HTTP 400 line. `0` returns the set. Electrum `listunspent`
+/// does not use this.
+pub const DEFAULT_UTXOS_LIMIT: u32 = 500;
+
+/// Body of an Esplora `/utxo` 400 when the set is past `--utxos-limit`.
+pub fn utxos_limit_message(limit: u32) -> String {
+    format!("Too many unspent transaction outputs (>{limit}). Contact support to raise limits.")
+}
+
+/// `Some` when a materialized `/utxo` list is past `limit`. `limit == 0` never refuses.
+pub fn utxos_over_limit_message(limit: u32, n: usize) -> Option<String> {
+    if limit == 0 || n <= usize::try_from(limit).unwrap_or(usize::MAX) {
+        None
+    } else {
+        Some(utxos_limit_message(limit))
+    }
+}
 
 /// Default create count above which an unpaged scripthash join waits for
 /// every other such join. It matters once `--max-sh-creates` is raised past
@@ -769,6 +788,10 @@ pub struct Query {
     pub genesis_coinbase_fk: std::sync::OnceLock<Fk>,
     /// 0 = unlimited. Electrum + Esplora SH joins refuse above this create count.
     pub max_sh_creates: AtomicU32,
+    /// Esplora `/utxo` serve cap. `0` returns the set. Not the Electrum cap.
+    pub utxos_limit: AtomicU32,
+    /// Re-seed and compaction jobs. Connect and queries only enqueue.
+    pub utxo_ckpt: utxo_ckpt::UtxoCkptQueue,
     /// 0 = off. SH joins, paged history reads, and streaming history walks
     /// whose creates or accumulated decoded outputs pass this hold
     /// [`Self::heavy_sh_join`] for the rest of the read.
@@ -1282,6 +1305,8 @@ impl Query {
             genesis_coinbase_txid: std::sync::OnceLock::new(),
             genesis_coinbase_fk: std::sync::OnceLock::new(),
             max_sh_creates: AtomicU32::new(DEFAULT_MAX_SH_CREATES),
+            utxos_limit: AtomicU32::new(DEFAULT_UTXOS_LIMIT),
+            utxo_ckpt: utxo_ckpt::UtxoCkptQueue::default(),
             heavy_sh_creates: AtomicU32::new(DEFAULT_HEAVY_SH_CREATES),
             api_read_budget: std::sync::Mutex::new(ApiReadBudget::new(
                 tokio::sync::Semaphore::MAX_PERMITS,
@@ -3652,6 +3677,14 @@ impl Query {
 
     pub fn max_sh_creates(&self) -> u32 {
         self.max_sh_creates.load(AtomicOrdering::Relaxed)
+    }
+
+    pub fn set_utxos_limit(&self, n: u32) {
+        self.utxos_limit.store(n, AtomicOrdering::Relaxed);
+    }
+
+    pub fn utxos_limit(&self) -> u32 {
+        self.utxos_limit.load(AtomicOrdering::Relaxed)
     }
 
     pub fn set_heavy_sh_creates(&self, n: u32) {

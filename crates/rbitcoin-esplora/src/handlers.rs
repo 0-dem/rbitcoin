@@ -1791,20 +1791,32 @@ pub fn utxo_response(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
+    let limit = st.query.utxos_limit();
     let read = joined(st, ChainViewKind::ScriptHash, asof, |read| {
         if read.pin(ChainViewKind::ScriptHash)?.is_none() {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), None, None));
+        }
+        if let Some(view) = read.view() {
+            if let Some(msg) = st.query.utxo_serve_refusal(sh, &view)? {
+                return Ok((Vec::new(), read.view(), Some(msg)));
+            }
         }
         st.with_sh_join(client, sh, |slot| {
             rbitcoin_electrum::scripthash_utxos(read, sh, slot)
         })
-        .map(|list| (list, read.view()))
+        .map(|list| {
+            let over = rbitcoin_query::utxos_over_limit_message(limit, list.len());
+            (list, read.view(), over)
+        })
     });
-    let (list, view) = match read {
+    let (list, view, refusal) = match read {
         Ok(Ok(x)) => x,
         Ok(Err(e)) => return store_err(e),
         Err(refused) => return refused,
     };
+    if let Some(msg) = refusal {
+        return (StatusCode::BAD_REQUEST, msg).into_response();
+    }
     maybe_attach_view(
         match utxo_list_body(&st.query, list) {
             Ok(body) => crate::server::json_body_reply(body),

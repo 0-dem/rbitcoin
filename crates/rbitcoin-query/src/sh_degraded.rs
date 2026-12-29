@@ -599,6 +599,13 @@ impl Query {
     }
 
     fn wipe_sh_for_rebuild(&self) -> Result<(), QueryError> {
+        let paused = self.utxo_ckpt.enter_rebuild();
+        let wiped = self.wipe_sh_tables();
+        self.utxo_ckpt.leave_rebuild(paused);
+        wiped
+    }
+
+    fn wipe_sh_tables(&self) -> Result<(), QueryError> {
         self.sh_run.prepare_force_full_rebuild(&self.store)?;
         self.store.scripthash.clear_dirty_after_wipe()?;
         rbitcoin_store::clear_unsorted_shard_dir(&rbitcoin_store::unsorted_shard_dir(

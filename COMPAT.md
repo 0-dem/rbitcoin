@@ -114,6 +114,13 @@ electrs-shaped explorers can verify and sync.
 joins with more than N creates (transactions paying the script), more than N outputs paying
 the script, or one transaction paying the script with more than N outputs in total. Esplora answers HTTP **503**. Electrum answers the JSON-RPC error
 `scripthash join exceeds --max-sh-creates`. Stats stay full when under the cap.
+Electrum `blockchain.scripthash.listunspent` of a promoted key uses this same cap against
+the live output count when the history watermark covers the view.
+
+`--utxos-limit N` (default **500**; **0** = return the set) is only the Esplora `GET /utxo`
+line. Over N the body is HTTP **400** `Too many unspent transaction outputs (>N). Contact
+support to raise limits.` It does not refuse Electrum `listunspent`, and it does not decide
+whether a key keeps a UTXO pack (`--utxo-track-max`, default **1024**).
 
 `--heavy-sh-creates N` (default **10000**; **0** = off) runs SH joins, paged
 history reads, and streaming history walks whose creates or accumulated decoded

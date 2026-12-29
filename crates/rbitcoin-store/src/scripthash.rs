@@ -32,8 +32,8 @@ use crate::scripthash_pages::{
     sh_page_put_checkpoint, sh_page_set_extent_creates, sh_page_set_next, sh_page_try_append,
     ShHistoryStats, ShStatDelta, SH_FLAG_BIT, SH_HISTORY_APPEND_NEEDS_DELTA,
     SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_HISTORY_HEADER_LEN, SH_PAGE_HISTORY_VER,
-    SH_PAGE_OFF_UTXO_CKPT_LEN, SH_PAGE_OFF_UTXO_PACK8, SH_PAGE_OFF_VER, SH_PAGE_SIZE,
-    SH_PAGE_STREAM_MAX,
+    SH_PAGE_OFF_UTXO_CKPT_HEIGHT, SH_PAGE_OFF_UTXO_CKPT_LEN, SH_PAGE_OFF_UTXO_PACK8,
+    SH_PAGE_OFF_VER, SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
 };
 use crate::scripthash_slabs::{
     decode_fk_delta_stream_into, decode_slab_payload_into, encode_fk_delta_stream_into,
@@ -824,6 +824,9 @@ pub const SH_UTXO_SIDE_USED: u16 = 2;
 pub const SH_UTXO_SLAB_RETURN: usize = 128;
 /// Default `--utxo-track-max`. `0` omits the absolute enter and drop lines.
 pub const SH_UTXO_TRACK_MAX_DEFAULT: u32 = 1024;
+/// Blocks a checkpoint stays behind the tip. A disconnect inside this window
+/// keeps the pack.
+pub const SH_UTXO_REORG_LAG: u32 = 6;
 
 /// Whether this key should hold a utxo pack.
 ///
@@ -4436,12 +4439,6 @@ impl ScriptHashTable {
         Ok(UtxoSideFile { file, alloc })
     }
 
-    /// Pack `fks` into the body or the side file and stamp the last history page.
-    ///
-    /// 256 fks stay a body slab. 257 spills. A side-file pack stays there until
-    /// the set is [`SH_UTXO_SLAB_RETURN`] or smaller. The previous slab is left
-    /// in place: a later epoch frees it.
-    #[doc(hidden)]
     /// Drop a pack that has left the track band. A `NONE` key stays `NONE`;
     /// re-seed is a later walk. Returns whether this call stamped `NONE`.
     #[doc(hidden)]
@@ -4454,12 +4451,12 @@ impl ScriptHashTable {
         let mut buf = [0u8; SH_PAGE_SIZE];
         body.read_at(last_page, &mut buf)?;
         let page = sh_page_as_array(&buf)?;
-        let pack_word = u64::from_le_bytes(
-            page[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_OFF_UTXO_PACK8 + 8]
+        let height = u32::from_le_bytes(
+            page[SH_PAGE_OFF_UTXO_CKPT_HEIGHT..SH_PAGE_OFF_UTXO_CKPT_HEIGHT + 4]
                 .try_into()
                 .unwrap(),
         );
-        if pack_word == 0 {
+        if height == u32::MAX {
             return Ok(false);
         }
         let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
@@ -4470,6 +4467,46 @@ impl ScriptHashTable {
         Ok(true)
     }
 
+    /// `u32::MAX` when the key has no checkpoint.
+    #[doc(hidden)]
+    pub fn utxo_ckpt_height(&self, key: &[u8; 32]) -> Result<u32, StoreError> {
+        let (last_page, home, _) = self.utxo_checkpoint_home(key)?;
+        let body = self.body_for(key, KeyHome::from(home));
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        body.read_at(last_page, &mut buf)?;
+        let page = sh_page_as_array(&buf)?;
+        Ok(u32::from_le_bytes(
+            page[SH_PAGE_OFF_UTXO_CKPT_HEIGHT..SH_PAGE_OFF_UTXO_CKPT_HEIGHT + 4]
+                .try_into()
+                .unwrap(),
+        ))
+    }
+
+    /// `NONE` and inside the enter band. The caller queues a re-seed.
+    /// This does not walk Class A.
+    #[doc(hidden)]
+    pub fn utxo_reseed_ready(&self, key: &[u8; 32], track_max: u32) -> Result<bool, StoreError> {
+        let Some(stats) = self.history_stats(key)? else {
+            return Ok(false);
+        };
+        if self.utxo_ckpt_height(key)? != u32::MAX {
+            return Ok(false);
+        }
+        let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
+        Ok(utxo_track_keeps_pack(
+            false,
+            live,
+            stats.tx_count,
+            track_max,
+        ))
+    }
+
+    /// Pack `fks` into the body or the side file and stamp the last history page.
+    ///
+    /// 256 fks stay a body slab. 257 spills. A side-file pack stays there until
+    /// the set is [`SH_UTXO_SLAB_RETURN`] or smaller. The previous slab is left
+    /// in place: a later epoch frees it.
+    #[doc(hidden)]
     pub fn replace_utxo_checkpoint(
         &self,
         key: &[u8; 32],

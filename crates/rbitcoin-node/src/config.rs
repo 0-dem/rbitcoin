@@ -522,6 +522,9 @@ pub struct NodeConfig {
     pub sptweaks_dust: u64,
     /// 0 = unlimited. Electrum + Esplora refuse SH joins above this create count.
     pub max_sh_creates: u32,
+    /// Esplora `/utxo` HTTP 400 line. `0` returns the set. Electrum
+    /// `listunspent` stays on [`Self::max_sh_creates`].
+    pub utxos_limit: u32,
     /// 0 = off. Unpaged SH joins above this create count run one at a time
     /// across the node.
     pub heavy_sh_creates: u32,
@@ -734,6 +737,7 @@ impl Default for NodeConfig {
             sptweaks: false,
             sptweaks_dust: rbitcoin_electrum::DEFAULT_TWEAKS_MIN_DUST,
             max_sh_creates: rbitcoin_query::DEFAULT_MAX_SH_CREATES,
+            utxos_limit: rbitcoin_query::DEFAULT_UTXOS_LIMIT,
             heavy_sh_creates: rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
             electrum_max_subs: rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
             electrum_max_sp_subs: rbitcoin_electrum::DEFAULT_MAX_SP_SUBS,
@@ -1866,6 +1870,11 @@ impl NodeConfig {
                 self.max_sh_creates = val
                     .parse()
                     .map_err(|e| NodeError::Config(format!("conf max_sh_creates: {e}")))?;
+            }
+            "utxos_limit" => {
+                self.utxos_limit = val
+                    .parse()
+                    .map_err(|e| NodeError::Config(format!("conf utxos_limit: {e}")))?;
             }
             "heavy_sh_creates" => {
                 self.heavy_sh_creates = val
