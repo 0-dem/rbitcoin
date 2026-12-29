@@ -2272,8 +2272,9 @@ fn default_page_json(
 }
 
 /// The script's confirmed page of `filter` after the `pooled` rows, rendered
-/// on the view `read` pins. Only a page the client gave a `limit` can be too
-/// large.
+/// on the view `read` pins. Without the client's `limit` the page is
+/// `filter.limit` rows in all, `pooled` included. Only a page the client gave
+/// a `limit` can be too large.
 fn history_page(
     st: &AppState,
     read: &JoinedRead<'_>,
@@ -2283,6 +2284,20 @@ fn history_page(
     pooled: &[([u8; 32], i64)],
     client: Option<&str>,
 ) -> Result<HistoryPage, rbitcoin_query::QueryError> {
+    // Rendered on the pinned view, so a row that a block confirmed since the
+    // pool was read is only on the chain page.
+    let view = read.pin(ChainViewKind::ScriptHash)?;
+    let mut out = mempool_rows_json(st, read, pooled)?;
+    let rest = match (limit, filter.limit) {
+        (None, Some(page)) => page.saturating_sub(out.len()),
+        _ => usize::MAX,
+    };
+    if rest == 0 {
+        // The mempool rows fill the page, so no chain is read.
+        return Ok(HistoryPage::Rows(out, view));
+    }
+    // Read by the whole page's length: that decides the create cap, and the
+    // mempool must not.
     let page = sh_confirmed(
         st,
         read,
@@ -2292,13 +2307,11 @@ fn history_page(
         |q, slot, view| q.scripthash_history_filtered_slot_in(sh, filter, slot, view),
         cursor_page(filter.after_txid),
     )?;
-    let Some(items) = rows_or_cursor_missing(page) else {
+    let Some(mut items) = rows_or_cursor_missing(page) else {
         return Ok(HistoryPage::CursorMissing);
     };
-    // Rendered on the pinned view, so a row that a block confirmed since the
-    // pool was read is only on the chain page.
-    let mut out = mempool_rows_json(st, read, pooled)?;
-    let Some(view) = read.view() else {
+    items.truncate(rest);
+    let Some(view) = view else {
         return Ok(HistoryPage::Rows(out, None));
     };
     let chain = match limit {
@@ -2364,17 +2377,7 @@ pub fn combined_txs(
             MempoolPage::Absent => (Vec::new(), after),
         };
         let mut filter = spec.filter(chain_after);
-        if spec.limit.is_none() {
-            let rest = TXS_PAGE.saturating_sub(pooled.len());
-            if rest == 0 {
-                // The mempool rows fill the page, so no chain is read.
-                return Ok(HistoryPage::Rows(
-                    mempool_rows_json(st, read, &pooled)?,
-                    None,
-                ));
-            }
-            filter.limit = Some(rest);
-        }
+        filter.limit = Some(spec.limit.unwrap_or(TXS_PAGE));
         history_page(st, read, sh, &filter, spec.limit, &pooled, client)
     });
     history_reply(read)
@@ -2572,7 +2575,8 @@ enum BulkPage<T> {
 
 /// A row of a merged multi-script page: its order key and how a second
 /// script's row of the same tx folds into it.
-trait BulkRow {
+#[doc(hidden)]
+pub trait BulkRow {
     /// Height, then position in the block.
     fn key(&self) -> (i64, u64);
     fn txid(&self) -> [u8; 32];
@@ -2609,6 +2613,65 @@ impl BulkRow for ScriptHashTxSummary {
     }
 }
 
+/// The newest `limit` rows of the script pages added so far, one per tx. The
+/// rows held between two pages are bounded by `limit`, not by the number of
+/// scripts.
+#[doc(hidden)]
+pub struct NewestRows<T> {
+    limit: usize,
+    /// Position in `rows` by txid.
+    at: HashMap<[u8; 32], usize>,
+    rows: Vec<T>,
+}
+
+impl<T: BulkRow> NewestRows<T> {
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            at: HashMap::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// Fold one script's page in. A tx cut here stays out: a later script's
+    /// row of it has the same key, and the oldest row kept only gets newer.
+    pub fn add_page(&mut self, items: Vec<T>) {
+        for item in items {
+            match self.at.entry(item.txid()) {
+                std::collections::hash_map::Entry::Occupied(at) => {
+                    self.rows[*at.get()].merge(&item);
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(self.rows.len());
+                    self.rows.push(item);
+                }
+            }
+        }
+        if self.rows.len() > self.limit {
+            self.sort();
+            self.rows.truncate(self.limit);
+            self.at = (0..).zip(&self.rows).map(|(i, r)| (r.txid(), i)).collect();
+        }
+    }
+
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn sort(&mut self) {
+        self.rows.sort_by_key(|row| std::cmp::Reverse(row.key()));
+    }
+
+    /// The rows, newest first.
+    #[must_use]
+    pub fn finish(mut self) -> Vec<T> {
+        self.sort();
+        self.rows
+    }
+}
+
 fn collect_bulk_pages<T: BulkRow>(
     query: &Query,
     scripts: &[[u8; 32]],
@@ -2626,8 +2689,7 @@ fn collect_bulk_pages<T: BulkRow>(
     >,
 ) -> Result<BulkPage<Vec<T>>, rbitcoin_query::QueryError> {
     let mut saw_cursor = filter.after_txid.is_none();
-    let mut seen: HashMap<[u8; 32], usize> = HashMap::new();
-    let mut rows: Vec<T> = Vec::new();
+    let mut rows = NewestRows::new(filter.limit.unwrap_or(25));
     for sh in scripts {
         let mut slot = bag.remove(sh);
         let page = query_script(query, sh, &mut slot, view);
@@ -2639,15 +2701,7 @@ fn collect_bulk_pages<T: BulkRow>(
         else {
             return Ok(BulkPage::CursorMissing);
         };
-        for item in items {
-            match seen.entry(item.txid()) {
-                std::collections::hash_map::Entry::Occupied(at) => rows[*at.get()].merge(&item),
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(rows.len());
-                    rows.push(item);
-                }
-            }
-        }
+        rows.add_page(items);
         #[cfg(debug_assertions)]
         fire_after_multi_script_page(query);
         if !view.still_live(query)? {
@@ -2657,9 +2711,7 @@ fn collect_bulk_pages<T: BulkRow>(
     if !saw_cursor {
         return Ok(BulkPage::CursorMissing);
     }
-    rows.sort_by_key(|row| std::cmp::Reverse(row.key()));
-    rows.truncate(filter.limit.unwrap_or(25));
-    Ok(BulkPage::Rows(rows))
+    Ok(BulkPage::Rows(rows.finish()))
 }
 
 fn tx_confirmed_at_view(
@@ -2738,18 +2790,19 @@ pub fn multi_txs(
             _ => None,
         };
         let mut filter = multi_page_filter(chain_after, scripts.len());
-        let pooled = if chain_after.is_none() {
-            mempool.entries.len()
+        filter.limit = Some(TXS_PAGE);
+        let mut rows = if chain_after.is_none() {
+            build_multi_mempool_rows(st, read, &mempool.entries)?
         } else {
-            0
+            Vec::new()
         };
-        let rest = TXS_PAGE.saturating_sub(pooled);
+        let rest = TXS_PAGE.saturating_sub(rows.len());
         if rest == 0 {
             // The mempool rows fill the page, so no chain is read.
-            return build_multi_mempool_rows(st, read, &mempool.entries).map(BulkPage::Rows);
+            return Ok(BulkPage::Rows(rows));
         }
-        filter.limit = Some(rest);
-        let chain_items =
+        // Read by the whole page's length, as in [`history_page`].
+        let mut chain_items =
             match collect_bulk_pages(&st.query, &scripts, &filter, bag, view, |q, sh, slot, v| {
                 q.scripthash_history_filtered_slot_in(sh, &filter, slot, v)
             })? {
@@ -2757,11 +2810,7 @@ pub fn multi_txs(
                 BulkPage::CursorMissing => return Ok(BulkPage::CursorMissing),
                 BulkPage::Stale => return Ok(BulkPage::Stale),
             };
-        let mut rows = if chain_after.is_none() {
-            build_multi_mempool_rows(st, read, &mempool.entries)?
-        } else {
-            Vec::new()
-        };
+        chain_items.truncate(rest);
         rows.extend(default_page_json(st, &chain_items, view)?);
         Ok(BulkPage::Rows(rows))
     })

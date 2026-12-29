@@ -1340,7 +1340,7 @@ components:
       name: limit
       in: query
       required: false
-      description: Confirmed rows on the page (rbitcoin extension). Without it 25, and on `/txs` what the mempool rows leave of 50. Anything but an integer from 1 to 1000 is 400, and so is a page of more than 25 confirmed transactions whose reply, the mempool rows of `/txs` included, is over 4000000 bytes.
+      description: Confirmed rows on the page (rbitcoin extension). Without it 25, and on `/txs` what the mempool rows leave of 50. Anything but an integer from 1 to 1000 is 400, and so is a page with a `limit` that holds more than 25 confirmed transactions and whose reply, the mempool rows of `/txs` included, is over 4000000 bytes. A page without `limit` has no byte bound.
       schema: { type: integer, minimum: 1, maximum: 1000 }
     LimitSummary:
       name: limit

@@ -3845,25 +3845,34 @@ async fn txs_page_is_fifty_rows_in_all_as_electrs() {
     assert_eq!(st, 200, "{asc}");
     assert_eq!(txids_of(&asc), oldest[50..100], "asc cursor: the next 50");
 
-    let spend = |i: usize| Transaction {
-        version: TxVersion::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(pad.cbs[i]),
-                vout: 0,
-            },
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(50_0000_0000 - 2_000),
-            script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
-        }],
-    };
-    for i in 0..3 {
-        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&spend(i)).as_bytes()).await;
+    // Each spends one mature coinbase back to the script; the first 30 pay a
+    // second script too.
+    let second = ScriptBuf::from_bytes(vec![0x52]);
+    let spends: Vec<Transaction> = (0..50)
+        .map(|i| Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: bitcoin::Txid::from_byte_array(pad.cbs[i]),
+                    vout: 0,
+                },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: Witness::new(),
+            }],
+            output: [ScriptBuf::from_bytes(vec![0x51]), second.clone()]
+                .into_iter()
+                .take(if i < 30 { 2 } else { 1 })
+                .map(|script_pubkey| TxOut {
+                    value: Amount::from_sat((50_0000_0000 - 2_000) / if i < 30 { 2 } else { 1 }),
+                    script_pubkey,
+                })
+                .collect(),
+        })
+        .collect();
+    for (i, tx) in spends[..3].iter().enumerate() {
+        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(tx).as_bytes()).await;
         assert_eq!(st, 200, "POST /tx {i}: {body}");
     }
     let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs")).await;
@@ -3876,8 +3885,8 @@ async fn txs_page_is_fifty_rows_in_all_as_electrs() {
     assert_eq!(st, 200, "{posted}");
     assert_eq!(confirmed(&posted), (3, 47), "POST: 3 mempool, then 47 confirmed");
 
-    for i in 3..50 {
-        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&spend(i)).as_bytes()).await;
+    for (i, tx) in spends[3..].iter().enumerate() {
+        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(tx).as_bytes()).await;
         assert_eq!(st, 200, "POST /tx {i}: {body}");
     }
     let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs")).await;
@@ -3898,8 +3907,69 @@ async fn txs_page_is_fifty_rows_in_all_as_electrs() {
     let (st, posted) = http_post(pad.addr, "/scripthashes/txs", &one).await;
     assert_eq!(st, 200, "{posted}");
     assert_eq!(confirmed(&posted), (50, 0), "POST: a full page reads no chain");
+
+    // Mempool rows leave less than 25 rows of the page. A script of 22
+    // creates is still no longer than a page, whatever the cap.
+    pad.connect((1..=22).map(|tag| two_script_pay(tag, second.clone())).collect());
+    pad.q.set_max_sh_creates(21);
+    let sh2 = hex_encode(script_hash(second.as_bytes()));
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh2}/txs")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(confirmed(&body), (30, 20), "30 mempool, then 20 of 22");
+    let two = serde_json::to_vec(&json!([sh2])).unwrap();
+    let (st, posted) = http_post(pad.addr, "/scripthashes/txs", &two).await;
+    assert_eq!(st, 200, "{posted}");
+    assert_eq!(confirmed(&posted), (30, 20), "POST: 30 mempool, then 20 of 22");
+
+    // A block the pool has not followed yet holds all 50 of its txs. They
+    // are confirmed rows of the page, not an empty mempool part.
+    pad.q.set_max_sh_creates(0);
+    let mined = spends
+        .iter()
+        .zip(&pad.cbs)
+        .map(|(tx, cb)| stored_spend(tx, *cb))
+        .collect();
+    pad.connect(mined);
+    let (st, body) = http_get(pad.addr, &format!("/scripthash/{sh}/txs")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(confirmed(&body), (0, 50), "pooled txs the chain holds");
+    let (st, posted) = http_post(pad.addr, "/scripthashes/txs", &one).await;
+    assert_eq!(st, 200, "{posted}");
+    assert_eq!(confirmed(&posted), (0, 50), "POST: pooled txs the chain holds");
+    assert_eq!(txids_of(&posted), txids_of(&body), "GET and POST agree");
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A post of many scripts holds one page of rows while it reads them, and
+/// still sums each tx over every script, as if all rows were kept.
+#[test]
+fn a_bulk_page_holds_one_page_of_rows_between_scripts() {
+    let row = |tag: u8, height: i64, value: i64| rbitcoin_query::ScriptHashTxSummary {
+        txid: [tag; 32],
+        value,
+        height,
+        tx_fk: Fk(u64::from(tag)),
+    };
+    let mut rows = handlers::NewestRows::new(3);
+    let mut held = Vec::new();
+    for page in [
+        vec![row(5, 50, 1), row(4, 40, 1), row(2, 20, 1)],
+        // Cuts tx 2.
+        vec![row(6, 60, 10), row(4, 40, 10)],
+        // Tx 2 again, and rows whose place moved with the cut.
+        vec![row(5, 50, 100), row(4, 40, 100), row(2, 20, 100)],
+        vec![row(3, 30, 1000)],
+    ] {
+        rows.add_page(page);
+        held.push(rows.held());
+    }
+    assert_eq!(held, [3, 3, 3, 3], "rows held after each script");
+    assert_eq!(
+        rows.finish(),
+        [row(6, 60, 10), row(5, 50, 101), row(4, 40, 111)],
+        "the newest three, summed over every script"
+    );
 }
 
 /// mempool/electrs `e55bd2a` answers `/txs/summary` with
