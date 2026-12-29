@@ -218,7 +218,7 @@ pub fn utxo_list_body(
 }
 
 /// Most bytes the reply of a page of more than [`HISTORY_TXS_PAGE`] full
-/// transactions holds.
+/// transactions holds when the client gave its `limit`.
 pub const HISTORY_TXS_MAX_BYTES: u64 = 4_000_000;
 
 /// Esplora's page of full transactions, answered whatever its size.

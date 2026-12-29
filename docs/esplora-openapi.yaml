@@ -620,7 +620,7 @@ paths:
   /address/{address}/txs:
     get:
       tags: [addresses]
-      summary: Mempool txs (up to 50) then the first 25 confirmed, newest first
+      summary: Up to 50 txs in all, mempool first, then confirmed newest first
       description: With `?asof=` or `?order=asc`, only the confirmed page (no mempool rows). `limit` sets the confirmed part.
       parameters:
         - { $ref: "#/components/parameters/Address" }
@@ -637,7 +637,7 @@ paths:
   /scripthash/{scripthash}/txs:
     get:
       tags: [addresses]
-      summary: Mempool txs (up to 50) then the first 25 confirmed, newest first
+      summary: Up to 50 txs in all, mempool first, then confirmed newest first
       description: With `?asof=` or `?order=asc`, only the confirmed page (no mempool rows). `limit` sets the confirmed part.
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
@@ -748,7 +748,7 @@ paths:
       summary: Compact confirmed history (rbitcoin dialect)
       description: |
         Not in Blockstream Esplora API.md; shaped like mempool.space
-        `/address/:addr/txs/summary`. Confirmed only, 25 per page unless `limit` says otherwise, newest first unless `order=asc`.
+        `/address/:addr/txs/summary`. Confirmed only, 5000 per page unless `limit` says otherwise, newest first unless `order=asc`.
         A page, in either order, of a script with no more creates than the page limit
         and no more than 25 is served above the `--max-sh-creates` create count.
         A longer list, at any cursor and in either order, takes the cap.
@@ -819,8 +819,8 @@ paths:
       tags: [addresses]
       summary: Merged tx page for several addresses
       description: |
-        Mempool rows first (up to 50 per page merged from each script's first
-        50), then one merged page of 25 confirmed rows, newest first. Continuing
+        At most 50 rows in all: mempool rows first (up to 50, merged from each
+        script's first 50), then merged confirmed rows, newest first. Continuing
         through mempool rows beyond 50 requires passing the 50th mempool txid as
         `?after_txid=` (a confirmed cursor skips mempool rows). Does **not**
         accept `?asof=` (404).
@@ -849,8 +849,8 @@ paths:
       tags: [addresses]
       summary: Merged tx page for several scripthashes
       description: |
-        Mempool rows first (up to 50 per page merged from each script's first
-        50), then one merged page of 25 confirmed rows, newest first. Continuing
+        At most 50 rows in all: mempool rows first (up to 50, merged from each
+        script's first 50), then merged confirmed rows, newest first. Continuing
         through mempool rows beyond 50 requires passing the 50th mempool txid as
         `?after_txid=` (a confirmed cursor skips mempool rows). Does **not**
         accept `?asof=` (404).
@@ -1340,14 +1340,14 @@ components:
       name: limit
       in: query
       required: false
-      description: Confirmed rows on the page (rbitcoin extension). Anything but an integer from 1 to 1000 is 400, and so is a page of more than 25 confirmed transactions whose reply, the mempool rows of `/txs` included, is over 4000000 bytes.
-      schema: { type: integer, minimum: 1, maximum: 1000, default: 25 }
+      description: Confirmed rows on the page (rbitcoin extension). Without it 25, and on `/txs` what the mempool rows leave of 50. Anything but an integer from 1 to 1000 is 400, and so is a page with a `limit` that holds more than 25 confirmed transactions and whose reply, the mempool rows of `/txs` included, is over 4000000 bytes. A page without `limit` has no byte bound.
+      schema: { type: integer, minimum: 1, maximum: 1000 }
     LimitSummary:
       name: limit
       in: query
       required: false
       description: Rows on the page (rbitcoin extension). Anything but an integer from 1 to 5000 is 400.
-      schema: { type: integer, minimum: 1, maximum: 5000, default: 25 }
+      schema: { type: integer, minimum: 1, maximum: 5000, default: 5000 }
     Order:
       name: order
       in: query
