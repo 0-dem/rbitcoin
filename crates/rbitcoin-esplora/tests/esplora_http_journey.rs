@@ -3265,7 +3265,48 @@ async fn coin_reads_answer_the_old_tip_while_a_block_validates() {
     let slot: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(slot["spent"], true, "{body}");
     assert_eq!(slot["status"]["block_height"], 103, "{body}");
+    stats_read_one_join(&pad);
     pad.close().await;
+}
+
+/// `/scripthash/:h` totals join the script once. The mempool stats read
+/// their confirmed coins from the slot the chain stats filled, and a script
+/// with no pooled tx reads no join for them at all. `FUNDED_SCRIPT` has no
+/// pooled tx; `0x51` has one, which spends the coinbase of height 2.
+#[cfg(debug_assertions)]
+fn stats_read_one_join(pad: &ChainPad) {
+    use rbitcoin_store::tx_table::{reset_spend_meta_read_counts, spend_meta_read_counts};
+    let q = &pad.chain.query;
+    let st = app_state_for(Arc::clone(q), Some(Arc::clone(&pad.mp)));
+    let none = json!({
+        "tx_count": 0, "funded_txo_count": 0, "funded_txo_sum": 0,
+        "spent_txo_count": 0, "spent_txo_sum": 0,
+    });
+    let pooled = json!({
+        "tx_count": 1, "funded_txo_count": 1, "funded_txo_sum": 49_9999_0000u64,
+        "spent_txo_count": 1, "spent_txo_sum": 50_0000_0000u64,
+    });
+    for (script, want) in [(&FUNDED_SCRIPT[..], &none), (&[0x51][..], &pooled)] {
+        let sh = script_hash(script);
+        let view = q.pin_sh_chain_view().unwrap().unwrap();
+        reset_spend_meta_read_counts();
+        q.scripthash_chain_stats_slot_in(&sh, &mut None, &view).unwrap();
+        let one_join = spend_meta_read_counts();
+        assert!(one_join.0 > 0, "a join reads spend metadata");
+        reset_spend_meta_read_counts();
+        let (v, _) =
+            rbitcoin_esplora::handlers::sh_stats_json(&st, &sh, None, None, None, None).unwrap();
+        assert_eq!(spend_meta_read_counts(), one_join, "{script:?}: one join for both stats");
+        assert_eq!(&v["mempool_stats"], want, "{script:?}: {v}");
+    }
+    reset_spend_meta_read_counts();
+    let alone = rbitcoin_net::joined_read(q, Some(&pad.mp), |read| {
+        rbitcoin_electrum::scripthash_mempool_stats_slot(read, &script_hash(&FUNDED_SCRIPT), &mut None)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(alone, rbitcoin_electrum::MempoolShStats::default());
+    assert_eq!(spend_meta_read_counts().0, 0, "no pooled tx, no join");
 }
 
 /// A settle refusal is transient, so the 503 tells the client when to ask
