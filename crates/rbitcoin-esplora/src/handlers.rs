@@ -1847,22 +1847,26 @@ pub fn sh_stats_json(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Result<(Value, Option<rbitcoin_query::ChainView>), Response> {
+    // One join serves both: the mempool stats read the confirmed coins from
+    // the slot the chain stats filled at the same pinned view.
     let (chain, pooled, view) = joined(st, ChainViewKind::ScriptHash, asof, |read| {
-        let chain = sh_confirmed(
-            st,
-            read,
-            sh,
-            client,
-            |q, view| q.scripthash_chain_stats_in(sh, view),
-            |q, slot, view| q.scripthash_chain_stats_slot_in(sh, slot, view),
-            ScriptHashChainStats::default(),
-        )?;
-        let pooled = if read.is_at_block() || st.mempool.is_none() {
-            rbitcoin_electrum::MempoolShStats::default()
-        } else {
-            st.with_sh_join(client, sh, |slot| {
-                rbitcoin_electrum::scripthash_mempool_stats_slot(read, sh, slot)
-            })?
+        let (chain, pooled) = match read.pin(ChainViewKind::ScriptHash)? {
+            Some(view) if read.is_at_block() => (
+                st.query.scripthash_chain_stats_in(sh, &view)?,
+                rbitcoin_electrum::MempoolShStats::default(),
+            ),
+            view => st.with_sh_join(client, sh, |slot| {
+                let chain = match view {
+                    Some(view) => st.query.scripthash_chain_stats_slot_in(sh, slot, &view)?,
+                    None => ScriptHashChainStats::default(),
+                };
+                let pooled = if st.mempool.is_none() {
+                    rbitcoin_electrum::MempoolShStats::default()
+                } else {
+                    rbitcoin_electrum::scripthash_mempool_stats_slot(read, sh, slot)?
+                };
+                Ok::<_, rbitcoin_query::QueryError>((chain, pooled))
+            })?,
         };
         Ok((chain, pooled, read.view()))
     })?
