@@ -1052,9 +1052,11 @@ fn script_classes() -> Vec<(String, &'static str)> {
         ("5101ab51ae".into(), "unknown"),
         (format!("51{key}aeae"), "unknown"),
         (format!("51{key}0101ae"), "unknown"),
-        // the form of a multisig around bytes that are no key: electrs says multisig
+        // the ends of a multisig around no key, and around one key more than it
+        // names: electrs says multisig
         (format!("5121{}51ae", fill(33)), "unknown"),
         (format!("51{}51ae", "61".repeat(34)), "unknown"),
+        (format!("51{}51ae", keys(2)), "unknown"),
         // OP_RESERVED, OP_CAT and OP_VERIF first: electrs says op_return
         ("5051".into(), "unknown"),
         ("7e51".into(), "unknown"),
