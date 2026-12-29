@@ -3269,10 +3269,10 @@ async fn coin_reads_answer_the_old_tip_while_a_block_validates() {
     pad.close().await;
 }
 
-/// `/scripthash/:h` totals join the script once. The mempool stats read
-/// their confirmed coins from the slot the chain stats filled, and a script
-/// with no pooled tx reads no join for them at all. `FUNDED_SCRIPT` has no
-/// pooled tx; `0x51` has one, which spends the coinbase of height 2.
+/// `/scripthash/:h` totals join the script once. Mempool stats do not add a
+/// second join: a confirmed spend is one Class A output read, and a script
+/// with no pooled tx reads no join. `FUNDED_SCRIPT` has no pooled tx; `0x51`
+/// has one, which spends the coinbase of height 2.
 #[cfg(debug_assertions)]
 fn stats_read_one_join(pad: &ChainPad) {
     use rbitcoin_store::tx_table::{reset_spend_meta_read_counts, spend_meta_read_counts};

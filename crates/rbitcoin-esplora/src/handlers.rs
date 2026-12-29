@@ -1859,8 +1859,9 @@ pub fn sh_stats_json(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Result<(Value, Option<rbitcoin_query::ChainView>), Response> {
-    // One join serves both: the mempool stats read the confirmed coins from
-    // the slot the chain stats filled at the same pinned view.
+    // Chain stats takes one join. Mempool stats does not walk that slot:
+    // a confirmed spend is one Class A output read, and a script with no
+    // pooled tx reads nothing.
     let (chain, pooled, view) = joined(st, ChainViewKind::ScriptHash, asof, |read| {
         let (chain, pooled) = match read.pin(ChainViewKind::ScriptHash)? {
             Some(view) if read.is_at_block() => (
