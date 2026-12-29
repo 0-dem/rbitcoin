@@ -34,8 +34,9 @@ use crate::scripthash_pages::{
     SH_PAGE_STREAM_MAX,
 };
 use crate::scripthash_slabs::{
-    decode_slab_payload_into, encode_slab_payload_into, slab_class_for_n_fks_with_slack,
-    slab_class_for_packed_len, SH_MEGAKEY_MIN_FKS,
+    decode_fk_delta_stream_into, decode_slab_payload_into, encode_fk_delta_stream_into,
+    encode_slab_payload_into, slab_class_for_n_fks_with_slack, slab_class_for_packed_len,
+    utxo_side_class, SH_MEGAKEY_MIN_FKS,
 };
 use crate::scripthash_sorted_head::SortedHead;
 use crate::step_proof::HeadsSynced;
@@ -790,6 +791,8 @@ pub struct ScriptHashTable {
     /// `scripthash.history` is durable. A ver=3 page can exist while meta is
     /// still 31. Connect refuses a spend of that key instead of skipping it.
     history_mark: AtomicBool,
+    /// `scripthash.utxo`, opened on the first side-file pack.
+    utxo_side: Mutex<Option<UtxoSideFile>>,
 }
 
 #[doc(hidden)]
@@ -807,6 +810,22 @@ pub const SH_L1_FROZEN_WARN: &str =
 pub const SH_HISTORY_MARK: &str = "scripthash.history";
 /// Side file for a UTXO pack that does not fit in a body slab.
 pub const SH_UTXO_FILE: &str = "scripthash.utxo";
+/// `used` in a class `8..=24` pack word. The count is `utxo_ckpt_len`.
+pub const SH_UTXO_SIDE_USED: u16 = 2;
+
+struct UtxoSideFile {
+    file: TableFile,
+    alloc: AllocState,
+}
+
+/// One class `8..=24` slab in [`SH_UTXO_FILE`].
+#[doc(hidden)]
+pub struct UtxoSidePack {
+    pub class: u8,
+    pub off: u64,
+    pub ckpt_len: u32,
+    pub pack8: u64,
+}
 
 /// How `scripthash.body` is oriented on disk (schema 17 variant).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1650,6 +1669,7 @@ impl ScriptHashTable {
             dirty: ShDirty::open(dir),
             history_live: AtomicBool::new(false),
             history_mark: AtomicBool::new(false),
+            utxo_side: Mutex::new(None),
         })
     }
 
@@ -1735,6 +1755,7 @@ impl ScriptHashTable {
             dirty: ShDirty::open(dir),
             history_live: AtomicBool::new(false),
             history_mark: AtomicBool::new(dir.join(SH_HISTORY_MARK).exists()),
+            utxo_side: Mutex::new(None),
         };
         // v1 = schema-13 slabs; v2 = schema-14 pages; v3 = schema-15 slabs.
         // Field layout is the same; only an empty older header upgrades silently.
@@ -4235,6 +4256,114 @@ impl ScriptHashTable {
         alloc.bump = alloc.bump.saturating_add(need);
         body.ensure_capacity(alloc.bump)?;
         Ok(off)
+    }
+
+    /// Write `fks` into a fresh class `8..=24` slab in [`SH_UTXO_FILE`].
+    ///
+    /// The payload is [`encode_fk_delta_stream_into`] with no `u16` prefix.
+    /// The pack word stores [`SH_UTXO_SIDE_USED`]; `ckpt_len` is the count.
+    #[doc(hidden)]
+    pub fn write_utxo_side_pack(&self, fks: &[u64]) -> Result<UtxoSidePack, StoreError> {
+        if fks.is_empty() {
+            return Err(StoreError::Corrupt("scripthash utxo side pack empty"));
+        }
+        let ckpt_len = u32::try_from(fks.len())
+            .map_err(|_| StoreError::Corrupt("scripthash utxo pack exceeds class 24"))?;
+        let mut scratch = vec![0u8; fks.len().saturating_mul(10).max(1)];
+        let packed_len = encode_fk_delta_stream_into(&mut scratch, fks)?;
+        let class = utxo_side_class(packed_len)
+            .ok_or(StoreError::Corrupt("scripthash utxo pack exceeds class 24"))?;
+        self.with_utxo_side(true, |file, alloc| {
+            let mut gaps = Vec::new();
+            let off = self.alloc_slab(file, alloc, class, &mut gaps)?;
+            let need = slab_bytes(class) as usize;
+            let mut buf = vec![0u8; need];
+            buf[..packed_len].copy_from_slice(&scratch[..packed_len]);
+            let mut batch = file.batch();
+            batch.write_unnamed(off, &buf)?;
+            for (gap_class, gap_off) in gaps {
+                self.free_slab(&mut batch, alloc, gap_class, gap_off)?;
+            }
+            batch.reserve(alloc.bump)?;
+            batch.sync()?.publish_len()?;
+            alloc.live_count = alloc.live_count.saturating_add(1);
+            write_alloc_header_no_links(file, alloc)?;
+            file.flush()?;
+            let pack8 = pack8(&ShHeadValue::slab(class, SH_UTXO_SIDE_USED, off))?;
+            Ok(UtxoSidePack {
+                class,
+                off,
+                ckpt_len,
+                pack8,
+            })
+        })
+    }
+
+    /// Read a class `8..=24` slab. A decoded count other than `ckpt_len` is
+    /// `Corrupt` for this read.
+    #[doc(hidden)]
+    pub fn read_utxo_side_pack(
+        &self,
+        class: u8,
+        off: u64,
+        ckpt_len: u32,
+    ) -> Result<Vec<Fk>, StoreError> {
+        if !(SH_PAGE_SLAB_CLASS..=SH_MAX_CLASS).contains(&class) || ckpt_len == 0 {
+            return Err(StoreError::Corrupt("scripthash utxo side class"));
+        }
+        let cap = slab_bytes(class);
+        if u64::from(ckpt_len) > cap || off < SH_PREFIX_PAGE as u64 {
+            return Err(StoreError::Corrupt("scripthash utxo ckpt_len exceeds slab"));
+        }
+        self.with_utxo_side(false, |file, _alloc| {
+            let mut buf = vec![0u8; cap as usize];
+            file.read_at(off, &mut buf)?;
+            let mut out = Vec::new();
+            decode_fk_delta_stream_into(&buf, ckpt_len as usize, &mut out)?;
+            if out.len() != ckpt_len as usize {
+                return Err(StoreError::Corrupt("scripthash utxo decoded count"));
+            }
+            Ok(out)
+        })
+    }
+
+    fn with_utxo_side<R>(
+        &self,
+        create: bool,
+        f: impl FnOnce(&TableFile, &mut AllocState) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        let mut slot = self.utxo_side.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(self.load_utxo_side(create)?);
+        }
+        let side = slot.as_mut().unwrap();
+        f(&side.file, &mut side.alloc)
+    }
+
+    fn load_utxo_side(&self, create: bool) -> Result<UtxoSideFile, StoreError> {
+        let path = self.store_dir.join(SH_UTXO_FILE);
+        let len = match std::fs::metadata(&path) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(StoreError::io(&path, e)),
+        };
+        if len == 0 {
+            if !create {
+                return Err(StoreError::Corrupt("scripthash utxo side file missing"));
+            }
+            if path.exists() {
+                std::fs::remove_file(&path).map_err(|e| StoreError::io(&path, e))?;
+            }
+            let file = TableFile::create(&path, TableKind::ScriptHash)?;
+            sh_set_body_grow(&file);
+            let alloc = init_empty_body(&file)?;
+            fsync_parent_dir(&self.store_dir).map_err(|e| StoreError::io(&self.store_dir, e))?;
+            return Ok(UtxoSideFile { file, alloc });
+        }
+        let file = TableFile::open(&path, TableKind::ScriptHash)?;
+        sh_set_body_grow(&file);
+        let (alloc, _) = read_alloc_header(&file)?;
+        Ok(UtxoSideFile { file, alloc })
     }
 
     #[doc(hidden)]

@@ -273,3 +273,100 @@ fn popped_free_link_out_of_range_is_corrupt() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A side-file pack is a raw delta stream. The body `u16` prefix cannot name
+/// this many fks, so the count lives beside the slab.
+#[test]
+fn utxo_side_file_roundtrips_past_65535_fks() {
+    use rbitcoin_store::scripthash::{ScriptHashTable, SH_UTXO_FILE};
+    use rbitcoin_store::scripthash_layout::{unpack8, ShHeadValue, SH_PREFIX_PAGE};
+    use rbitcoin_store::HeadScale;
+
+    let dir = rbitcoin_store::testutil::fresh_path("sh-utxo-side");
+    let table = ScriptHashTable::create_tiny(&dir).unwrap();
+    let marker = dir.join(SH_UTXO_FILE);
+    std::fs::File::create(&marker).unwrap();
+    assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
+    let body_before = table.bodies[0].logical_len();
+    let ovf_before = table.ovf_body.as_ref().unwrap().logical_len();
+
+    let wide: Vec<u64> = (1..=100_000).collect();
+    match encode_slab_payload_into(&mut [0u8; 8], &wide) {
+        Err(StoreError::Corrupt(m)) => assert!(m.contains("used overflow"), "{m}"),
+        other => panic!("100_000 fks must not fit a u16 slab prefix, got {other:?}"),
+    }
+
+    let placed = table.write_utxo_side_pack(&wide).unwrap();
+    assert!((8..=24).contains(&placed.class), "class {}", placed.class);
+    assert_eq!(placed.ckpt_len, 100_000);
+    match unpack8(placed.pack8).unwrap() {
+        ShHeadValue::Slab { class, used, off } => {
+            assert_eq!(class, placed.class);
+            assert_eq!(used, 2);
+            assert_eq!(off, placed.off);
+        }
+        other => panic!("side pack must be a slab with used 2, got {other:?}"),
+    }
+    assert_eq!(table.bodies[0].logical_len(), body_before);
+    assert_eq!(table.ovf_body.as_ref().unwrap().logical_len(), ovf_before);
+
+    let utxo_path = dir.join(SH_UTXO_FILE);
+    let bytes = std::fs::read(&utxo_path).unwrap();
+    let at = placed.off as usize;
+    assert!(bytes.len() > at + 1, "payload must sit in scripthash.utxo");
+    assert_eq!(bytes[at], 0x01, "fk 1 is a raw uleb, not a u16 length");
+    assert_eq!(
+        bytes[at + 1],
+        0x01,
+        "the next byte is the delta, not a prefix"
+    );
+
+    let back = table
+        .read_utxo_side_pack(placed.class, placed.off, placed.ckpt_len)
+        .unwrap();
+    assert_eq!(back.len(), 100_000);
+    assert_eq!(back[0].0, 1);
+    assert_eq!(back[99_999].0, 100_000);
+
+    match table.read_utxo_side_pack(placed.class, placed.off, placed.ckpt_len + 1) {
+        Err(StoreError::Corrupt(_)) => {}
+        other => panic!("a count the stream does not hold must be Corrupt, got {other:?}"),
+    }
+    let again = table
+        .read_utxo_side_pack(placed.class, placed.off, placed.ckpt_len)
+        .unwrap();
+    assert_eq!(again.len(), 100_000);
+
+    let band: Vec<u64> = (1..=200).collect();
+    let small = table.write_utxo_side_pack(&band).unwrap();
+    assert_eq!(small.class, 8, "200 fks stay one class-8 side blob");
+    assert_eq!(small.ckpt_len, 200);
+    match unpack8(small.pack8).unwrap() {
+        ShHeadValue::Slab { class, used, .. } => {
+            assert_eq!(class, 8);
+            assert_eq!(used, 2);
+        }
+        other => panic!("class-8 band must be a slab, got {other:?}"),
+    }
+    let got = table
+        .read_utxo_side_pack(small.class, small.off, small.ckpt_len)
+        .unwrap();
+    assert_eq!(got.len(), 200);
+    assert_eq!(got[199].0, 200);
+    assert_ne!(small.off, placed.off);
+
+    drop(table);
+    let utxo = TableFile::open(&utxo_path, TableKind::ScriptHash).unwrap();
+    let (state, ver) = read_alloc_header(&utxo).unwrap();
+    assert_eq!(ver, 3);
+    assert_eq!(state.live_count, 2);
+    assert!(state.bump > SH_PREFIX_PAGE as u64);
+
+    let reopened = ScriptHashTable::open_with_scale(&dir, HeadScale::Tiny).unwrap();
+    let persisted = reopened
+        .read_utxo_side_pack(placed.class, placed.off, placed.ckpt_len)
+        .unwrap();
+    assert_eq!(persisted.len(), 100_000);
+    assert_eq!(persisted[99_999].0, 100_000);
+    let _ = std::fs::remove_dir_all(&dir);
+}

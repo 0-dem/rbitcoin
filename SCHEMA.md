@@ -878,7 +878,10 @@ compact still merges **heads only** — all ovf keys share
   `spent_txo_count:u32`, `spent_txo_sum:i64`, then an empty UTXO checkpoint
   at 52..88 (`utxo_pack8:u64`, `utxo_ckpt_fk:u64`, `utxo_ckpt_height:u32`
   with `u32::MAX` meaning none, `utxo_ckpt_rows:u32`, `utxo_ckpt_len:u32`,
-  `utxo_ckpt_page:u64`). Its stream starts at 88 (max
+  `utxo_ckpt_page:u64`). A class `8..=24` pack is one slab in
+  `scripthash.utxo` (its own SHAL v3 header). That payload is the raw
+  ULEB128 delta stream with no `u16` count. The pack word stores `used = 2`;
+  `utxo_ckpt_len` is the count. The history stream starts at 88 (max
   4008 B) and is one fk per transaction, create or spend, with no per-entry
   tag. Bit 63 stays clear. A `ver=3` page is history; `ver=2` stays create-only.
   Connect and bulk pack still emit `ver=2`. An out-of-order create that would
