@@ -77,6 +77,36 @@ fn run_history_install_hook() {
 }
 
 #[cfg(all(debug_assertions, feature = "testutil"))]
+type HistoryRowHook = Box<dyn FnMut()>;
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+thread_local! {
+    static HISTORY_ROW_HOOK: std::cell::RefCell<Option<HistoryRowHook>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Test stand-in for shutdown between two history installs.
+#[cfg(all(debug_assertions, feature = "testutil"))]
+#[doc(hidden)]
+pub fn set_history_row_hook(hook: Option<HistoryRowHook>) {
+    HISTORY_ROW_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+fn run_history_row_hook() {
+    let hook = HISTORY_ROW_HOOK.with(|slot| slot.borrow_mut().take());
+    let Some(mut hook) = hook else {
+        return;
+    };
+    hook();
+    HISTORY_ROW_HOOK.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = Some(hook);
+        }
+    });
+}
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
 use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
 #[derive(Default)]
@@ -157,6 +187,7 @@ impl Query {
         keys.retain(|key| seen.insert(*key));
         let mut already = false;
         let mut witnessed: Vec<[u8; 32]> = Vec::new();
+        let mut packed_hist: Vec<PackedExtent> = Vec::new();
         let mut candidates: HashMap<[u8; 16], [u8; 32]> = HashMap::new();
         for key in keys {
             if self
@@ -182,9 +213,10 @@ impl Query {
         for ext in packed {
             if ext.history {
                 already = true;
-                if let Some(key) = self.sh_read_latching(|| packed_key(&self.store, &ext))? {
-                    witnessed.push(key);
-                }
+                // The newest row can be a spend. Its outputs do not pay this
+                // script, so the key cannot be recovered from that tx.
+                // The extent itself is the witness.
+                packed_hist.push(ext);
                 continue;
             }
             let Some(key) = self.sh_read_latching(|| packed_key(&self.store, &ext))? else {
@@ -212,12 +244,26 @@ impl Query {
                 // The page this pass observed can be gone: a rebuild finished
                 // during the unlocked scan. Meta 32 with no ver=3 page stays
                 // 32 across that wipe.
-                if self.witnessed_history_remains(&witnessed)? {
+                if self.witnessed_history_remains(&witnessed, &packed_hist)? {
                     self.store.scripthash.note_history_live();
                 }
             }
             return Ok(());
         }
+        let mut accs: HashMap<[u8; 16], Acc> = HashMap::new();
+        // Pin the indexed chain, scan it without the appender, then catch up
+        // under the lock. A candidate that write-behind plain-appended during
+        // the scan is replaced by this install, so the suffix has to include
+        // those blocks. A reorg of the pinned block discards the scan.
+        // No watermark yet: tip entry has not indexed a height. Scanning
+        // after it appears would hold the appender across the whole chain.
+        // The next start promotes.
+        let pin = match self.history_anchor(stop) {
+            Ok(Some(pin)) => pin,
+            Ok(None) => return Ok(()),
+            Err(StoreError::Cancelled(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         // Existing ver=3 keys must stay on the history path while this pass
         // runs. The long scan does not hold the appender: connect and
         // disconnect take that lock.
@@ -225,17 +271,7 @@ impl Query {
             let _appender = self.sh.appender.lock().unwrap();
             self.store.scripthash.note_history_live();
         }
-        let mut accs: HashMap<[u8; 16], Acc> = HashMap::new();
-        // Pin the indexed chain, scan it without the appender, then catch up
-        // under the lock. A candidate that write-behind plain-appended during
-        // the scan is replaced by this install, so the suffix has to include
-        // those blocks. A reorg of the pinned block discards the scan.
-        let pin = match self.history_anchor(stop) {
-            Ok(pin) => pin,
-            Err(StoreError::Cancelled(_)) => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let pin_h = pin.as_ref().map(|pin| pin.height).unwrap_or(0);
+        let pin_h = pin.height;
         let mut redo = false;
         let mut seen = Vec::new();
         match self.scan_history_accs(&candidates, &mut accs, 1, pin_h, stop, &mut seen) {
@@ -259,7 +295,7 @@ impl Query {
         // the other fork. Those rows are already in `accs`. The headers the
         // scan actually read have to still be the confirmed ones.
         let moved = history_scan_moved(&self.store, &seen)?;
-        if redo || moved || !history_anchor_holds(&self.store, pin.as_ref(), now.as_ref())? {
+        if redo || moved || !history_anchor_holds(&self.store, Some(&pin), now.as_ref())? {
             accs.clear();
             match self.scan_history_accs(&candidates, &mut accs, 1, now_h, stop, &mut Vec::new()) {
                 Ok(true) => {}
@@ -286,6 +322,13 @@ impl Query {
         let installed = (|| -> Result<(), QueryError> {
             let mut published = false;
             for (prefix, acc) in &accs {
+                #[cfg(all(debug_assertions, feature = "testutil"))]
+                run_history_row_hook();
+                // Shutdown joins this pass. A key already installed stays;
+                // the next start skips it.
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 if acc.rows.len() < SH_MEGAKEY_MIN_FKS as usize {
                     continue;
                 }
@@ -311,7 +354,7 @@ impl Query {
             // A ver=3 key was already on disk, and this pass installed nobody
             // (every candidate stayed under the row floor). Meta still has to
             // move, unless that page was wiped while this pass waited.
-            if already && !published && self.witnessed_history_remains(&witnessed)? {
+            if already && !published && self.witnessed_history_remains(&witnessed, &packed_hist)? {
             }
             Ok(())
         })();
@@ -353,13 +396,32 @@ impl Query {
     ///
     /// Called with the appender held, so this read is direct. A latching
     /// retry would take that lock again.
-    fn witnessed_history_remains(&self, keys: &[[u8; 32]]) -> Result<bool, QueryError> {
+    fn witnessed_history_remains(
+        &self,
+        keys: &[[u8; 32]],
+        packed: &[PackedExtent],
+    ) -> Result<bool, QueryError> {
         for key in keys {
             if self.store.scripthash.history_stats(key)?.is_some() {
                 return Ok(true);
             }
         }
-        Ok(false)
+        if packed.is_empty() {
+            return Ok(false);
+        }
+        let mut live = false;
+        self.store.scripthash.for_each_packed_extent(|ext| {
+            if !live
+                && ext.history
+                && packed
+                    .iter()
+                    .any(|saw| saw.body == ext.body && saw.last_page == ext.last_page)
+            {
+                live = true;
+            }
+            Ok(())
+        })?;
+        Ok(live)
     }
 
     /// `None` when this pass must not write. The guard owns the SH build.

@@ -436,6 +436,7 @@ struct ClearInstallHook;
 impl Drop for ClearInstallHook {
     fn drop(&mut self) {
         rbitcoin_query::sh_promote::set_history_install_hook(None);
+        rbitcoin_query::sh_promote::set_history_row_hook(None);
     }
 }
 
@@ -503,6 +504,188 @@ fn history_publish_skips_when_the_index_is_degraded() {
         .history_stats(&built.sh_a)
         .unwrap()
         .is_some());
+}
+
+/// A packed history page whose newest row only spends this script still
+/// publishes schema 32. The page has no key, and that tx's outputs do not
+/// pay the script.
+#[test]
+fn history_publish_keeps_a_packed_spend_only_tail() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-packed-spend");
+    let _keep = dir;
+    let built = connect_floor(&q);
+    let script_f = vec![0x53];
+    let payer_txid = built.payer_txids[0];
+    let payer_fk = fk_of(&q, &payer_txid);
+    let spend = tx_at(
+        1,
+        0xee,
+        vec![InputRecord {
+            prev_txid: payer_txid,
+            parent: rbitcoin_store::InputParent::Prevout {
+                create_fk: payer_fk,
+                vout: 0,
+            },
+            sequence: u32::MAX,
+            script_sig: vec![0xee],
+            witness: vec![],
+        }],
+        vec![OutputRecord::unspent(COIN, script_f)],
+    );
+    let header2 = header_at(2, built.tip_fk, Some(built.tip_hash));
+    let h2 = q
+        .connect_block(
+            Height(2),
+            &header2,
+            &[
+                tx_at(
+                    0,
+                    0xee,
+                    vec![coinbase_in(2)],
+                    vec![OutputRecord::unspent(COIN, vec![0x61])],
+                ),
+                spend,
+            ],
+        )
+        .expect("spend block connects");
+    let spend_fk = *q
+        .store
+        .header_txs
+        .get_list(h2)
+        .unwrap()
+        .expect("spend body")
+        .get(1)
+        .expect("the spend follows the coinbase");
+    let mut fks: Vec<Fk> = built.payer_txids.iter().map(|id| fk_of(&q, id)).collect();
+    assert!(spend_fk.0 > fks.last().expect("payer").0);
+    fks.push(spend_fk);
+    let n = fks.len() as u32;
+    let creates = n - 1;
+    let coin = i64::try_from(COIN).unwrap();
+    q.store
+        .scripthash
+        .install_history(
+            &built.sh_a,
+            &fks,
+            creates,
+            &rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: creates,
+                funded_txo_sum: coin * i64::from(creates),
+                spent_txo_count: 1,
+                spent_txo_sum: coin,
+                unordered: false,
+            },
+        )
+        .expect("history page ending in a spend");
+    assert_eq!(meta_ver(&q), 31, "install does not publish the schema");
+    q.store
+        .scripthash
+        .seal_ingest()
+        .expect("seal the history key");
+    let mut prev_fk = h2;
+    let mut prev_hash = header2.hash;
+    for i in 0..7u32 {
+        let height = 3 + i;
+        let header = header_at(height, prev_fk, Some(prev_hash));
+        prev_fk = q
+            .connect_block(
+                Height(height),
+                &header,
+                &[tx_at(
+                    0,
+                    0x70 + i as u8,
+                    vec![coinbase_in(height)],
+                    vec![OutputRecord::unspent(COIN, vec![0x70 + i as u8])],
+                )],
+            )
+            .expect("filler block");
+        prev_hash = header.hash;
+        q.store.scripthash.seal_ingest().expect("seal a filler");
+    }
+    assert!(
+        q.store.scripthash.ovf_l1.lock().unwrap().is_some(),
+        "the sealed heads compacted into a packed home"
+    );
+    let mut on_keyed_head = false;
+    q.store
+        .scripthash
+        .for_each_head(|key, _| {
+            if *key == built.sh_a {
+                on_keyed_head = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        !on_keyed_head,
+        "the history key is only visible as a packed extent"
+    );
+    q.index_sh_spends()
+        .expect("resume publishes the packed page");
+    assert_eq!(
+        meta_ver(&q),
+        31,
+        "a 52-byte header does not publish schema 32 for a packed tail"
+    );
+}
+
+/// Shutdown is observed between installs. A key not yet written stays
+/// create-only, and the next start resumes it.
+#[test]
+fn history_upgrade_stops_before_install() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-stop-install");
+    let _keep = dir;
+    let _clear = ClearInstallHook;
+    let built = connect_floor(&q);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_hook = std::sync::Arc::clone(&stop);
+    rbitcoin_query::sh_promote::set_history_row_hook(Some(Box::new(move || {
+        stop_hook.store(true, std::sync::atomic::Ordering::Relaxed);
+    })));
+    q.index_sh_spends_until(&stop)
+        .expect("stop returns before the install");
+    assert!(
+        q.store
+            .scripthash
+            .history_stats(&built.sh_a)
+            .unwrap()
+            .is_none(),
+        "stop leaves the key create-only"
+    );
+    assert_eq!(meta_ver(&q), 31);
+}
+
+/// The first anchor is taken before tip entry sets the watermark. The pass
+/// must not then read the whole chain while it holds the appender.
+#[test]
+fn history_upgrade_does_not_scan_under_the_appender_with_no_watermark() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-no-watermark");
+    let _keep = dir;
+    let _clear = ClearInstallHook;
+    let built = connect_floor(&q);
+    let tip = q
+        .sh_indexed_through_height()
+        .expect("the floor block is indexed");
+    q.set_sh_indexed_through_height(None);
+    let q_ptr = &q as *const rbitcoin_query::Query;
+    rbitcoin_query::sh_promote::set_history_install_hook(Some(Box::new(move || {
+        // SAFETY: `q` outlives the hook. The hook runs on this thread, only
+        // during `index_sh_spends`, and `ClearInstallHook` clears it first.
+        let q = unsafe { &*q_ptr };
+        q.set_sh_indexed_through_height(Some(tip));
+    })));
+    q.index_sh_spends()
+        .expect("no watermark means this start installs nothing");
+    assert!(
+        q.store
+            .scripthash
+            .history_stats(&built.sh_a)
+            .unwrap()
+            .is_none(),
+        "the chain scan stays off the appender"
+    );
+    assert_eq!(meta_ver(&q), 31);
 }
 
 /// Disconnect in the same window must not rewrite the history page either.
