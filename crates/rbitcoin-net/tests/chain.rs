@@ -919,6 +919,8 @@ fn chain_hub_prefill_and_version() {
     use rbitcoin_consensus::mine_regtest_paying;
     use rbitcoin_store::script_hash;
 
+    let _hdr_g = crate::log_burst::header_reject_log_lock().blocking_lock();
+
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("prefill-version");
     let mut params = ChainParams::regtest();
     params.apply_test_activation_height("dersig", 102).unwrap();
@@ -2506,6 +2508,7 @@ fn branch_reorg_failure_restore_prefix_fault_and_first_block_event_rules() {
 
 #[test]
 fn ensure_header_rejects_claimed_hard_bits_without_pow() {
+    let _hdr_g = crate::log_burst::header_reject_log_lock().blocking_lock();
     let (_dir, hub) = tmp_genesis_hub();
     let gen = hub.tip_hash().unwrap();
     let mut bad = mine(gen, 1_300_031_000, 1).header;
@@ -2519,6 +2522,7 @@ fn ensure_header_rejects_claimed_hard_bits_without_pow() {
 
 #[test]
 fn ensure_header_fork_child_rejects_old_time_and_wrong_bits() {
+    let _hdr_g = crate::log_burst::header_reject_log_lock().blocking_lock();
     let (_dir, hub) = tmp_genesis_hub();
     let gen = hub.tip_hash().unwrap();
     let b1 = mine(gen, 1_300_000_000, 1);
@@ -4068,6 +4072,7 @@ fn mine_chain(hub: &ChainHub, len: u32, time: u32) -> Vec<Block> {
 
 #[test]
 fn sibling_claiming_more_work_with_wrong_bits_keeps_the_tip() {
+    let _hdr_g = crate::log_burst::header_reject_log_lock().blocking_lock();
     let (_dir, hub) = tmp_genesis_hub();
     let main = mine_chain(&hub, 5, 1_300_060_000);
     let tip = main[4].block_hash();
@@ -4194,6 +4199,7 @@ fn failed_branch_tip_prefix_offered_parent_and_overpay_rules() {
 /// wrong BIP34 height on a block whose parent is held.
 #[test]
 fn side_block_is_checked_against_its_parent_before_it_is_held() {
+    let _hdr_g = crate::log_burst::header_reject_log_lock().blocking_lock();
     let (_dir, hub) = tmp_genesis_hub();
     let main = mine_chain(&hub, 2, 1_300_075_000);
     let x1 = &main[0];
@@ -4759,6 +4765,7 @@ fn store_fault_on_cmpct_releases_the_body_ask() {
 #[allow(clippy::cognitive_complexity)] // one hub: tip rejects, 64-byte body, in-block duplicates
 #[test]
 fn hostile_peer_session() {
+    let _hdr_g = crate::log_burst::header_reject_log_lock().blocking_lock();
     let (_dir, hub) = tmp_genesis_hub();
     let tip = hub.tip_hash().unwrap();
 
@@ -5634,6 +5641,7 @@ fn excess_on(prev: BlockHash, time: u32, height: u32) -> Block {
 /// `submitheader`, or merkle-mismatch refetchability; high-hash rejects stick.
 #[test]
 fn review_trust_strict_local_and_pow_boundaries() {
+    let _hdr_g = crate::log_burst::header_reject_log_lock().blocking_lock();
     let op_true = op_true_script();
     let (_dir, hub) = tiny_regtest_hub_labeled("review-strict");
     let hub = Arc::new(hub);

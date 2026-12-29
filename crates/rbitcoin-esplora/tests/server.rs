@@ -3460,6 +3460,7 @@ async fn mempool_txids_slow_reader_caps_churn_and_shares_oversized(
         Duration::from_secs(30),
         Duration::from_secs(30),
         16 * 1024,
+        None,
     ));
     slow_client
         .write_all(b"GET /mempool/txids HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
@@ -4356,6 +4357,7 @@ async fn outspends_enforce_dedicated_reply_bytes_budget() {
         Duration::from_secs(30),
         Duration::from_secs(30),
         16 * 1024,
+        None,
     ));
     slow_client
         .write_all(
@@ -4837,6 +4839,7 @@ async fn outspends_slow_large_reply_does_not_starve_small_or_mempool_txids() {
         Duration::from_secs(30),
         Duration::from_secs(30),
         16 * 1024,
+        None,
     ));
     slow_client
         .write_all(

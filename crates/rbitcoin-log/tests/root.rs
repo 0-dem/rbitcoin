@@ -457,3 +457,29 @@ fn stderr_escapes_c1_control_characters() {
         "{body:?}"
     );
 }
+
+#[test]
+fn disabled_info_repeated_does_not_suppress_warn_repeated() {
+    let _g = lock_log_init();
+    init(Level::Warn);
+    capture_logs(false);
+    reset_repeated_info_slot(RepeatedInfo::P2pInboundReject);
+    info_repeated(
+        RepeatedInfo::P2pInboundReject,
+        format_args!("suppressed-info-reject"),
+    );
+    capture_logs(true);
+    let _ = take_logs();
+    warn_repeated(
+        RepeatedInfo::P2pInboundReject,
+        format_args!("important-warn-reject"),
+    );
+    let logs = take_logs();
+    capture_logs(false);
+    init(Level::Info);
+    assert!(
+        logs.iter()
+            .any(|(level, msg)| *level == Level::Warn && msg == "important-warn-reject"),
+        "disabled info_repeated consumed the warn slot: {logs:?}"
+    );
+}

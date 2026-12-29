@@ -547,7 +547,7 @@ impl Session {
         };
         let Some(r) = self.templates.get(m.template_id) else {
             rbitcoin_log::info_repeated(
-                rbitcoin_log::RepeatedInfo::Sv2BadFrame,
+                rbitcoin_log::RepeatedInfo::Sv2SolutionReject,
                 format_args!("sv2: SubmitSolution for unknown template {}", m.template_id),
             );
             return Ok(());
@@ -591,7 +591,7 @@ impl Session {
         };
         if header.validate_pow(header.target()).is_err() {
             rbitcoin_log::info_repeated(
-                rbitcoin_log::RepeatedInfo::Sv2BadFrame,
+                rbitcoin_log::RepeatedInfo::Sv2SolutionReject,
                 format_args!(
                     "sv2: SubmitSolution {} misses the template target",
                     header.block_hash()
@@ -614,7 +614,7 @@ impl Session {
         .map_err(io::Error::other)?;
         if other_bits {
             rbitcoin_log::info_repeated(
-                rbitcoin_log::RepeatedInfo::Sv2BadFrame,
+                rbitcoin_log::RepeatedInfo::Sv2SolutionReject,
                 format_args!(
                     "sv2: SubmitSolution {} timestamp needs different bits; dropping",
                     header.block_hash()

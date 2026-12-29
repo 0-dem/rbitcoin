@@ -6114,3 +6114,44 @@ async fn sp_subscribe_logs_api_call_on_error() {
         "expected api: TRACE error line for failed sp subscribe, got: {logs:?}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn sp_unsubscribe_caps_and_redacts_many_hex64_params() {
+    use crate::silent_scan::SpChain;
+
+    let chain = SpChain::new("el-sp-api-unsub", 4, &[]);
+    let mut s = sp_session_with(&chain.q, sp_cfg_short_steps(), 1 << 16);
+    let secrets: Vec<String> = (0..25u8)
+        .map(|i| format!("{i:02x}{}", "ab".repeat(31)))
+        .collect();
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "blockchain.silentpayments.unsubscribe",
+        "params": secrets,
+    });
+    s.send
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+    let _reply = sp_next_line(&mut s.client).await;
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    let api_line = logs
+        .iter()
+        .find(|(level, msg)| {
+            *level == rbitcoin_log::Level::Trace
+                && msg.contains("blockchain.silentpayments.unsubscribe")
+        })
+        .map(|(_, msg)| msg.as_str())
+        .unwrap_or_else(|| panic!("missing api line for sp unsubscribe: {logs:?}"));
+    assert!(api_line.contains("<redacted>"), "{api_line}");
+    for secret in &secrets {
+        assert!(
+            !api_line.contains(&secret[..16]),
+            "leaked prefix of secret {secret} in {api_line}"
+        );
+    }
+}

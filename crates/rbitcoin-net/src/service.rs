@@ -630,7 +630,7 @@ impl InboundService {
         let permit = self.inbound_sem.clone().try_acquire_owned().ok();
         if permit.is_none() && !self.peers.try_evict_inbound() {
             rbitcoin_log::warn_repeated(
-                rbitcoin_log::RepeatedInfo::P2pInboundReject,
+                rbitcoin_log::RepeatedInfo::P2pInboundCapReject,
                 format_args!(
                     "p2p: reject inbound {peer} (at max_inbound={})",
                     self.max_inbound
@@ -669,7 +669,7 @@ impl InboundService {
                     Ok(Ok(permit)) => permit,
                     _ => {
                         rbitcoin_log::warn_repeated(
-                            rbitcoin_log::RepeatedInfo::P2pInboundReject,
+                            rbitcoin_log::RepeatedInfo::P2pInboundCapReject,
                             format_args!("p2p: reject inbound {peer} (evict slot wait)"),
                         );
                         return;

@@ -302,13 +302,17 @@ pub enum RepeatedInfo {
     /// The Esplora listener refused a socket at its connection cap or its
     /// source's share.
     EsploraAtMaxConnections = 7,
-    /// The P2P listener refused an inbound connection during admission.
+    /// The P2P listener refused an inbound connection during admission (INFO).
     P2pInboundReject = 8,
-    /// An SV2 session received an undecodable, unknown, or rejected frame.
-    Sv2BadFrame = 9,
+    /// The P2P listener refused an inbound connection at capacity (WARN).
+    P2pInboundCapReject = 9,
+    /// An SV2 session received an undecodable or unknown frame.
+    Sv2BadFrame = 10,
+    /// An SV2 session rejected a `SubmitSolution` frame.
+    Sv2SolutionReject = 11,
 }
 
-const REPEATED_INFO_SLOTS: usize = RepeatedInfo::Sv2BadFrame as usize + 1;
+const REPEATED_INFO_SLOTS: usize = RepeatedInfo::Sv2SolutionReject as usize + 1;
 const REPEATED_INFO_GAP_MS: u64 = 1_000;
 
 static REPEATED_INFO_AT: Mutex<[Option<Instant>; REPEATED_INFO_SLOTS]> =
@@ -347,6 +351,9 @@ pub fn warn_repeated(which: RepeatedInfo, args: fmt::Arguments<'_>) {
 }
 
 fn log_repeated(level: Level, which: RepeatedInfo, args: fmt::Arguments<'_>) {
+    if !level_wanted(level) {
+        return;
+    }
     let now = Instant::now();
     {
         let mut slot = REPEATED_INFO_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -491,7 +498,7 @@ macro_rules! debug {
 }
 
 /// `trace!(Api, "rpc …")` writes `api: rpc …`. Needs the category on and
-/// the level at TRACE.
+/// the level at TRACE, except `Api`, which follows its category flag directly.
 #[macro_export]
 macro_rules! trace {
     ($cat:ident, $($arg:tt)*) => {{

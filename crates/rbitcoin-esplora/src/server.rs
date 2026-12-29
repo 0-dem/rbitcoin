@@ -1566,6 +1566,7 @@ pub fn serve_http_connection<S>(
     header_timeout: Duration,
     write_timeout: Duration,
     min_drain_rate: u64,
+    peer: Option<rbitcoin_rpc::http::ApiPeer>,
 ) -> impl Future<Output = ()> + Send
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1577,6 +1578,7 @@ where
         write_timeout,
         min_drain_rate,
         None,
+        peer,
     )
 }
 
@@ -1669,12 +1671,11 @@ fn spawn_capped<L: CappedAccept>(
                             };
                             let conn = serve_http_connection(
                                 io,
-                                app.clone().layer(axum::Extension(
-                                    rbitcoin_rpc::http::ApiPeer(peer.api_peer_label()),
-                                )),
+                                app.clone(),
                                 header_timeout,
                                 write_timeout,
                                 min_drain_rate,
+                                Some(rbitcoin_rpc::http::ApiPeer(peer.api_peer_label())),
                             );
                             conns.0.push(tokio::spawn(async move {
                                 let _permit = permit;

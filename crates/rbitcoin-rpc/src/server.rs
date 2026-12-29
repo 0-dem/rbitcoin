@@ -88,12 +88,11 @@ pub async fn serve_rpc<L>(
                 };
                 let connection = serve_rpc_connection(
                     io,
-                    app.clone().layer(axum::Extension(crate::http::ApiPeer(
-                        addr.api_peer_label(),
-                    ))),
+                    app.clone(),
                     RPC_WRITE_TIMEOUT,
                     RPC_MIN_DRAIN_RATE,
                     shutdown_tx.subscribe(),
+                    Some(crate::http::ApiPeer(addr.api_peer_label())),
                 );
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -117,6 +116,7 @@ pub fn serve_rpc_connection<S>(
     write_timeout: std::time::Duration,
     min_drain_rate: u64,
     shutdown: tokio::sync::watch::Receiver<()>,
+    peer: Option<crate::http::ApiPeer>,
 ) -> impl std::future::Future<Output = ()> + Send
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -128,6 +128,7 @@ where
         write_timeout,
         min_drain_rate,
         Some(shutdown),
+        peer,
     )
 }
 
@@ -1267,7 +1268,7 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
         // keeps running. Keep its permits with the blocking work, the store
         // permit up to the encode, which reads no store.
         let _permit = permit;
-        let out = exec_http_rpc_with_peer(&ctx, parsed, &[], &peer);
+        let out = exec_http_rpc(&ctx, parsed, &[], &peer);
         drop(store_permit);
         match out {
             HttpRpcOut::Json(status, body) => json_rpc_response(status, &body),
@@ -1860,7 +1861,7 @@ async fn exec_blocking_method(
             crate::methods::set_http_wait_snap(snap);
         }
         crate::methods::set_scan_cancel(scan_cancel);
-        let out = exec_one_with_peer(&ctx, &req, &peer);
+        let out = exec_one(&ctx, &req, &peer);
         crate::methods::set_scan_cancel(None);
         crate::methods::set_http_wait_satisfied(false);
         crate::methods::set_http_wait_snap(None);
@@ -2039,11 +2040,7 @@ async fn exec_one_async(
 }
 
 #[doc(hidden)]
-pub fn exec_http_rpc(ctx: &RpcContext, parsed: serde_json::Value, waited: &[bool]) -> HttpRpcOut {
-    exec_http_rpc_with_peer(ctx, parsed, waited, "-")
-}
-
-fn exec_http_rpc_with_peer(
+pub fn exec_http_rpc(
     ctx: &RpcContext,
     parsed: serde_json::Value,
     waited: &[bool],
@@ -2056,7 +2053,7 @@ fn exec_http_rpc_with_peer(
             if slot {
                 crate::methods::set_http_wait_satisfied(true);
             }
-            let one = exec_one_with_peer(ctx, req, peer);
+            let one = exec_one(ctx, req, peer);
             if slot {
                 crate::methods::set_http_wait_satisfied(false);
             }
@@ -2082,7 +2079,7 @@ fn exec_http_rpc_with_peer(
         if slot {
             crate::methods::set_http_wait_satisfied(true);
         }
-        let one = exec_one_with_peer(ctx, &parsed, peer);
+        let one = exec_one(ctx, &parsed, peer);
         if slot {
             crate::methods::set_http_wait_satisfied(false);
         }
@@ -2123,11 +2120,7 @@ pub enum OneOut {
 }
 
 #[doc(hidden)]
-pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value) -> OneOut {
-    exec_one_with_peer(ctx, req, "-")
-}
-
-fn exec_one_with_peer(ctx: &RpcContext, req: &serde_json::Value, peer: &str) -> OneOut {
+pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value, peer: &str) -> OneOut {
     // A non-object batch element: Core's `JSONRPCRequest::parse` throws
     // before it reads an id or version, so the reply is v1 with `id: null`.
     if !req.is_object() {

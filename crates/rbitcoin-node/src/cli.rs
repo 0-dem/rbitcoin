@@ -625,7 +625,6 @@ pub fn parse_log_categories(raw: &str) -> Result<Vec<Category>, ExitCode> {
         return Err(ExitCode::from(2));
     }
     let mut out = Vec::new();
-    let mut saw_none = false;
     for part in trimmed.split(',') {
         let name = part.trim();
         if name.is_empty() {
@@ -634,10 +633,7 @@ pub fn parse_log_categories(raw: &str) -> Result<Vec<Category>, ExitCode> {
         }
         match name {
             "all" => out.extend(Category::ALL),
-            "none" => {
-                saw_none = true;
-                out.clear();
-            }
+            "none" => out.clear(),
             _ => match Category::parse(name) {
                 Some(c) => {
                     if !out.contains(&c) {
@@ -650,9 +646,6 @@ pub fn parse_log_categories(raw: &str) -> Result<Vec<Category>, ExitCode> {
                 }
             },
         }
-    }
-    if saw_none && !out.is_empty() {
-        return Ok(out);
     }
     Ok(out)
 }

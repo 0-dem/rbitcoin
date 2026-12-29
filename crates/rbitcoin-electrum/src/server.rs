@@ -1645,7 +1645,7 @@ impl ReplyError {
     }
 }
 
-fn params_for_log(params: &Value) -> String {
+fn params_for_log(method: &str, params: &Value) -> String {
     const CAP: usize = 4 * rbitcoin_log::PARAMS_MAX;
     struct Head(Vec<u8>);
     impl std::io::Write for Head {
@@ -1659,8 +1659,61 @@ fn params_for_log(params: &Value) -> String {
             Ok(())
         }
     }
+    impl Head {
+        fn full(&self) -> bool {
+            self.0.len() >= CAP
+        }
+    }
+    fn write_str(head: &mut Head, s: &str, redact_hex64: bool) {
+        use std::io::Write;
+        if redact_hex64 && s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let _ = head.write_all(br#""<redacted>""#);
+        } else {
+            let _ = serde_json::to_writer(head, s);
+        }
+    }
+    fn write_json_head(head: &mut Head, value: &Value, redact_hex64: bool) {
+        use std::io::Write;
+        if head.full() {
+            return;
+        }
+        match value {
+            Value::String(s) => write_str(head, s, redact_hex64),
+            Value::Array(items) => {
+                let _ = head.write_all(b"[");
+                for (i, item) in items.iter().enumerate() {
+                    if head.full() {
+                        break;
+                    }
+                    if i > 0 {
+                        let _ = head.write_all(b",");
+                    }
+                    write_json_head(head, item, redact_hex64);
+                }
+                let _ = head.write_all(b"]");
+            }
+            Value::Object(map) => {
+                let _ = head.write_all(b"{");
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if head.full() {
+                        break;
+                    }
+                    if i > 0 {
+                        let _ = head.write_all(b",");
+                    }
+                    write_str(head, k, redact_hex64);
+                    let _ = head.write_all(b":");
+                    write_json_head(head, v, redact_hex64);
+                }
+                let _ = head.write_all(b"}");
+            }
+            other => {
+                let _ = serde_json::to_writer(head, other);
+            }
+        }
+    }
     let mut head = Head(Vec::new());
-    let _ = serde_json::to_writer(&mut head, params);
+    write_json_head(&mut head, params, method.contains("silentpayment"));
     String::from_utf8_lossy(&head.0)
         .trim_end_matches(char::REPLACEMENT_CHARACTER)
         .to_string()
@@ -1717,7 +1770,7 @@ fn finish_reply(
                     "electrum",
                     &ctx.peer.to_string(),
                     method,
-                    &params_for_log(&params_v),
+                    &params_for_log(method, &params_v),
                     wall_ms,
                     None,
                 );
@@ -1730,7 +1783,7 @@ fn finish_reply(
                     "electrum",
                     &ctx.peer.to_string(),
                     method,
-                    &params_for_log(&params_v),
+                    &params_for_log(method, &params_v),
                     wall_ms,
                     Some(&e.message),
                 );
@@ -2935,7 +2988,7 @@ pub async fn tweaks_sub_err<W: AsyncWrite + Unpin>(
             "electrum",
             &peer.to_string(),
             "blockchain.tweaks.subscribe",
-            &params_for_log(params_v),
+            &params_for_log("blockchain.tweaks.subscribe", params_v),
             wall_ms,
             Some(e),
         );
@@ -2952,7 +3005,7 @@ pub fn tweaks_sub_ok_log(peer: &SocketAddr, params_v: &Value, wall_ms: u64) {
             "electrum",
             &peer.to_string(),
             "blockchain.tweaks.subscribe",
-            &params_for_log(params_v),
+            &params_for_log("blockchain.tweaks.subscribe", params_v),
             wall_ms,
             None,
         );

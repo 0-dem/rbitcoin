@@ -11022,6 +11022,7 @@ fn hb_announce_stays_servable_when_another_held_branch_connects() {
 /// servable. The failure is not a permanent reject.
 #[test]
 fn hb_announce_stays_servable_when_the_block_is_too_new() {
+    let _hdr_g = crate::log_burst::header_reject_log_lock().blocking_lock();
     let f = HbAnnounceFixture::open("hb-announce-too-new", 0);
     let tip = f.hub.tip_hash().unwrap();
     let now = f.hub.tip_header().unwrap().time;

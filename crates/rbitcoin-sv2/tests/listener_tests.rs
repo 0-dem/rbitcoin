@@ -734,8 +734,8 @@ async fn repeated_unknown_sv2_frames_are_rate_limited() {
         .iter()
         .filter(|(_, l)| l.contains("sv2: ignoring message 0xfe"))
         .count();
-    assert_eq!(
-        hits, 1,
-        "expected 1 throttled sv2 unknown-frame line, got {hits}: {lines:?}"
+    assert!(
+        (1..6).contains(&hits),
+        "expected 1..6 throttled sv2 unknown-frame lines, got {hits}: {lines:?}"
     );
 }

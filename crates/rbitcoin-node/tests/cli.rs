@@ -2432,4 +2432,93 @@ fn log_categories_flag_conf_override_and_validation() {
         "{}",
         String::from_utf8_lossy(&bad.stderr)
     );
+
+    let smoke_cli = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+            "--no-seeds",
+            "--log-level",
+            "info",
+            "--log-categories",
+            "node",
+        ])
+        .output()
+        .unwrap();
+    let smoke_cli_err = String::from_utf8_lossy(&smoke_cli.stderr);
+    assert!(
+        smoke_cli_err.contains("DEBUG node: RLIMIT_NOFILE"),
+        "expected --log-categories node to enable DEBUG node: {smoke_cli_err}"
+    );
+
+    let conf_node = dir.path().join("node.conf");
+    std::fs::write(&conf_node, "log_categories=node\n").unwrap();
+    let smoke_conf = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+            "--no-seeds",
+            "--conf",
+            conf_node.to_str().unwrap(),
+            "--log-level",
+            "info",
+        ])
+        .output()
+        .unwrap();
+    let smoke_conf_err = String::from_utf8_lossy(&smoke_conf.stderr);
+    assert!(
+        smoke_conf_err.contains("DEBUG node: RLIMIT_NOFILE"),
+        "expected conf log_categories=node to enable DEBUG node: {smoke_conf_err}"
+    );
+
+    let smoke_override = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+            "--no-seeds",
+            "--conf",
+            conf_node.to_str().unwrap(),
+            "--log-level",
+            "info",
+            "--log-categories",
+            "none",
+        ])
+        .output()
+        .unwrap();
+    let smoke_override_err = String::from_utf8_lossy(&smoke_override.stderr);
+    assert!(
+        !smoke_override_err.contains("DEBUG node: RLIMIT_NOFILE"),
+        "expected --log-categories none to override conf: {smoke_override_err}"
+    );
+
+    let conf_bogus = dir.path().join("bogus.conf");
+    std::fs::write(&conf_bogus, "log_categories=bogus\n").unwrap();
+    let bad_conf = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+            "--no-seeds",
+            "--conf",
+            conf_bogus.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_conf.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_conf.stderr).contains("bogus"),
+        "{}",
+        String::from_utf8_lossy(&bad_conf.stderr)
+    );
 }

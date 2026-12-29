@@ -315,6 +315,7 @@ pub async fn run_health(
                         REQUEST_TIMEOUT,
                         DEFAULT_MIN_DRAIN_RATE,
                         None,
+                        None,
                     );
                     conns.0.push(tokio::spawn(async move {
                         let _permit = permit;
