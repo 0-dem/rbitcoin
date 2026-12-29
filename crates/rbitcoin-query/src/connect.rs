@@ -1773,6 +1773,24 @@ impl Query {
         Ok(known)
     }
 
+    /// `None` after a scripthash read fault: the index is degraded and the
+    /// caller must not unlink. A Class A error is not handled here.
+    fn history_key_or_degrade(
+        &self,
+        cache: &mut HashMap<[u8; 32], bool>,
+        sh: &[u8; 32],
+        height: Height,
+    ) -> Result<Option<bool>, QueryError> {
+        match self.history_key(cache, sh) {
+            Ok(known) => Ok(Some(known)),
+            Err(e) if crate::sh_degraded::is_sh_fault(&e) => {
+                self.mark_sh_degraded(&format!("disconnect h={} history read: {e}", height.0));
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn flush_history_block(&self, sh: &[u8; 32], row: &HistoryBlock) -> Result<(), QueryError> {
         if row.rows.is_empty() {
             return Ok(());
@@ -2230,7 +2248,10 @@ impl Query {
             let skip_genesis = history && Some(tx_fk) == genesis;
             for o in &outputs {
                 let sh = script_hash(&o.script);
-                let is_hist = self.history_key(&mut is_history, &sh)?;
+                let Some(is_hist) = self.history_key_or_degrade(&mut is_history, &sh, height)?
+                else {
+                    return Ok(self.freeze_sh_readers());
+                };
                 // ver=3 with maintenance off is the crash window. A create-only
                 // unlink would rewrite that page's totals. Refuse it the same
                 // way connect refuses the plain append. Rows stay put.
@@ -2277,7 +2298,12 @@ impl Query {
                         continue;
                     }
                     let sh = script_hash(&out.script);
-                    if !self.history_key(&mut is_history, &sh)? {
+                    let Some(is_hist) =
+                        self.history_key_or_degrade(&mut is_history, &sh, height)?
+                    else {
+                        return Ok(self.freeze_sh_readers());
+                    };
+                    if !is_hist {
                         continue;
                     }
                     let value = i64::try_from(out.value)
@@ -2312,7 +2338,12 @@ impl Query {
                         continue;
                     }
                     let sh = script_hash(&out.script);
-                    if self.history_key(&mut is_history, &sh)? {
+                    let Some(is_hist) =
+                        self.history_key_or_degrade(&mut is_history, &sh, height)?
+                    else {
+                        return Ok(self.freeze_sh_readers());
+                    };
+                    if is_hist {
                         self.mark_sh_degraded(
                             rbitcoin_store::scripthash_pages::SH_HISTORY_APPEND_NEEDS_DELTA,
                         );

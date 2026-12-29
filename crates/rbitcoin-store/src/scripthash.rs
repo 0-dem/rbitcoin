@@ -201,6 +201,7 @@ thread_local! {
     static FAIL_NEXT_HISTORY_INSTALL_CLEAR: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     static FAIL_NEXT_UTXO_STAMP_CLEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_HISTORY_STATS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(debug_assertions)]
@@ -260,6 +261,29 @@ pub fn fail_next_history_install_clear() {
 #[cfg(debug_assertions)]
 fn take_fail_history_install_clear() -> bool {
     FAIL_NEXT_HISTORY_INSTALL_CLEAR.with(|c| c.replace(false))
+}
+
+/// The next `history_stats` read fails once, as a torn last page would.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_history_stats() {
+    FAIL_NEXT_HISTORY_STATS.with(|c| c.set(true));
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_history_stats() -> bool {
+    FAIL_NEXT_HISTORY_STATS.with(|c| c.replace(false))
+}
+
+fn history_stats_fault() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        take_fail_history_stats()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 fn history_install_clear_fault() -> bool {
@@ -4736,6 +4760,9 @@ impl ScriptHashTable {
 
     /// Last-page stats when `key` is a history extent.
     pub fn history_stats(&self, key: &[u8; 32]) -> Result<Option<ShHistoryStats>, StoreError> {
+        if history_stats_fault() {
+            return Err(StoreError::Corrupt("scripthash history page unreadable"));
+        }
         let Some((ShHeadValue::Extent { last_page }, home)) = self.locate_head(key)? else {
             return Ok(None);
         };

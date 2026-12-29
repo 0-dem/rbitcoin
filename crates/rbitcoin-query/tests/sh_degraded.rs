@@ -90,6 +90,24 @@ fn chain_over((dir, q, key): (TempDir, Query, [u8; 32])) -> (TempDir, Query, Cha
     (dir, q, c, key)
 }
 
+/// A scripthash read that fails while collecting the unlink must not fail
+/// the reorg. The index degrades and the tip still moves.
+#[test]
+fn history_read_error_on_disconnect_degrades_and_the_tip_moves() {
+    let (_dir, q, _c, _key) = heavy_chain("sh-disconnect-history-read");
+    let tip = q.tip_height().expect("tip").0;
+    rbitcoin_store::scripthash::fail_next_history_stats();
+    q.disconnect_tip()
+        .expect("a history read fault does not wedge the reorg");
+    assert_eq!(q.tip_height().map(|h| h.0), Some(tip - 1));
+    let reason = q.sh_degraded_reason().unwrap_or_default();
+    assert!(
+        reason.contains("history page unreadable"),
+        "the history read degrades the index: {reason}"
+    );
+    assert!(!q.sh_history_available());
+}
+
 #[test]
 fn torn_head_disconnect_degrades_instead_of_wedging_and_rebuild_restores() {
     let (_dir, q, mut c, key) = heavy_chain("sh-degraded");
