@@ -610,13 +610,29 @@ impl RpcParams {
         self.get(index, name).and_then(Value::as_array)
     }
 
-    /// Named-only: unknown keys → Core `-8 Unknown named parameter`.
+    /// Named keys checked against `allowed`, the method's parameters in
+    /// positional order, as Core's `transformNamedArguments` does: the first
+    /// one given by name must sit past the `args` list (`-8 specified
+    /// twice`), and an unknown key is `-8 Unknown named parameter`. An entry
+    /// `a|b` is one parameter with two names, as Core writes aliases.
     pub fn reject_unknown(&self, allowed: &[&str]) -> Result<(), Value> {
         let Some(m) = &self.named else {
             return Ok(());
         };
+        let first_named = allowed
+            .iter()
+            .position(|a| a.split('|').any(|n| m.contains_key(n)));
+        if let Some(i) = first_named.filter(|i| *i < self.pos.len()) {
+            return Err(rpc_error(
+                ERR_INVALID_PARAMETER,
+                format!(
+                    "Parameter {} specified twice both as positional and named argument",
+                    allowed[i]
+                ),
+            ));
+        }
         for k in m.keys() {
-            if !allowed.iter().any(|a| *a == k) {
+            if !allowed.iter().any(|a| a.split('|').any(|n| n == k)) {
                 return Err(rpc_error(
                     ERR_INVALID_PARAMETER,
                     format!("Unknown named parameter {k}"),
