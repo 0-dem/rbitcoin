@@ -1248,6 +1248,67 @@ fn history_upgrade_refuses_a_lower_fk_than_the_tail() {
     assert_eq!(after.funded_txo_count, payers);
 }
 
+/// Startup cut the tip under a ver=3 page. The header still counts the cut
+/// block. Open must not serve those totals, and a later re-archive must not
+/// add the same delta again.
+#[test]
+fn open_clamp_degrades_when_history_includes_the_cut_tip() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-open-clamp");
+    let _keep = dir;
+    let (sh, _payers, _first_live) = connect_pinned_megakey(&q, 200);
+    q.index_sh_spends().expect("promotion");
+    assert!(q.store.scripthash.history_marked());
+    let tip = q.tip_height().expect("tip").0;
+    assert!(tip > 3, "the spend sits above the payer block");
+    let before = q
+        .store
+        .scripthash
+        .history_stats(&sh)
+        .unwrap()
+        .expect("ver=3 header before the cut");
+    assert!(before.spent_txo_count > 0, "the header counted the spend");
+    if let Some(aged) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(10)) {
+        *q.sh.last_durable.lock().unwrap() = aged;
+    }
+    q.advance_sh_include_hwm()
+        .expect("durable inclusion watermark");
+    let hwm = q.store.scripthash.include_hwm();
+    let write = rbitcoin_store::ClassCWrite::new();
+    let mut report = rbitcoin_store::integrity::TipRevalidateReport::default();
+    q.store
+        .shrink_tip_to(&write, Some(2), &mut report)
+        .expect("cut the spend and the blocks above it");
+    assert!(report.tip_shrunk);
+    let cap = q.store.fence_max_connected_fk();
+    assert!(
+        hwm > cap,
+        "the cut block is still inside the inclusion watermark: hwm={hwm} cap={cap}"
+    );
+    let still = q
+        .store
+        .scripthash
+        .history_stats(&sh)
+        .unwrap()
+        .expect("shrink leaves the ver=3 page");
+    assert_eq!(still.spent_txo_count, before.spent_txo_count);
+    q.recover_sh_writebehind().expect("open clamp settles");
+    let reason = q.sh_degraded_reason().unwrap_or_default();
+    assert!(
+        reason.contains("history pages"),
+        "a ver=3 header above the cut tip is not served: {reason}"
+    );
+    assert!(!q.sh_history_available());
+    assert_eq!(q.sh_unavailable_message(), "scripthash index rebuilding");
+    let after = q
+        .store
+        .scripthash
+        .history_stats(&sh)
+        .unwrap()
+        .expect("the page is left for rebuild");
+    assert_eq!(after.spent_txo_count, before.spent_txo_count);
+    assert_eq!(q.tip_height().map(|h| h.0), Some(2));
+}
+
 fn header_salted(h: u32, prev: Fk, parent_hash: [u8; 32], salt: u8) -> HeaderRecord {
     let mut header = header_at(h, prev, Some(parent_hash));
     header.merkle_root[5] = salt;

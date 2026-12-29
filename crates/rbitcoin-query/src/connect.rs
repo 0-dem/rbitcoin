@@ -1905,7 +1905,10 @@ impl Query {
             return Ok(());
         }
         let _appender = self.sh.appender.lock().unwrap();
-        if self.store.scripthash.has_durable_index() {
+        // A packed head clamps a watermark that survived a tip cut. A ver=3
+        // page does too: its totals still count the cut block, and the next
+        // archive of that block would append the delta again.
+        if self.store.scripthash.has_durable_index() || self.store.scripthash.history_marked() {
             self.clamp_sh_watermark_at_open();
             if self.sh_degraded() {
                 return Ok(());
@@ -1928,6 +1931,15 @@ impl Query {
                 // `discard_unproven_scripthash_head` to wipe and recollect.
                 let max_wm = hwm.max(seal);
                 if max_wm > cap && max_wm <= count {
+                    // The ver=3 header still counts the cut block. A reader
+                    // would answer from those totals, and the re-archived
+                    // block would append the same delta again. ver=2 checks
+                    // confirmation as it walks, so only a history page degrades.
+                    if self.store.scripthash.history_marked() {
+                        self.mark_sh_degraded(
+                            "open clamp: history pages still include a block above the tip",
+                        );
+                    }
                     self.clamp_sh_inclusion_watermark_at(cap, "open");
                 }
             }
