@@ -3478,15 +3478,14 @@ impl Query {
                 return Ok((fks, false));
             }
             if on_pending {
+                // HeightAsc already returned. Newest-first keeps the queued
+                // rows that are still older, then fills from the durable tail.
                 let older: Vec<Fk> = pending
                     .iter()
                     .copied()
                     .filter(|fk| fk.0 < cursor.0)
                     .collect();
-                let fks = match filter.order {
-                    HistoryOrder::NewestFirst => self.newest_with_pending(walk, limit, &older)?,
-                    HistoryOrder::HeightAsc => self.oldest_with_pending(walk, limit, &older)?,
-                };
+                let fks = self.newest_with_pending(walk, limit, &older)?;
                 return Ok((fks, false));
             }
             if !filter.after_absent_keeps_older {

@@ -1540,6 +1540,252 @@ fn history_page_keeps_a_queued_row_older_than_a_lower_fk_cursor() {
     );
 }
 
+/// A queued suffix is cut by chain order. A cursor on that suffix, a cursor
+/// past it, and a cursor that sits in a gap of the durable list each keep a
+/// different page.
+#[allow(clippy::cognitive_complexity)] // one suffix, each cursor order
+#[test]
+fn history_page_cuts_a_queued_suffix_by_chain_order() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-queued-cut");
+    let _keep = dir;
+    let script_a = vec![0x51];
+    let script_d = vec![0x54];
+    let script_f = vec![0x53];
+    let payers = SH_MEGAKEY_MIN_FKS;
+    let header0 = header_at(0, Fk::NULL, None);
+    let genesis = tx_at(
+        0,
+        0xcb,
+        vec![coinbase_in(0)],
+        vec![OutputRecord::unspent(COIN, script_f.clone())],
+    );
+    q.set_genesis_coinbase_txid(genesis.tx.txid);
+    let prev0 = q
+        .connect_block(Height(0), &header0, &[genesis])
+        .expect("genesis");
+    let header1 = header_at(1, prev0, Some(header0.hash));
+    let h1 = q
+        .commit_class_a_only(&header1, &[])
+        .expect("height 1 header");
+    let mut fund_outs = Vec::with_capacity(payers as usize);
+    for _ in 0..payers {
+        fund_outs.push(OutputRecord::unspent(COIN, script_f.clone()));
+    }
+    let fund = tx_at(0, 0xcc, vec![coinbase_in(1)], fund_outs);
+    let fund_txid = fund.tx.txid;
+    let mut txs = vec![fund];
+    let gap = tx_at(
+        1,
+        0xdd,
+        vec![coinbase_in(4)],
+        vec![OutputRecord::unspent(COIN, script_d.clone())],
+    );
+    let gap_txid = gap.tx.txid;
+    let first = tx_at(
+        1,
+        0xcc,
+        vec![InputRecord {
+            prev_txid: fund_txid,
+            parent: rbitcoin_store::InputParent::Prevout {
+                create_fk: Fk(1),
+                vout: 0,
+            },
+            sequence: u32::MAX,
+            script_sig: vec![1],
+            witness: vec![],
+        }],
+        vec![OutputRecord::unspent(COIN, script_a.clone())],
+    );
+    let first_txid = first.tx.txid;
+    txs.push(first);
+    txs.push(gap);
+    let mut second_txid = [0u8; 32];
+    let mut last_txid = [0u8; 32];
+    for i in 2..=payers {
+        let payer = tx_at(
+            i,
+            0xcc,
+            vec![InputRecord {
+                prev_txid: fund_txid,
+                parent: rbitcoin_store::InputParent::Prevout {
+                    create_fk: Fk(1),
+                    vout: i - 1,
+                },
+                sequence: u32::MAX,
+                script_sig: vec![i as u8],
+                witness: vec![],
+            }],
+            vec![OutputRecord::unspent(COIN, script_a.clone())],
+        );
+        if i == 2 {
+            second_txid = payer.tx.txid;
+        }
+        if i == payers {
+            last_txid = payer.tx.txid;
+        }
+        txs.push(payer);
+    }
+    q.connect_block(Height(1), &header1, &txs)
+        .expect("parent block connects");
+    let sh_a = script_hash(&script_a);
+    q.index_sh_spends().expect("promotion");
+    let durable = q.store.scripthash.create_fks(&sh_a).unwrap();
+    assert_eq!(
+        durable.len(),
+        payers as usize,
+        "the gap tx is not a history row"
+    );
+    let oldest = durable[0];
+    let newest = *durable.last().expect("a payer");
+    let first_fk = q
+        .store
+        .get_fk_by_txid_tip(&first_txid)
+        .expect("first fk")
+        .expect("first payer confirmed");
+    let second_fk = q
+        .store
+        .get_fk_by_txid_tip(&second_txid)
+        .expect("second fk")
+        .expect("second payer confirmed");
+    assert_eq!(oldest, first_fk, "the list starts at the first payer");
+    let gap_fk = q
+        .store
+        .get_fk_by_txid_tip(&gap_txid)
+        .expect("gap fk")
+        .expect("gap confirmed");
+    assert!(
+        first_fk.0 < gap_fk.0 && gap_fk.0 < second_fk.0,
+        "the gap sits between the first two payers"
+    );
+    let header2 = header_at(2, h1, Some(header1.hash));
+    let h2 = q
+        .commit_class_a_only(&header2, &[])
+        .expect("height 2 header");
+    let foreign = tx_at(
+        1,
+        0xd1,
+        vec![coinbase_in(2)],
+        vec![OutputRecord::unspent(COIN, script_d.clone())],
+    );
+    let foreign_txid = foreign.tx.txid;
+    let pay1 = tx_at(
+        1,
+        0xd2,
+        vec![coinbase_in(5)],
+        vec![OutputRecord::unspent(COIN, script_a.clone())],
+    );
+    let pay1_txid = pay1.tx.txid;
+    let pay2 = tx_at(
+        1,
+        0xd3,
+        vec![coinbase_in(6)],
+        vec![OutputRecord::unspent(COIN, script_a.clone())],
+    );
+    let pay2_txid = pay2.tx.txid;
+    q.commit_class_a_only(&header2, &[foreign, pay1, pay2])
+        .expect("queued suffix archives");
+    let body = q
+        .store
+        .header_txs
+        .get_list(h2)
+        .unwrap()
+        .expect("queued body");
+    assert_eq!(body.len(), 3, "the suffix is the three archived txs");
+    let foreign_fk = body[0];
+    let pay1_fk = body[1];
+    let pay2_fk = body[2];
+    assert!(
+        foreign_fk.0 > newest.0,
+        "the suffix starts above the durable tail"
+    );
+    q.confirm_block(Height(2), &header2.hash)
+        .expect("suffix confirms");
+    assert!(
+        !q.store
+            .scripthash
+            .create_fks(&sh_a)
+            .unwrap()
+            .contains(&pay1_fk),
+        "the suffix is still queued"
+    );
+    let view = q.pin_sh_chain_view().unwrap().expect("queued tip");
+    let rows = |after: Option<[u8; 32]>, keeps: bool, limit: usize, order| {
+        let filter = rbitcoin_query::HistoryFilter {
+            after_txid: after,
+            after_absent_keeps_older: keeps,
+            limit: Some(limit),
+            order,
+            ..rbitcoin_query::HistoryFilter::open()
+        };
+        q.scripthash_history_summary_filtered_in(&sh_a, &filter, &view)
+            .expect("history page")
+    };
+    let asc = rbitcoin_query::HistoryOrder::HeightAsc;
+    let newest_first = rbitcoin_query::HistoryOrder::NewestFirst;
+
+    let page = rows(None, false, 1, asc);
+    assert!(!page.cursor_missing);
+    assert_eq!(
+        page.rows[0].tx_fk, oldest,
+        "no cursor starts at the oldest row"
+    );
+
+    let page = rows(None, false, 1, newest_first);
+    assert_eq!(
+        page.rows[0].tx_fk, pay2_fk,
+        "no cursor ends at the queued tip"
+    );
+
+    let page = rows(Some(pay1_txid), false, 1, asc);
+    assert!(!page.cursor_missing, "the first queued row is on this key");
+    assert_eq!(page.rows[0].tx_fk, pay2_fk, "the next queued row follows");
+
+    let page = rows(Some(pay2_txid), false, 2, newest_first);
+    assert!(!page.cursor_missing, "the queued tip is on this key");
+    assert_eq!(
+        page.rows.iter().map(|row| row.tx_fk).collect::<Vec<_>>(),
+        vec![pay1_fk, newest],
+        "newer-first from the queued tip is the prior queued row, then the durable tail"
+    );
+
+    let page = rows(Some(last_txid), false, 2, asc);
+    assert!(!page.cursor_missing, "the durable tail is on this key");
+    assert_eq!(
+        page.rows.iter().map(|row| row.tx_fk).collect::<Vec<_>>(),
+        vec![pay1_fk, pay2_fk],
+        "forward from the durable tail continues into the queued suffix"
+    );
+
+    let page = rows(Some(second_txid), false, 1, newest_first);
+    assert!(!page.cursor_missing);
+    assert_eq!(
+        page.rows[0].tx_fk, oldest,
+        "newer-first from the second payer is the first payer"
+    );
+
+    let page = rows(Some(foreign_txid), false, 1, asc);
+    assert!(page.cursor_missing, "the foreign tx pays another script");
+    assert!(page.rows.is_empty(), "a missing cursor clears the page");
+
+    let page = rows(Some(foreign_txid), true, 1, asc);
+    assert!(page.cursor_missing);
+    assert_eq!(
+        page.rows[0].tx_fk, oldest,
+        "the foreign cursor is newer than the durable list, so the oldest row stays"
+    );
+
+    let page = rows(Some(gap_txid), false, 1, asc);
+    assert!(page.cursor_missing, "the gap tx is not on this key");
+    assert!(page.rows.is_empty());
+
+    let page = rows(Some(gap_txid), true, 1, asc);
+    assert!(page.cursor_missing);
+    assert_eq!(
+        page.rows[0].tx_fk, oldest,
+        "a gap cursor keeps the payer that landed before it"
+    );
+}
+
 /// A torn history page is an index fault. Disconnect still moves the tip.
 #[test]
 fn history_page_read_fault_does_not_fail_disconnect() {
