@@ -339,14 +339,15 @@ fn sample_stats() -> ShHistoryStats {
         funded_txo_sum: 9_000_000,
         spent_txo_count: 240,
         spent_txo_sum: 8_000_000,
+        unordered: false,
     }
 }
 
 #[test]
 fn sh_page_ver3_history_roundtrip_keeps_ver2() {
     assert_eq!(SH_PAGE_HISTORY_VER, 3);
-    assert_eq!(SH_PAGE_HISTORY_HEADER_LEN, 52);
-    assert_eq!(SH_PAGE_HISTORY_STREAM_MAX, SH_PAGE_SIZE - 52);
+    assert_eq!(SH_PAGE_HISTORY_HEADER_LEN, 56);
+    assert_eq!(SH_PAGE_HISTORY_STREAM_MAX, SH_PAGE_SIZE - 56);
 
     let ents: Vec<_> = (1u64..=3).map(Fk).collect();
     let stats = sample_stats();
@@ -466,6 +467,7 @@ fn sh_page_ver3_append_bumps_tx_count_and_add_stats_skips_it() {
         funded_txo_sum: 50,
         spent_txo_count: 1,
         spent_txo_sum: -10,
+        unordered: false,
     };
     sh_page_add_stats(&mut full, &delta).unwrap();
     let summed = sh_page_history_stats(&full).unwrap();
@@ -485,6 +487,7 @@ fn sh_page_ver3_append_bumps_tx_count_and_add_stats_skips_it() {
         funded_txo_sum: i64::MAX,
         spent_txo_count: 0,
         spent_txo_sum: i64::MIN,
+        unordered: false,
     };
     sh_page_set_history(&mut full, &overflow).unwrap();
     let bump = ShHistoryStats {
@@ -493,6 +496,7 @@ fn sh_page_ver3_append_bumps_tx_count_and_add_stats_skips_it() {
         funded_txo_sum: 0,
         spent_txo_count: 0,
         spent_txo_sum: 0,
+        unordered: false,
     };
     match sh_page_add_stats(&mut full, &bump) {
         Err(StoreError::Corrupt(m)) => assert!(m.contains("stat overflow"), "{m}"),

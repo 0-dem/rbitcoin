@@ -395,6 +395,7 @@ fn history_upgrade_publishes_when_no_candidate_is_installed() {
                 funded_txo_sum: 0,
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
+                unordered: false,
             },
         )
         .expect("a finished key is already ver=3");
@@ -431,6 +432,7 @@ fn history_page_without_the_schema_refuses_the_disconnect() {
                 funded_txo_sum: coin * i64::from(n),
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
+                unordered: false,
             },
         )
         .expect("history page without a schema publish");
@@ -476,6 +478,7 @@ fn history_page_without_the_schema_refuses_a_spend_only_block() {
                 funded_txo_sum: coin * i64::from(n),
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
+                unordered: false,
             },
         )
         .expect("history page without a schema publish");
@@ -551,6 +554,7 @@ fn history_install_rewrites_a_promoted_key_below_the_floor() {
                 funded_txo_sum: coin * i64::from(n),
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
+                unordered: false,
             },
         )
         .expect("promoted list");
@@ -567,6 +571,7 @@ fn history_install_rewrites_a_promoted_key_below_the_floor() {
                 funded_txo_sum: coin,
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
+                unordered: false,
             },
         )
         .expect("a promoted key may shrink under the floor");
@@ -591,6 +596,7 @@ fn history_install_rewrites_a_promoted_key_below_the_floor() {
                 funded_txo_sum: coin,
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
+                unordered: false,
             },
         )
         .expect_err("a new key stays at the floor");
@@ -632,6 +638,7 @@ fn history_page_without_the_schema_refuses_the_next_block() {
                 funded_txo_sum: coin * i64::from(n),
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
+                unordered: false,
             },
         )
         .expect("history page without a schema publish");
@@ -841,6 +848,78 @@ fn history_upgrade_merges_a_lower_fk_than_the_tail() {
         .expect("header after the merge");
     assert_eq!(after.tx_count, payers + 1);
     assert_eq!(after.funded_txo_count, payers + 1);
+    assert!(after.unordered, "the lower fk is not chain order");
+    let view = q.pin_sh_chain_view().unwrap().expect("tip");
+    let mut filter = rbitcoin_query::HistoryFilter::esplora_chain_page(None);
+    filter.limit = Some(1);
+    let page = q
+        .scripthash_history_summary_filtered_in(&sh_a, &filter, &view)
+        .unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(
+        page.rows[0].tx_fk, early_fk,
+        "the newest page is the later height"
+    );
+    q.disconnect_tip().expect("disconnect the early block");
+    assert!(!q.sh_degraded(), "a middle history row unlinks");
+    let list = q.store.scripthash.create_fks(&sh_a).unwrap();
+    assert!(!list.contains(&early_fk), "the early block leaves the list");
+    let back = q
+        .store
+        .scripthash
+        .history_stats(&sh_a)
+        .unwrap()
+        .expect("the key stays history");
+    assert_eq!(back.tx_count, payers);
+    assert_eq!(back.funded_txo_count, payers);
+}
+
+/// A torn history page is an index fault. Disconnect still moves the tip.
+#[test]
+fn history_page_read_fault_does_not_fail_disconnect() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-torn-read");
+    let _keep = dir;
+    let built = connect_floor(&q);
+    q.index_sh_spends().expect("promotion");
+    assert!(q
+        .store
+        .scripthash
+        .history_stats(&built.sh_a)
+        .unwrap()
+        .is_some());
+    let root = q.store.path();
+    let mut files = Vec::new();
+    let body = root.join("scripthash.body");
+    if body.is_dir() {
+        for ent in std::fs::read_dir(&body).unwrap() {
+            let path = ent.unwrap().path();
+            if path.is_file() {
+                files.push(path);
+            }
+        }
+    } else if body.is_file() {
+        files.push(body);
+    }
+    let ovf = root.join("scripthash.ovf").join("body");
+    if ovf.is_file() {
+        files.push(ovf);
+    }
+    assert!(!files.is_empty(), "scripthash body");
+    for path in &files {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+    }
+    q.disconnect_tip().expect("torn history read degrades");
+    assert!(q.sh_degraded(), "the index read is a fault");
+    let reason = q.sh_degraded_reason().unwrap_or_default();
+    assert!(
+        reason.contains("disconnect history read"),
+        "reason was {reason}"
+    );
 }
 
 fn header_salted(h: u32, prev: Fk, parent_hash: [u8; 32], salt: u8) -> HeaderRecord {

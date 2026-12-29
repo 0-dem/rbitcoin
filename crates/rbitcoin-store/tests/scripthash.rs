@@ -5001,6 +5001,7 @@ fn check_plan_extent_suffix_and_predecessor() {
         funded_txo_sum: 10,
         spent_txo_count: 1,
         spent_txo_sum: 4,
+        unordered: false,
     };
     let hist = TableFile::create(dir.join("history.body"), TableKind::ScriptHash).unwrap();
     hist.set_logical_len(page * 2).unwrap();
@@ -5040,6 +5041,7 @@ fn history_tail_append_keeps_stats_and_ver2_stays_create_only() {
         funded_txo_sum: 1100,
         spent_txo_count: 7,
         spent_txo_sum: -3,
+        unordered: false,
     };
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();
@@ -5132,6 +5134,7 @@ fn history_extent_refuses_out_of_order_repack_and_appends_forward() {
         funded_txo_sum: 30,
         spent_txo_count: 1,
         spent_txo_sum: 4,
+        unordered: false,
     };
     sh_page_set_history(&mut page, &stats).unwrap();
     t.ovf_file().write_at(last_page, &page).unwrap();
@@ -5180,6 +5183,7 @@ fn history_install_append_and_suffix_unlink_keep_stats() {
         funded_txo_sum: 90,
         spent_txo_count: 1,
         spent_txo_sum: 5,
+        unordered: false,
     };
     t.install_history(&sh, &rows, n as u32, &stats).unwrap();
     assert_eq!(t.create_fks(&sh).unwrap(), rows);
@@ -5302,6 +5306,7 @@ fn install_one_history(
         funded_txo_sum: 90,
         spent_txo_count: 1,
         spent_txo_sum: 5,
+        unordered: false,
     };
     t.install_history(&sh, &rows, n as u32, &stats).unwrap();
     (dir, t, sh, rows, stats)
@@ -5383,6 +5388,7 @@ fn history_install_seals_a_full_ingest_before_it_names_the_home() {
         funded_txo_sum: 1,
         spent_txo_count: 0,
         spent_txo_sum: 0,
+        unordered: false,
     };
     t.install_history(&sh, &rows, n as u32, &stats).unwrap();
     assert_eq!(t.create_fks(&sh).unwrap(), rows);
@@ -5426,6 +5432,7 @@ fn history_append_rejects_a_bad_delta_before_allocating() {
         funded_txo_sum: 1,
         spent_txo_count: 0,
         spent_txo_sum: 0,
+        unordered: false,
     };
     let dir = tmp();
     let t = ScriptHashTable::create_tiny(&dir).unwrap();

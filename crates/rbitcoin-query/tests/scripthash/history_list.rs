@@ -144,6 +144,7 @@ fn install_pair(
         funded_txo_sum: coin * 2,
         spent_txo_count: 0,
         spent_txo_sum: 0,
+        unordered: false,
     };
     q.store
         .scripthash
@@ -377,6 +378,7 @@ fn history_list_nets_a_spend_and_streams_the_list() {
                 funded_txo_sum: coin,
                 spent_txo_count: 1,
                 spent_txo_sum: coin,
+                unordered: false,
             },
         )
         .unwrap();
@@ -482,6 +484,7 @@ fn install_long(q: &rbitcoin_query::Query, sh: &[u8; 32], txids: &[[u8; 32]]) ->
                 funded_txo_sum: coin.saturating_mul(i64::from(n)),
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
+                unordered: false,
             },
         )
         .unwrap();
@@ -657,6 +660,7 @@ fn history_walk_of_an_empty_list_reports_a_moved_view() {
                 funded_txo_sum: 0,
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
+                unordered: false,
             },
         )
         .unwrap();

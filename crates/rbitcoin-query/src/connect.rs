@@ -1737,6 +1737,23 @@ impl Query {
         Ok(known)
     }
 
+    /// `None` means the index read failed. Disconnect degrades and skips the
+    /// unlink. Connect keeps the error so the watermark stays.
+    fn history_key_or_stop(
+        &self,
+        cache: &mut HashMap<[u8; 32], bool>,
+        sh: &[u8; 32],
+    ) -> Result<Option<bool>, QueryError> {
+        match self.history_key(cache, sh) {
+            Ok(known) => Ok(Some(known)),
+            Err(e) if crate::sh_degraded::is_sh_fault(&e) => {
+                self.mark_sh_degraded(&format!("disconnect history read: {e}"));
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn flush_history_block(&self, sh: &[u8; 32], row: &HistoryBlock) -> Result<(), QueryError> {
         if row.rows.is_empty() {
             return Ok(());
@@ -1789,6 +1806,8 @@ impl Query {
         let mut stats = rbitcoin_store::scripthash_pages::sh_history_apply(&stored, &delta)?;
         stats.tx_count = u32::try_from(merged.len())
             .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+        // The new rows sit below the tail, so fk order is not chain order.
+        stats.unordered = true;
         let creates = self
             .store
             .scripthash
@@ -2201,7 +2220,10 @@ impl Query {
             let skip_genesis = history && Some(tx_fk) == genesis;
             for o in &outputs {
                 let sh = script_hash(&o.script);
-                let is_hist = self.history_key(&mut is_history, &sh)?;
+                let Some(is_hist) = self.history_key_or_stop(&mut is_history, &sh)? else {
+                    let freeze = self.freeze_sh_readers();
+                    return Ok(freeze);
+                };
                 // ver=3 with maintenance off is the crash window. A create-only
                 // unlink would rewrite that page's totals. Refuse it the same
                 // way connect refuses the plain append. Rows stay put.
@@ -2248,7 +2270,11 @@ impl Query {
                         continue;
                     }
                     let sh = script_hash(&out.script);
-                    if !self.history_key(&mut is_history, &sh)? {
+                    let Some(is_hist) = self.history_key_or_stop(&mut is_history, &sh)? else {
+                        let freeze = self.freeze_sh_readers();
+                        return Ok(freeze);
+                    };
+                    if !is_hist {
                         continue;
                     }
                     let value = i64::try_from(out.value)
@@ -2283,7 +2309,11 @@ impl Query {
                         continue;
                     }
                     let sh = script_hash(&out.script);
-                    if self.history_key(&mut is_history, &sh)? {
+                    let Some(is_hist) = self.history_key_or_stop(&mut is_history, &sh)? else {
+                        let freeze = self.freeze_sh_readers();
+                        return Ok(freeze);
+                    };
+                    if is_hist {
                         self.mark_sh_degraded(
                             rbitcoin_store::scripthash_pages::SH_HISTORY_APPEND_NEEDS_DELTA,
                         );

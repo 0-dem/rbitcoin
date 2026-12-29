@@ -216,9 +216,24 @@ impl ScriptHashTable {
                 }
             };
         }
+        let mut rest = Vec::new();
+        for (scripthash, (fks, delta, dropped)) in merged {
+            let adjust = HistoryAdjust {
+                delta,
+                dropped_creates: dropped,
+            };
+            if self.history_middle_unlink(&scripthash, &fks)? {
+                self.rewrite_history_removing(&scripthash, &fks, &adjust)?;
+            } else {
+                rest.push((scripthash, fks, delta, dropped));
+            }
+        }
+        if rest.is_empty() {
+            return Ok(());
+        }
         self.dirty_write(|mark| {
             let mut batch = UnlinkBatch::default();
-            for (scripthash, (fks, delta, dropped)) in &merged {
+            for (scripthash, fks, delta, dropped) in &rest {
                 let adjust = HistoryAdjust {
                     delta: *delta,
                     dropped_creates: *dropped,
@@ -227,6 +242,92 @@ impl ScriptHashTable {
             }
             self.finish_unlink_batch(mark, batch)
         })
+    }
+
+    /// The removed fks are not a tail of a history list. A suffix trim would
+    /// drop a row that stays. Create-only keys rewrite; history has to as well.
+    fn history_middle_unlink(&self, key: &[u8; 32], fks: &[Fk]) -> Result<bool, StoreError> {
+        let Some((val, home)) = self.locate_head(key)? else {
+            return Ok(false);
+        };
+        let ShHeadValue::Extent { last_page } = val else {
+            return Ok(false);
+        };
+        let body = self.body_for(key, super::KeyHome::from(home));
+        if !self.extent_is_history(body, last_page)? {
+            return Ok(false);
+        }
+        let mut remove = BTreeSet::new();
+        for fk in fks {
+            if !fk.is_null() {
+                remove.insert(fk.0);
+            }
+        }
+        // Ask only which plan it is. Applying a delta here would reject a
+        // real suffix: this probe has no create count to subtract.
+        Ok(matches!(
+            plan_extent_suffix_inner(body, last_page, &remove, true)?,
+            SuffixPlan::NotSuffix
+        ))
+    }
+
+    /// Drop fks that are not a suffix and write the list back. The flag stays
+    /// set: this list was not chain order.
+    fn rewrite_history_removing(
+        &self,
+        key: &[u8; 32],
+        fks: &[Fk],
+        adjust: &HistoryAdjust,
+    ) -> Result<(), StoreError> {
+        let Some((val, home)) = self.locate_head(key)? else {
+            return Ok(());
+        };
+        if val.is_empty() {
+            return Ok(());
+        }
+        let body = self.body_for(key, super::KeyHome::from(home));
+        let mut remove = BTreeSet::new();
+        for fk in fks {
+            if !fk.is_null() {
+                remove.insert(fk.0);
+            }
+        }
+        let mut live = self.collect_entries_from(body, &val)?;
+        let before = live.len();
+        live.retain(|fk| !remove.contains(&fk.0));
+        let removed = (before - live.len()) as u64;
+        if removed != remove.len() as u64 {
+            return Err(StoreError::Corrupt(SH_HISTORY_UNLINK_DELTA_MISMATCH));
+        }
+        if live.is_empty() {
+            self.defer_full_unlink(key, home, val, removed);
+            return Ok(());
+        }
+        let old = self.history_stats(key)?.ok_or(StoreError::Corrupt(
+            "scripthash history unlink on a create-only extent",
+        ))?;
+        let removed_n = u32::try_from(removed)
+            .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+        let drop_creates = adjust.dropped_creates.unwrap_or(removed_n);
+        if drop_creates > removed_n {
+            return Err(StoreError::Corrupt(SH_HISTORY_UNLINK_CREATES));
+        }
+        let mut stats = sh_history_apply(&old, &adjust.delta)?;
+        stats.tx_count = old
+            .tx_count
+            .checked_sub(removed_n)
+            .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+        stats.unordered = true;
+        let creates = self
+            .create_count(key)?
+            .checked_sub(drop_creates)
+            .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+        if u64::from(creates) > u64::from(stats.tx_count) {
+            return Err(StoreError::Corrupt(
+                "scripthash history create count exceeds the row list",
+            ));
+        }
+        self.install_history(key, &live, creates, &stats)
     }
 
     fn extent_is_history(&self, body: &TableFile, last_page: u64) -> Result<bool, StoreError> {

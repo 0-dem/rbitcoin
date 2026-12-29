@@ -3549,6 +3549,30 @@ impl Query {
         filter: &HistoryFilter,
         view: &ChainView,
     ) -> Result<FilteredHistory<ScriptHashHistoryItem>, QueryError> {
+        // A lower fk merged into the list is not chain order. Seek would
+        // return the wrong page. Sort this key by height instead.
+        let unordered = self.sh_read_latching(|| {
+            Ok(self
+                .store
+                .scripthash
+                .history_stats(scripthash)?
+                .is_some_and(|stats| stats.unordered))
+        })?;
+        if unordered {
+            let mut owned = filter.clone();
+            if owned.after_at.is_none() && owned.after_txid.is_some() {
+                let Some(scan) = self.newest_page_scan(&owned, view)? else {
+                    return Ok(FilteredHistory {
+                        rows: Vec::new(),
+                        cursor_missing: true,
+                    });
+                };
+                owned.after_at = scan.after.map(|fk| (i64::from(scan.high), fk));
+            }
+            let fks = self.history_fks_through(scripthash, view)?;
+            let strong = self.history_strong_prefix(&fks, view, None)?;
+            return self.chain_order_page(strong, &owned);
+        }
         if let Some(page) = self.seek_limited_history(scripthash, filter, view)? {
             return Ok(page);
         }
@@ -3609,6 +3633,70 @@ impl Query {
             }
         }
         Ok(strong)
+    }
+
+    /// Page a list whose fk order is not chain order. `fks` are the confirmed
+    /// rows. Height, then fk, is the block position.
+    fn chain_order_page(
+        &self,
+        fks: Vec<Fk>,
+        filter: &HistoryFilter,
+    ) -> Result<FilteredHistory<ScriptHashHistoryItem>, QueryError> {
+        let heights = self.store.tx_height_get_batch(&fks)?;
+        if heights.len() != fks.len() {
+            return Err(StoreError::Corrupt(
+                "invariant: SH history height batch length",
+            ));
+        }
+        let mut keyed: Vec<(u32, Fk)> = fks
+            .iter()
+            .zip(heights)
+            .map(|(fk, height)| (height.unwrap_or(0), *fk))
+            .collect();
+        keyed.sort_by_key(|(height, fk)| (*height, fk.0));
+        let from = filter.from_height;
+        keyed.retain(|(height, _)| {
+            if *height < from {
+                return false;
+            }
+            !filter.to_height.is_some_and(|to| i64::from(*height) >= to)
+        });
+        let mut cursor_missing = false;
+        if filter.after_txid.is_some() {
+            let Some((high, cursor)) = filter.after_at else {
+                return Ok(FilteredHistory {
+                    rows: Vec::new(),
+                    cursor_missing: true,
+                });
+            };
+            if let Some(pos) = keyed.iter().position(|(_, fk)| *fk == cursor) {
+                keyed = match filter.order {
+                    HistoryOrder::HeightAsc => keyed.split_off(pos + 1),
+                    HistoryOrder::NewestFirst => {
+                        keyed.truncate(pos);
+                        keyed
+                    }
+                };
+            } else if filter.after_absent_keeps_older {
+                let cut = u32::try_from(high).unwrap_or(0);
+                keyed.retain(|(height, fk)| *height < cut || (*height == cut && fk.0 < cursor.0));
+                cursor_missing = true;
+            } else {
+                keyed.clear();
+                cursor_missing = true;
+            }
+        }
+        if filter.order == HistoryOrder::NewestFirst {
+            keyed.reverse();
+        }
+        if let Some(limit) = filter.limit {
+            keyed.truncate(limit);
+        }
+        let rows = keyed.into_iter().map(|(_, fk)| fk).collect::<Vec<_>>();
+        Ok(FilteredHistory {
+            rows: self.history_items_of(&rows)?,
+            cursor_missing,
+        })
     }
 
     /// The edge of a limited page: list order is chain order, so the page is

@@ -56,10 +56,22 @@ struct Acc {
     funded_sum: i64,
     spent_n: u32,
     spent_sum: i64,
+    /// A later height carried a lower fk. The list is not chain order.
+    disordered: bool,
+    chain_max: u64,
 }
 
 impl Acc {
+    fn note_order(&mut self, fk: Fk) {
+        if fk.0 < self.chain_max {
+            self.disordered = true;
+        } else if fk.0 > self.chain_max {
+            self.chain_max = fk.0;
+        }
+    }
+
     fn note_fund(&mut self, fk: Fk, value: u64) -> Result<(), StoreError> {
+        self.note_order(fk);
         self.rows.insert(fk.0, true);
         self.funded_n = self
             .funded_n
@@ -75,6 +87,7 @@ impl Acc {
     }
 
     fn note_spend(&mut self, fk: Fk, value: u64) -> Result<(), StoreError> {
+        self.note_order(fk);
         self.rows.entry(fk.0).or_insert(false);
         self.spent_n = self
             .spent_n
@@ -262,6 +275,7 @@ impl Query {
                     funded_txo_sum: acc.funded_sum,
                     spent_txo_count: acc.spent_n,
                     spent_txo_sum: acc.spent_sum,
+                    unordered: acc.disordered,
                 };
                 self.store
                     .scripthash

@@ -17,9 +17,11 @@
 //! `ver=2` is the extent last page. Bytes 8..24 are `extent_base`, `extent_n`,
 //! and the create count (`0` = unknown). Its stream starts at 24 (max 4072).
 //! `ver=3` is that same prefix plus chain stats at 24..52 (`tx_count`, funded
-//! and spent output counts and sums). Its stream starts at 52 (max 4044) and
-//! is one fk per transaction, create or spend, with no per-entry tag. Bit 63
-//! stays clear on every fk. A `ver=2` page is create-only.
+//! and spent output counts and sums) and a flags word at 52..56. Its stream
+//! starts at 56 (max 4040) and is one fk per transaction, create or spend,
+//! with no per-entry tag. Bit 63 stays clear on every fk. Flag bit 0 means
+//! the fk list is not chain order, so a page seek must not use it. A `ver=2`
+//! page is create-only.
 //!
 //! [`SH_PAGE_FK_CAP`] = 511 is the raw-u64 historical fill. Delta pages hold
 //! more when gaps are small (page full when the next uleb does not fit).
@@ -84,8 +86,12 @@ pub const SH_HISTORY_UNLINK_DELTA_MISMATCH: &str =
 /// `dropped_creates` is larger than the suffix the plan removed.
 pub const SH_HISTORY_UNLINK_CREATES: &str =
     "scripthash history unlink create count exceeds the removed rows";
-/// `ver=3` header: the 24 B extent prefix plus 28 B of chain stats.
-pub const SH_PAGE_HISTORY_HEADER_LEN: usize = 52;
+/// `ver=3` header: the 24 B extent prefix, 28 B of chain stats, and 4 B of flags.
+pub const SH_PAGE_HISTORY_HEADER_LEN: usize = 56;
+/// Flags word. Bit 0: the fk list is not chain order.
+pub const SH_PAGE_OFF_HISTORY_FLAGS: usize = 52;
+/// The fk list is not height order. A limited page falls back to the full list.
+pub const SH_HISTORY_FLAG_UNORDERED: u32 = 1;
 /// `tx_count` (u32 LE). One per history row, not per output.
 pub const SH_PAGE_OFF_TX_COUNT: usize = 24;
 /// Funded output count (u32 LE).
@@ -111,6 +117,8 @@ pub struct ShHistoryStats {
     pub funded_txo_sum: i64,
     pub spent_txo_count: u32,
     pub spent_txo_sum: i64,
+    /// The stored fk order is not chain order. Seek falls back to the full list.
+    pub unordered: bool,
 }
 
 /// Signed change to the four output totals. Row count moves with the fk list.
@@ -146,6 +154,7 @@ pub fn sh_history_apply(
             .spent_txo_sum
             .checked_add(delta.spent_txo_sum)
             .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?,
+        unordered: stats.unordered,
     })
 }
 
@@ -164,11 +173,13 @@ const _: () = assert!(SH_PAGE_EXTENT_HEADER_LEN == 24);
 #[doc(hidden)]
 const _: () = assert!(SH_PAGE_EXTENT_STREAM_MAX == 4072);
 #[doc(hidden)]
-const _: () = assert!(SH_PAGE_HISTORY_HEADER_LEN == 52);
+const _: () = assert!(SH_PAGE_HISTORY_HEADER_LEN == 56);
 #[doc(hidden)]
-const _: () = assert!(SH_PAGE_OFF_SPENT_TXO_SUM + 8 == SH_PAGE_HISTORY_HEADER_LEN);
+const _: () = assert!(SH_PAGE_OFF_SPENT_TXO_SUM + 8 == SH_PAGE_OFF_HISTORY_FLAGS);
 #[doc(hidden)]
-const _: () = assert!(SH_PAGE_HISTORY_STREAM_MAX == 4044);
+const _: () = assert!(SH_PAGE_OFF_HISTORY_FLAGS + 4 == SH_PAGE_HISTORY_HEADER_LEN);
+#[doc(hidden)]
+const _: () = assert!(SH_PAGE_HISTORY_STREAM_MAX == 4040);
 
 /// Require a full 4 KiB page buffer (rejects unaligned / short slices).
 #[inline]
@@ -396,6 +407,13 @@ fn sh_page_write_history_stats(page: &mut [u8; SH_PAGE_SIZE], stats: &ShHistoryS
         .copy_from_slice(&stats.spent_txo_count.to_le_bytes());
     page[SH_PAGE_OFF_SPENT_TXO_SUM..SH_PAGE_OFF_SPENT_TXO_SUM + 8]
         .copy_from_slice(&stats.spent_txo_sum.to_le_bytes());
+    let flags = if stats.unordered {
+        SH_HISTORY_FLAG_UNORDERED
+    } else {
+        0
+    };
+    page[SH_PAGE_OFF_HISTORY_FLAGS..SH_PAGE_OFF_HISTORY_FLAGS + 4]
+        .copy_from_slice(&flags.to_le_bytes());
 }
 
 fn sh_page_bump_tx_count(page: &mut [u8; SH_PAGE_SIZE]) -> Result<(), StoreError> {
@@ -421,10 +439,11 @@ pub fn sh_page_history_stats(page: &[u8; SH_PAGE_SIZE]) -> Option<ShHistoryStats
         funded_txo_sum: sh_page_read_i64(page, SH_PAGE_OFF_FUNDED_TXO_SUM),
         spent_txo_count: le_u32!(page, 40),
         spent_txo_sum: sh_page_read_i64(page, SH_PAGE_OFF_SPENT_TXO_SUM),
+        unordered: le_u32!(page, 52) & SH_HISTORY_FLAG_UNORDERED != 0,
     })
 }
 
-/// Stamp `ver=3` and `stats`. A `ver=2` stream is moved from byte 24 to byte 52.
+/// Stamp `ver=3` and `stats`. A `ver=2` stream is moved from byte 24 to byte 56.
 ///
 /// A stream that does not fit in the shorter history cap leaves the page
 /// unchanged. A page that is already `ver=3` keeps its stream and replaces
@@ -486,6 +505,7 @@ pub fn sh_page_add_stats(
             .spent_txo_sum
             .checked_add(delta.spent_txo_sum)
             .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?,
+        unordered: stats.unordered,
     };
     sh_page_write_history_stats(page, &next);
     Ok(())
