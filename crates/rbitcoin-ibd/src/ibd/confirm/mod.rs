@@ -3744,7 +3744,7 @@ pub fn spawn_confirm_engine(
                                 .map(|(_, _, w)| w.n_inputs)
                                 .collect();
                             let t_kind = Instant::now();
-                            let kinds: Vec<bool> = match wave
+                            let mut kinds: Vec<bool> = match wave
                                 .items
                                 .iter()
                                 .map(|(_, _, w)| hub.query.header_has_class_a_body(w.header_fk))
@@ -3762,6 +3762,27 @@ pub fn spawn_confirm_engine(
                                     continue;
                                 }
                             };
+                            if kinds.iter().any(|&has_body| has_body) {
+                                let fks: Vec<rbitcoin_primitives::Fk> = wave
+                                    .items
+                                    .iter()
+                                    .filter_map(|(_, _, w)| {
+                                        rbitcoin_primitives::Fk::new(w.header_fk)
+                                    })
+                                    .collect();
+                                if let Err(e) = hub.query.clear_stale_archived_bodies(&fks) {
+                                    warn!("ibd: stale archived body clear: {e}");
+                                } else if let Ok(again) = wave
+                                    .items
+                                    .iter()
+                                    .map(|(_, _, w)| {
+                                        hub.query.header_has_class_a_body(w.header_fk)
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()
+                                {
+                                    kinds = again;
+                                }
+                            }
                             confirm_thr_stats::add_lookup_other(&stats, t_kind.elapsed());
                             if kinds.iter().any(|&has_body| has_body) {
                                 let archived: Vec<u32> = wave

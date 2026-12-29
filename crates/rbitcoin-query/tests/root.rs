@@ -1084,6 +1084,39 @@ fn clear_archived_body_drops_the_later_suffix() {
     assert!(!q.clear_archived_body(&hash1).unwrap());
 }
 
+/// A child archived before its parent keeps a lower create fk. Planning that
+/// pair clears the child before confirm. The parent body stays.
+#[test]
+fn stale_child_body_clears_before_confirm() {
+    let (_dir, q) = temp_query("stale-child-body");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash0 = h0.hash;
+    let fk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let (h1, t1) = coinbase_block(1, fk0, Some(hash0));
+    let hash1 = h1.hash;
+    let fk1 = q.commit_class_a_only(&h1, &[]).unwrap();
+    let (h2, t2) = coinbase_block(2, fk1, Some(hash1));
+    let fk2 = q.commit_class_a_only(&h2, &[t2]).unwrap();
+    let early = q.store().header_txs.get_range(fk2).unwrap().unwrap().0;
+    q.connect_block(Height(1), &h1, &[t1]).unwrap();
+    let (parent_first, parent_n) = q.store().header_txs.get_range(fk1).unwrap().unwrap();
+    let parent_last = parent_first.0 + u64::from(parent_n) - 1;
+    assert!(
+        early.0 <= parent_last,
+        "the child was archived below the parent"
+    );
+    assert!(q.store().header_txs.has_body(fk2).unwrap());
+    assert!(q.clear_stale_archived_bodies(&[fk1, fk2]).unwrap());
+    assert!(
+        q.store().header_txs.has_body(fk1).unwrap(),
+        "the parent body is the one confirm keeps"
+    );
+    assert!(
+        !q.store().header_txs.has_body(fk2).unwrap(),
+        "the stale child is cleared before it is planned"
+    );
+}
+
 /// A head with no include mark and no SEAL proves nothing. Recovery must
 /// not walk the chain from height 0. Tip entry deletes that head and
 /// materializes from Class A. A mark written with the head still names the

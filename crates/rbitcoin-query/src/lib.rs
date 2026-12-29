@@ -4919,6 +4919,39 @@ impl Query {
         }
     }
 
+    /// A stored body whose first create fk is not above its parent's last fk
+    /// is cleared, with every later body on that prefix, before confirm plans
+    /// it. `header_fks` is one load batch in height order. Returns whether a
+    /// body was cleared. No channel means this thread stores the clear.
+    #[doc(hidden)]
+    pub fn clear_stale_archived_bodies(&self, header_fks: &[Fk]) -> Result<bool, QueryError> {
+        let mut prev_last: Option<u64> = None;
+        for (i, &hfk) in header_fks.iter().enumerate() {
+            let rec = self.store.headers.get(hfk)?;
+            if i == 0 && !rec.prev_fk.is_null() {
+                if let Some((first, n)) = self.store.header_txs.get_range(rec.prev_fk)? {
+                    if n > 0 && !first.is_null() {
+                        prev_last = Some(first.0 + u64::from(n) - 1);
+                    }
+                }
+            }
+            let range = self.store.header_txs.get_range(hfk)?;
+            if let Some(parent_last) = prev_last {
+                if let Some((first, n)) = range {
+                    if n == 0 || first.is_null() || first.0 <= parent_last {
+                        return self.clear_archived_body(&rec.hash);
+                    }
+                }
+            }
+            if let Some((first, n)) = range {
+                if n > 0 && !first.is_null() {
+                    prev_last = Some(first.0 + u64::from(n) - 1);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Drop Class A body association for `hash` (header row kept; txs not freed).
     ///
     /// Use when reconstruct fails header checks (merkle mismatch): peer re-getdata

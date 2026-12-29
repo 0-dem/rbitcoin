@@ -1108,6 +1108,12 @@ pub fn lookup_bind_archive_plan(
 ) -> Result<(Option<crate::ArchiveWritePlan>, u64, u64), ConfirmError> {
     let t_filter = Instant::now();
     let header_fks: Vec<rbitcoin_primitives::Fk> = metas.iter().map(|m| m.header_fk).collect();
+    // A body that sits at or below its parent is not a successful archive.
+    // Clear it before this batch is planned, so confirm does not take the
+    // hard fk guard as if the block had been re-archived.
+    query
+        .clear_stale_archived_bodies(&header_fks)
+        .map_err(ConfirmError::from)?;
     if query.prune_seqsigwit() {
         for (meta, block) in metas.iter().zip(wire_blocks.iter()) {
             query
