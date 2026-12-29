@@ -830,15 +830,16 @@ fn suffix_header(h: u32, prev: Fk, parent_hash: Option<[u8; 32]>) -> HeaderRecor
     let mut merkle = [0u8; 32];
     merkle[0..4].copy_from_slice(&h.to_le_bytes());
     merkle[4] = 0xcd;
+    let bits = rbitcoin_consensus::REGTEST_POW_BITS;
     let hash = match parent_hash {
         None => merkle,
-        Some(ph) => rbitcoin_store::block_header_hash(1, &ph, &merkle, h + 1, 0x207f_ffff, h),
+        Some(ph) => rbitcoin_store::block_header_hash(1, &ph, &merkle, h + 1, bits, h),
     };
     HeaderRecord {
         prev_fk: prev,
         version: 1,
         timestamp: h + 1,
-        bits: 0x207f_ffff,
+        bits,
         nonce: h,
         merkle_root: merkle,
         hash,
