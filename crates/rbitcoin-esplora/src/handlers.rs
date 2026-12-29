@@ -2575,8 +2575,7 @@ enum BulkPage<T> {
 
 /// A row of a merged multi-script page: its order key and how a second
 /// script's row of the same tx folds into it.
-#[doc(hidden)]
-pub trait BulkRow {
+trait BulkRow {
     /// Height, then position in the block.
     fn key(&self) -> (i64, u64);
     fn txid(&self) -> [u8; 32];
@@ -2616,8 +2615,7 @@ impl BulkRow for ScriptHashTxSummary {
 /// The newest `limit` rows of the script pages added so far, one per tx. The
 /// rows held between two pages are bounded by `limit`, not by the number of
 /// scripts.
-#[doc(hidden)]
-pub struct NewestRows<T> {
+struct NewestRows<T> {
     limit: usize,
     /// Position in `rows` by txid.
     at: HashMap<[u8; 32], usize>,
@@ -2625,8 +2623,7 @@ pub struct NewestRows<T> {
 }
 
 impl<T: BulkRow> NewestRows<T> {
-    #[must_use]
-    pub fn new(limit: usize) -> Self {
+    fn new(limit: usize) -> Self {
         Self {
             limit,
             at: HashMap::new(),
@@ -2636,7 +2633,7 @@ impl<T: BulkRow> NewestRows<T> {
 
     /// Fold one script's page in. A tx cut here stays out: a later script's
     /// row of it has the same key, and the oldest row kept only gets newer.
-    pub fn add_page(&mut self, items: Vec<T>) {
+    fn add_page(&mut self, items: Vec<T>) {
         for item in items {
             match self.at.entry(item.txid()) {
                 std::collections::hash_map::Entry::Occupied(at) => {
@@ -2655,18 +2652,12 @@ impl<T: BulkRow> NewestRows<T> {
         }
     }
 
-    #[must_use]
-    pub fn held(&self) -> usize {
-        self.rows.len()
-    }
-
     fn sort(&mut self) {
         self.rows.sort_by_key(|row| std::cmp::Reverse(row.key()));
     }
 
     /// The rows, newest first.
-    #[must_use]
-    pub fn finish(mut self) -> Vec<T> {
+    fn finish(mut self) -> Vec<T> {
         self.sort();
         self.rows
     }
@@ -2702,6 +2693,7 @@ fn collect_bulk_pages<T: BulkRow>(
             return Ok(BulkPage::CursorMissing);
         };
         rows.add_page(items);
+        debug_assert!(rows.rows.len() <= rows.limit, "rows held between scripts");
         #[cfg(debug_assertions)]
         fire_after_multi_script_page(query);
         if !view.still_live(query)? {

@@ -3941,37 +3941,6 @@ async fn txs_page_is_fifty_rows_in_all_as_electrs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A post of many scripts holds one page of rows while it reads them, and
-/// still sums each tx over every script, as if all rows were kept.
-#[test]
-fn a_bulk_page_holds_one_page_of_rows_between_scripts() {
-    let row = |tag: u8, height: i64, value: i64| rbitcoin_query::ScriptHashTxSummary {
-        txid: [tag; 32],
-        value,
-        height,
-        tx_fk: Fk(u64::from(tag)),
-    };
-    let mut rows = handlers::NewestRows::new(3);
-    let mut held = Vec::new();
-    for page in [
-        vec![row(5, 50, 1), row(4, 40, 1), row(2, 20, 1)],
-        // Cuts tx 2.
-        vec![row(6, 60, 10), row(4, 40, 10)],
-        // Tx 2 again, and rows whose place moved with the cut.
-        vec![row(5, 50, 100), row(4, 40, 100), row(2, 20, 100)],
-        vec![row(3, 30, 1000)],
-    ] {
-        rows.add_page(page);
-        held.push(rows.held());
-    }
-    assert_eq!(held, [3, 3, 3, 3], "rows held after each script");
-    assert_eq!(
-        rows.finish(),
-        [row(6, 60, 10), row(5, 50, 101), row(4, 40, 111)],
-        "the newest three, summed over every script"
-    );
-}
-
 /// mempool/electrs `e55bd2a` answers `/txs/summary` with
 /// `--rest-default-max-address-summary-txs` rows, default 5000
 /// (`src/config.rs:259-263`; read at `src/rest.rs:1205-1206` for one
@@ -4026,6 +3995,43 @@ async fn txs_summary_page_is_electrs_5000() {
     assert_eq!(st, 200, "{body}");
     assert_eq!(txids_of(&body).len(), 50, "POST cursor rows");
     assert_eq!(txids_of(&body), newest[10..].to_vec(), "POST cursor");
+
+    // Three scripts, one block: `a` is paid by the oldest 5000 txs, `b` by
+    // the two newest, which push the two oldest off the page. `c` is paid
+    // again by one of those two, which stays off, and by two rows that stay
+    // on, which sum both scripts.
+    let [a, b, c] = [0x52u8, 0x53, 0x54].map(|op| bitcoin::ScriptBuf::from_bytes(vec![op]));
+    let pays: Vec<TxApply> = (1..=5002u16)
+        .map(|n| {
+            let mut ta = two_script_pay(0, if n <= 5000 { a.clone() } else { b.clone() });
+            ta.tx.txid[..2].copy_from_slice(&n.to_be_bytes());
+            if [1, 3, 5000].contains(&n) {
+                ta.tx.output_count = 2;
+                ta.outputs.push(OutputRecord::unspent(7, c.to_bytes()));
+            }
+            ta
+        })
+        .collect();
+    let want: Vec<(String, i64)> = (3..=5002usize)
+        .rev()
+        .map(|n| {
+            let both = if [3, 5000].contains(&n) { 7 } else { 0 };
+            (block_hash_hex(&pays[n - 1].tx.txid), 1_0000_0000 + both)
+        })
+        .collect();
+    pad.connect(pays);
+    let shs = [&a, &b, &c].map(|spk| hex_encode(script_hash(spk.as_bytes())));
+    for order in [[0, 1, 2], [2, 1, 0]] {
+        let body = serde_json::to_vec(&json!(order.map(|i: usize| &shs[i]))).unwrap();
+        let (st, body) = http_post(pad.addr, "/scripthashes/txs/summary", &body).await;
+        assert_eq!(st, 200, "{body}");
+        let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
+        let got: Vec<(String, i64)> = rows
+            .iter()
+            .map(|r| (r["txid"].as_str().unwrap().to_owned(), r["value"].as_i64().unwrap()))
+            .collect();
+        assert!(got == want, "{order:?}: {} rows, {:?}", got.len(), got.first());
+    }
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
