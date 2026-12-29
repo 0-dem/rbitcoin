@@ -426,7 +426,6 @@ fn install_floor_history(q: &rbitcoin_query::Query, built: &Built) {
                 funded_txo_sum: coin * i64::from(n),
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
-                unordered: false,
             },
         )
         .expect("history page without a schema publish");
@@ -574,7 +573,6 @@ fn history_publish_keeps_a_packed_spend_only_tail() {
                 funded_txo_sum: coin * i64::from(creates),
                 spent_txo_count: 1,
                 spent_txo_sum: coin,
-                unordered: false,
             },
         )
         .expect("history page ending in a spend");
@@ -1115,11 +1113,10 @@ fn history_upgrade_leaves_a_queued_spender() {
     assert_eq!(applied.spent_txo_sum, coin);
 }
 
-/// A block archived before the block it follows has lower fks. Promotion
-/// of the later-archived parent, then connect of the early block, still
-/// keeps that block on the list.
+/// A block archived before the block it follows has lower fks. Confirm
+/// rejects that inversion. The history list does not merge it in.
 #[test]
-fn history_upgrade_merges_a_lower_fk_than_the_tail() {
+fn history_upgrade_rejects_a_lower_fk_than_the_parent() {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-low-fk");
     let _keep = dir;
     let script_a = vec![0x51];
@@ -1201,23 +1198,30 @@ fn history_upgrade_merges_a_lower_fk_than_the_tail() {
         .unwrap()
         .iter()
         .all(|fk| fk.0 > early_fk.0));
-    q.confirm_block(Height(2), &header2.hash)
-        .expect("early block confirms");
-    q.apply_sh_pending().expect("early block applies");
-    assert!(!q.sh_degraded(), "the lower fk merges");
+    let err = q
+        .confirm_block(Height(2), &header2.hash)
+        .expect_err("a create fk at or below the parent does not confirm");
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Corrupt(msg) if msg.contains("not above parent")),
+        "confirm gate rejected the inversion, got {err:?}"
+    );
+    assert!(
+        !q.sh_degraded(),
+        "the rejected block is not a history fault"
+    );
     let list = q.store.scripthash.create_fks(&sh_a).unwrap();
     assert!(
-        list.contains(&early_fk),
-        "the early block stays on the list"
+        !list.contains(&early_fk),
+        "the early block stays off the list"
     );
     let after = q
         .store
         .scripthash
         .history_stats(&sh_a)
         .unwrap()
-        .expect("header after the merge");
-    assert_eq!(after.tx_count, payers + 1);
-    assert_eq!(after.funded_txo_count, payers + 1);
+        .expect("header unchanged");
+    assert_eq!(after.tx_count, payers);
+    assert_eq!(after.funded_txo_count, payers);
 }
 
 fn header_salted(h: u32, prev: Fk, parent_hash: [u8; 32], salt: u8) -> HeaderRecord {

@@ -996,6 +996,17 @@ impl Query {
         Ok(None)
     }
 
+    /// Last create fk of an archived header: `first_fk + n_txs - 1`.
+    fn header_last_fk(&self, header_fk: Fk) -> Result<Option<u64>, QueryError> {
+        let Some((first, n)) = self.store.header_txs.get_range(header_fk)? else {
+            return Ok(None);
+        };
+        if n == 0 || first.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(first.0.saturating_add(u64::from(n - 1))))
+    }
+
     /// Like [`Self::confirm_blocks_run`], with optional write-batch create pins.
     ///
     /// `create_pins` is `create_fk → CreatePin` for creates committed on this write
@@ -1068,10 +1079,30 @@ impl Query {
 
         // Fence first: missing header_txs is Corrupt. Publishing confirmed[]
         // before extend would leave tip ahead of height_of (leftover TipOnly hole).
+        // A new confirm's first fk is strictly above its parent's last fk.
+        // Open still accepts an inversion that is already on disk.
         let t_tip = std::time::Instant::now();
+        let mut parent_header = match durable_before {
+            Some(tip) => self.store.confirmed.get(tip)?,
+            None => None,
+        };
         for item in items {
+            if let Some(parent) = parent_header {
+                let prev_last = self
+                    .header_last_fk(parent)?
+                    .ok_or(StoreError::Corrupt("confirmed block fk not above parent"))?;
+                let (first, n) = self
+                    .store
+                    .header_txs
+                    .get_range(item.header_fk)?
+                    .ok_or(StoreError::Corrupt("confirmed block fk not above parent"))?;
+                if n == 0 || first.is_null() || first.0 <= prev_last {
+                    return Err(StoreError::Corrupt("confirmed block fk not above parent"));
+                }
+            }
             self.store
                 .height_fence_extend(item.height, item.header_fk)?;
+            parent_header = Some(item.header_fk);
         }
         self.assert_tip_move_reads_held("confirmed[] write");
         self.store.confirmed.set_many(&write, &confirmed_pairs)?;
@@ -1745,66 +1776,42 @@ impl Query {
         if row.rows.is_empty() {
             return Ok(());
         }
-        // Replay of a block already on the list is a no-op. A new block whose
-        // fks sit below the tail is merged. Archive order is not chain order,
-        // so those fks are not a forward suffix and must not be dropped.
-        let have = self.store.scripthash.create_fks(sh)?;
-        let mut fresh: Vec<(u64, bool)> = Vec::new();
-        for (fk, pays) in &row.rows {
-            if have.binary_search_by_key(fk, |row| row.0).is_err() {
-                fresh.push((*fk, *pays));
-            }
+        // Fk order is chain order for a ver=3 list. One last-fk read decides
+        // the block: entirely above the tail appends, entirely at or below
+        // it is a replay, and a straddle is corrupt. ver=2 keys never reach
+        // this function; a missing lower create still rewrites in
+        // `plan_key_creates`.
+        let last = self
+            .store
+            .scripthash
+            .last_create_fk(sh)?
+            .map(|fk| fk.0)
+            .unwrap_or(0);
+        let mut min_fk = u64::MAX;
+        let mut max_fk = 0u64;
+        for (fk, _) in &row.rows {
+            min_fk = min_fk.min(*fk);
+            max_fk = max_fk.max(*fk);
         }
-        if fresh.is_empty() {
+        if max_fk <= last {
             return Ok(());
         }
-        if fresh.len() != row.rows.len() {
+        if min_fk <= last {
             return Err(StoreError::Corrupt(
                 "scripthash history block is not a forward suffix",
             ));
         }
-        let max = have.last().map(|fk| fk.0).unwrap_or(0);
-        let fks: Vec<Fk> = fresh.iter().map(|(fk, _)| Fk(*fk)).collect();
-        let new_creates = fresh.iter().filter(|(_, pays)| *pays).count() as u32;
+        let fks: Vec<Fk> = row.rows.keys().copied().map(Fk).collect();
+        let new_creates = row.rows.values().filter(|pays| **pays).count() as u32;
         let delta = rbitcoin_store::scripthash_pages::ShStatDelta {
             funded_txo_count: row.funded_n,
             funded_txo_sum: row.funded_sum,
             spent_txo_count: row.spent_n,
             spent_txo_sum: row.spent_sum,
         };
-        if fks.iter().all(|fk| fk.0 > max) {
-            self.store
-                .scripthash
-                .append_history(sh, &fks, new_creates, &delta)?;
-            return Ok(());
-        }
-        let mut merged = have;
-        for fk in &fks {
-            let at = merged
-                .binary_search_by_key(&fk.0, |row| row.0)
-                .expect_err("fresh fk is absent");
-            merged.insert(at, *fk);
-        }
-        let stored = self
-            .store
+        self.store
             .scripthash
-            .history_stats(sh)?
-            .ok_or(StoreError::Corrupt("invariant: SH history header missing"))?;
-        let mut stats = rbitcoin_store::scripthash_pages::sh_history_apply(&stored, &delta)?;
-        stats.tx_count = u32::try_from(merged.len())
-            .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
-        let creates = self
-            .store
-            .scripthash
-            .create_count(sh)?
-            .saturating_add(new_creates);
-        let freeze = self.freeze_sh_readers();
-        let wrote = self
-            .store
-            .scripthash
-            .install_history(sh, &merged, creates, &stats);
-        freeze.release();
-        wrote?;
+            .append_history(sh, &fks, new_creates, &delta)?;
         Ok(())
     }
 
