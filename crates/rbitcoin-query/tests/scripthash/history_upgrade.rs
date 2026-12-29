@@ -631,6 +631,60 @@ fn history_publish_keeps_a_packed_spend_only_tail() {
     );
 }
 
+/// A packed ver=3 page that a rebuild wiped is not an error and does not
+/// publish schema 32.
+#[test]
+fn history_publish_skips_a_wiped_packed_page() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-wiped-packed");
+    let _keep = dir;
+    let _clear = ClearInstallHook;
+    let built = connect_floor(&q);
+    install_floor_history(&q, &built);
+    assert_eq!(meta_ver(&q), 31, "install does not publish the schema");
+    q.store
+        .scripthash
+        .seal_ingest()
+        .expect("seal the history key");
+    let mut prev_fk = built.tip_fk;
+    let mut prev_hash = built.tip_hash;
+    for i in 0..7u32 {
+        let height = 2 + i;
+        let header = header_at(height, prev_fk, Some(prev_hash));
+        prev_fk = q
+            .connect_block(
+                Height(height),
+                &header,
+                &[tx_at(
+                    0,
+                    0x80 + i as u8,
+                    vec![coinbase_in(height)],
+                    vec![OutputRecord::unspent(COIN, vec![0x80 + i as u8])],
+                )],
+            )
+            .expect("filler block");
+        prev_hash = header.hash;
+        q.store.scripthash.seal_ingest().expect("seal a filler");
+    }
+    assert!(q.store.scripthash.ovf_l1.lock().unwrap().is_some());
+    let q_ptr = &q as *const rbitcoin_query::Query;
+    rbitcoin_query::sh_promote::set_history_install_hook(Some(Box::new(move || {
+        // SAFETY: `q` outlives the hook. The hook runs on this thread, only
+        // during `index_sh_spends`, and `ClearInstallHook` clears it first.
+        let q = unsafe { &*q_ptr };
+        q.store
+            .scripthash
+            .reinit_empty_for_cold_materialize()
+            .expect("wipe");
+    })));
+    q.index_sh_spends()
+        .expect("a wiped packed page does not fail the pass");
+    assert_eq!(
+        meta_ver(&q),
+        31,
+        "a wiped packed page does not publish schema 32"
+    );
+}
+
 /// A ver=3 page is already on disk and another key is only a candidate.
 /// No watermark means this pass does not scan, and the existing page still
 /// publishes schema 32.
