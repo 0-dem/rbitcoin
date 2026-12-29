@@ -1,9 +1,13 @@
 //! BIP35 `mempool` request to `--connect` peers (`--peer-mempool-sync`).
 //!
-//! Once tx relay is on, the node sends `mempool` once to each `--connect` or
-//! `--trust-peer` peer that relays transactions, and once more after each tx
+//! Once tx relay is on, the node sends `mempool` to each `--connect` or
+//! `--trust-peer` peer that relays transactions, and again after each tx
 //! relay pause the session sees, because the pause discards the reply backlog
-//! and the announcements that arrive meanwhile. Core answers with its
+//! and the announcements that arrive meanwhile. Each time it asks
+//! [`REPEAT_ASKS`] times more, at growing distances: a Core that has just
+//! started lists only what it has loaded from `mempool.dat` so far, and does
+//! not announce what it loads after that (`LoadMempool`,
+//! `src/node/mempool_persist.cpp`, v30.2). Core answers with its
 //! whole mempool as `inv` messages of up to 50,000 entries each, parents
 //! before children. The tx request tracker holds at most
 //! [`MAX_PARENT_ANN_PER_PEER`] announcements per peer. For a peer that was
@@ -28,12 +32,19 @@ use bitcoin::hashes::Hash;
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Core's default `-maxmempool` in MB (`DEFAULT_MAX_MEMPOOL_SIZE_MB`,
 /// `src/kernel/mempool_options.h:19`, v30.2).
 pub const CORE_DEFAULT_MAX_MEMPOOL_MB: u64 = 300;
+
+/// How often the node asks again after a `mempool` request.
+pub const REPEAT_ASKS: u32 = 5;
+
+/// Seconds from a `mempool` request to the first repeat. The distance doubles
+/// each time, so the last repeat is 31 minutes after the request.
+pub const FIRST_REPEAT_SECS: u64 = 60;
 
 /// The fewest bytes a 64-bit Core counts against `-maxmempool` for one
 /// transaction (`CTxMemPool::DynamicMemoryUsage`, `src/txmempool.cpp:1045-1049`,
@@ -79,6 +90,11 @@ pub struct PeerMempoolSync {
     sent: AtomicBool,
     /// Tx relay paused for this session after `sent`: ask again once it is back.
     resend: AtomicBool,
+    /// Repeats sent since the last request that was not one.
+    repeats: AtomicU32,
+    /// Peer clock second of the next repeat. Counts while `repeats` is below
+    /// [`REPEAT_ASKS`].
+    repeat_at: AtomicU64,
     backlog: Mutex<Backlog>,
 }
 
@@ -136,6 +152,21 @@ impl PeerMempoolSync {
     pub(crate) fn try_backlog(&self) -> Option<std::sync::MutexGuard<'_, Backlog>> {
         crate::tx_relay::lock_or_contended(&self.backlog)
     }
+
+    /// A repeat is due, and the reply before it has left the backlog.
+    fn repeat_due(&self, now: u64) -> bool {
+        self.repeats.load(Ordering::Acquire) < REPEAT_ASKS
+            && now >= self.repeat_at.load(Ordering::Acquire)
+            && self.try_backlog().is_some_and(|b| b.is_empty())
+    }
+
+    /// Plan the next repeat after a request at `now`, the `repeats`th one.
+    fn plan_repeat(&self, now: u64, repeats: u32) {
+        self.repeats.store(repeats, Ordering::Release);
+        let wait = FIRST_REPEAT_SECS << repeats;
+        self.repeat_at
+            .store(now.saturating_add(wait), Ordering::Release);
+    }
 }
 
 /// A `--connect` or `--trust-peer` peer that relays transactions to us, while
@@ -168,27 +199,32 @@ fn session_relays(hub: &ChainHub, s: &LivePeer) -> bool {
         && !hub.in_ibd()
 }
 
-/// Send `mempool` to this session once: a `--connect` or `--trust-peer` peer
-/// that relays transactions, while our tx relay is on. A pause after that
-/// discards the reply backlog and the announcements sent meanwhile, so the
-/// session asks once more when relay is back.
+/// Send `mempool` to this session: a `--connect` or `--trust-peer` peer that
+/// relays transactions, while our tx relay is on. A pause after that discards
+/// the reply backlog and the announcements sent meanwhile, so the session asks
+/// anew when relay is back. Each request is repeated [`REPEAT_ASKS`] times.
 pub(crate) fn maybe_queue_mempool_request(hub: &ChainHub, out_tx: &PeerOutTx, s: &LivePeer) {
     let sync = &s.mempool_sync;
+    let now = s.clock_now();
+    let mut repeats = 0;
     if sync.sent() {
         if !session_relays(hub, s) {
             sync.resend.store(true, Ordering::Release);
             return;
         }
         if !sync.resend.load(Ordering::Acquire) {
-            return;
+            if !sync.repeat_due(now) {
+                return;
+            }
+            repeats = sync.repeats.load(Ordering::Acquire) + 1;
         }
     }
     if !wants_peer_mempool(hub, s) {
         return;
     }
-    if sync.sent.swap(true, Ordering::AcqRel) && !sync.resend.swap(false, Ordering::AcqRel) {
-        return;
-    }
+    sync.sent.store(true, Ordering::Release);
+    sync.resend.store(false, Ordering::Release);
+    sync.plan_repeat(now, repeats);
     if out_tx.send(NetworkMessage::MemPool).is_ok() {
         rbitcoin_log::info!("p2p: mempool request sent to peer={}", s.id);
     }

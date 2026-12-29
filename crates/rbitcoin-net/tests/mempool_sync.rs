@@ -6,6 +6,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::p2p::message::NetworkMessage;
 use bitcoin::p2p::message_blockdata::Inventory;
 use rbitcoin_net::chain::ChainHub;
+use rbitcoin_net::mempool_sync::{Backlog, FIRST_REPEAT_SECS};
 use rbitcoin_net::peer::{on_heartbeat, on_inv, PeerFollowState};
 use rbitcoin_net::peers::{DialTarget, LivePeer, PeerConnType, PeerHub};
 use rbitcoin_net::send_queue::{PeerOutRx, PeerOutTx};
@@ -682,7 +683,64 @@ async fn relay_pause_asks_for_the_mempool_again() {
     assert!(!p.disconnect_requested());
 }
 
-/// Without a pause the session never asks again.
+/// A peer that is still loading its own saved mempool lists only a part and
+/// does not announce the rest. The session asks again, at growing distances,
+/// and stops after the last repeat. A relay pause starts over.
+#[tokio::test]
+async fn the_mempool_is_asked_for_again_while_the_peer_may_still_load_it() {
+    let (_dir, hub) = sync_hub("mempool-sync-repeat", true);
+    let mp = hub.mempool().unwrap();
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    let p = connect_peer(&peers, 1);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    let mut start = T0;
+    for _ in 0..2 {
+        let mut asked_at = Vec::new();
+        for minute in 0..=120 {
+            for second in [0, 59] {
+                peers.set_mock_now(start + minute * 60 + second);
+                heartbeat(&hub, &out_tx, &mut follow, &p).await;
+                if mempool_requests(&drain(&mut rx)) == 1 {
+                    asked_at.push((minute, second));
+                }
+            }
+        }
+        assert_eq!(asked_at, [(0, 0), (1, 0), (3, 0), (7, 0), (15, 0), (31, 0)]);
+        mp.set_relay_enabled(false);
+        heartbeat(&hub, &out_tx, &mut follow, &p).await;
+        mp.set_relay_enabled(true);
+        start += 10_000;
+    }
+}
+
+/// A repeat waits until the reply before it is out of the backlog, so the
+/// same entries do not queue up twice.
+#[tokio::test]
+async fn a_repeat_waits_for_the_backlog() {
+    let (_dir, hub) = sync_hub("mempool-sync-repeat-backlog", true);
+    let peers = PeerHub::new();
+    peers.set_mock_now(T0);
+    let p = connect_peer(&peers, 1);
+    let (out_tx, mut rx) = rbitcoin_net::send_queue::peer_out_channel();
+    let mut follow = PeerFollowState::new();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    let hashes = reply(MAX_PARENT_ANN_PER_PEER as u32 + 9);
+    on_inv(&hub, &out_tx, &mut follow, Some(&p), &inv(&hashes))
+        .await
+        .unwrap();
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+    assert_eq!(p.mempool_sync.backlog().len(), 9);
+    peers.set_mock_now(T0 + FIRST_REPEAT_SECS);
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 0, "the backlog waits");
+    *p.mempool_sync.backlog() = Backlog::default();
+    heartbeat(&hub, &out_tx, &mut follow, &p).await;
+    assert_eq!(mempool_requests(&drain(&mut rx)), 1);
+}
+
+/// Without a pause no second request follows the first at once.
 #[tokio::test]
 async fn relay_without_a_pause_asks_once() {
     let (_dir, hub) = sync_hub("mempool-sync-no-pause", true);
