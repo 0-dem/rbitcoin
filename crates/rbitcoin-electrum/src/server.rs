@@ -3878,7 +3878,11 @@ pub(crate) async fn broadcast_package_async(
     config: &ElectrumConfig,
     mempool: Option<&Arc<MempoolHub>>,
 ) -> Result<Value, ReplyError> {
-    let txs = param_hex_txs(params, config, "broadcast_package")?;
+    // `check_package_shape` below words the same refusal with the weight,
+    // which needs every member decoded.
+    let txs = param_hex_txs(params, config, "broadcast_package", |count| {
+        ReplyError::daemon(format!("package too large count={count}"))
+    })?;
     let verbose = params
         .as_array()
         .and_then(|a| a.get(1))
@@ -3969,16 +3973,22 @@ async fn admit_broadcast_package(
 }
 
 /// The first param as hex transactions, at most `max_broadcast_hex` chars in all.
+/// More than [`MempoolHub::max_package_count`] items is `too_many(len)`,
+/// before any item is decoded.
 fn param_hex_txs(
     params: &Value,
     config: &ElectrumConfig,
     method: &str,
-) -> Result<Vec<bitcoin::Transaction>, String> {
+    too_many: impl FnOnce(usize) -> ReplyError,
+) -> Result<Vec<bitcoin::Transaction>, ReplyError> {
     let arr = params
         .as_array()
         .and_then(|a| a.first())
         .and_then(|v| v.as_array())
         .ok_or_else(|| format!("{method} expected array of hex txs"))?;
+    if arr.len() > MempoolHub::max_package_count() {
+        return Err(too_many(arr.len()));
+    }
     let mut txs = Vec::with_capacity(arr.len());
     let mut total_hex = 0usize;
     for h in arr {
@@ -4019,8 +4029,10 @@ async fn testmempoolaccept_async(
     config: &ElectrumConfig,
     mempool: Option<&Arc<MempoolHub>>,
 ) -> Result<Value, ReplyError> {
-    let txs = param_hex_txs(params, config, "testmempoolaccept")?;
     let max = MempoolHub::max_package_count();
+    let txs = param_hex_txs(params, config, "testmempoolaccept", |_| {
+        format!("testmempoolaccept takes 1 to {max} transactions").into()
+    })?;
     if txs.is_empty() || txs.len() > max {
         return Err(format!("testmempoolaccept takes 1 to {max} transactions").into());
     }

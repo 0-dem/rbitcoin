@@ -2012,11 +2012,12 @@ pub async fn block_height(
     if tip.is_none_or(|Extension(view)| height > view.height.0) {
         return not_found();
     }
-    match st.query.header_at_height(Height(height)) {
+    handlers::spawn_join(move || match st.query.header_at_height(Height(height)) {
         Ok(Some((_fk, rec))) => plain_ok(block_hash_hex(&rec.hash)),
         Ok(None) => not_found(),
         Err(e) => store_err(e),
-    }
+    })
+    .await
 }
 
 /// `GET /block/:hash/header` → 80-byte header hex.
@@ -2025,7 +2026,7 @@ pub async fn block_header(State(st): State<AppState>, Path(hash_hex): Path<Strin
         Ok(h) => h,
         Err(r) => return r,
     };
-    match st.query.connected_block_header(&hash) {
+    handlers::spawn_join(move || match st.query.connected_block_header(&hash) {
         Ok(Some((_, rec))) => match st.query.wire_header_from_record(&rec) {
             Ok(hdr) => match encode_header_hex(&hdr) {
                 Ok(hex) => plain_ok(hex),
@@ -2035,7 +2036,8 @@ pub async fn block_header(State(st): State<AppState>, Path(hash_hex): Path<Strin
         },
         Ok(None) => block_not_found(),
         Err(e) => block_store_err(e),
-    }
+    })
+    .await
 }
 
 /// `GET /tx/:txid` → full Esplora transaction JSON (incl. asm/type/address).
