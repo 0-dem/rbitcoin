@@ -1156,11 +1156,18 @@ enum PairFloorStep {
     StopParentErr,
 }
 
-fn is_reconsiderable_fee_error(e: &AcceptError) -> bool {
+fn is_fee_floor_error(e: &AcceptError) -> bool {
     matches!(
         e,
         AcceptError::Policy("min relay fee") | AcceptError::Policy("mempool min fee")
     )
+}
+
+/// Core `TX_RECONSIDERABLE`: a reject that a fee-paying child may change. A
+/// parent under the fee floor, or one that does not pay alone for the pool
+/// txs it replaces.
+fn is_reconsiderable_error(e: &AcceptError) -> bool {
+    is_fee_floor_error(e) || matches!(e, AcceptError::RbfInsufficient)
 }
 
 /// Whether a `PairOutcome::ChildFailed(e)` should cache the failed package
@@ -1205,6 +1212,7 @@ pub fn is_hard_recent_reject(e: &AcceptError) -> bool {
             | AcceptError::Policy("mempool min fee")
             | AcceptError::RbfInsufficient
             | AcceptError::RbfInsufficientSibling
+            | AcceptError::PackageRbf(_)
             | AcceptError::ClusterTooLarge { .. }
             // Another witness of it is pooled, so the tx is known, not bad.
             // Without a witness the wtxid is the txid, and a child that comes
@@ -4954,7 +4962,7 @@ impl MempoolHub {
             min_relay: Some(0),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
-            replacement: rbitcoin_mempool::Replacement::Priced,
+            replacement: rbitcoin_mempool::Replacement::ByPackage,
         }
     }
 
@@ -4966,7 +4974,7 @@ impl MempoolHub {
             min_relay: Some(floor),
             waive: false,
             sibling_eviction: rbitcoin_mempool::SiblingEviction::Off,
-            replacement: rbitcoin_mempool::Replacement::Priced,
+            replacement: rbitcoin_mempool::Replacement::ByPackage,
         }
     }
 
@@ -6009,7 +6017,7 @@ impl MempoolHub {
         origin: TxOrigin,
         record_reconsiderable: bool,
     ) {
-        if is_reconsiderable_fee_error(e) {
+        if is_reconsiderable_error(e) {
             if record_reconsiderable && origin.peer().is_some() {
                 self.note_reconsiderable_reject(tx.compute_wtxid());
             }
@@ -6179,7 +6187,7 @@ impl MempoolHub {
                     None,
                 )
                 .await;
-            if matches!(&result, Err(e) if is_reconsiderable_fee_error(e)) {
+            if matches!(&result, Err(e) if is_reconsiderable_error(e)) {
                 claims.move_to(&mut rest.claims, &wtxid);
                 rest.kids.push(child);
                 continue;
@@ -6238,7 +6246,7 @@ impl MempoolHub {
             let retry_later = !retried
                 && !work.is_empty()
                 && !child.announcers.is_empty()
-                && matches!(&result, Err(e) if is_reconsiderable_fee_error(e));
+                && matches!(&result, Err(e) if is_reconsiderable_error(e));
             if retry_later {
                 work.push_back((child, true));
                 continue;
@@ -6318,7 +6326,7 @@ impl MempoolHub {
             )
             .await
         {
-            Err(e) if is_reconsiderable_fee_error(&e) && announcers.len() > 1 => e,
+            Err(e) if is_reconsiderable_error(&e) && announcers.len() > 1 => e,
             other => return other,
         };
         let mut remaining = MAX_1P1C_CANDIDATES_PER_PARENT;
@@ -6346,7 +6354,7 @@ impl MempoolHub {
                 .await
             {
                 Ok(r) => return Ok(r),
-                Err(e) if is_reconsiderable_fee_error(&e) => parent_err = e,
+                Err(e) if is_reconsiderable_error(&e) => parent_err = e,
                 Err(e) => return Err(e),
             }
         }
@@ -6794,7 +6802,7 @@ impl MempoolHub {
         }
         let hub = Arc::clone(self);
         let step = crate::reactor::off_pool_budgeted(move || {
-            let pair_candidate = (allow_pair && is_reconsiderable_fee_error(&e))
+            let pair_candidate = (allow_pair && is_reconsiderable_error(&e))
                 .then(|| {
                     origin
                         .peer()
@@ -6804,7 +6812,9 @@ impl MempoolHub {
             if let Some((peer, child)) = pair_candidate {
                 let fresh_delta = hub.fee_delta(&tx.compute_txid());
                 let utxo = hub.utxo_provider();
-                if hub.lock_read().parent_clears_floor(&tx, &utxo, fresh_delta) {
+                if is_fee_floor_error(&e)
+                    && hub.lock_read().parent_clears_floor(&tx, &utxo, fresh_delta)
+                {
                     return PrepareFailStep::LoneRetry(tx);
                 }
                 log_invalid_parent_drop(&hub.lock_read(), &tx, &e);
@@ -7115,6 +7125,18 @@ impl MempoolHub {
             let (outcome, dirty, chunk_fees, promoted, anns) = {
                 let mut g = hub.lock_write();
                 g.last_accept_stages = stages;
+                let members = [(parent_c.as_ref(), &prep_p), (child_c.as_ref(), &prep_c)];
+                if let Err(e) = g.check_package_replacement(&members, &sample_p.fee_deltas) {
+                    return (
+                        PairOutcome::ChildFailed(e),
+                        UnbroadcastDirty {
+                            added: false,
+                            dropped: false,
+                        },
+                        Vec::new(),
+                        None,
+                    );
+                }
                 let (p_commit, victims_p) = hub.commit_rechecked_batch(
                     &mut g,
                     Arc::clone(&parent_c),
