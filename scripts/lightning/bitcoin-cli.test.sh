@@ -38,8 +38,8 @@ for net in -regtest -signet -testnet -testnet4 -chain=regtest; do
   assert_ok "drops $net" test "$(paste -sd' ' "$stub.out")" = "--datadir /tmp/ln --rpc-socket /tmp/ln/rpc.sock getblockcount"
 done
 
-# Without a socket path, rbitcoin-cli tries mainnet's TCP port until the node
-# has made its socket, so -rpcwait would reach another node or none.
+# Without a socket path, rbitcoin-cli on Windows uses mainnet's TCP port, so the
+# call would reach another node or none.
 RBITCOIN_CLI="$stub" "$WRAP" -datadir=/tmp/ln/ -rpcwait getblockcount >/dev/null
 assert_ok "names the socket" test "$(paste -sd' ' "$stub.out")" = \
   "--datadir /tmp/ln/ --rpc-socket /tmp/ln/rpc.sock -rpcwait getblockcount"

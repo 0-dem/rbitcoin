@@ -1153,7 +1153,8 @@ fn unix_call_cfg(dir: &Path, flags: &[&str]) -> CliConfig {
 
 /// Unix socket timeouts: huge timeout clamps cleanly, held reply times out on
 /// read, stalled request times out on write, `--rpcwaittimeout` caps absent
-/// socket wait, and `-rpcwaittimeout=0` reaches the socket.
+/// socket wait, `-rpcwaittimeout=0` reaches the socket, and an absent
+/// `rpc.sock` is an error that never turns into TCP.
 #[cfg(unix)]
 #[test]
 fn unix_socket_timeout_read_write_wait_and_clamp_contracts() {
@@ -1231,6 +1232,23 @@ fn unix_socket_timeout_read_write_wait_and_clamp_contracts() {
         "getblockcount",
     ]);
     assert_eq!(cfg.rpcwaittimeout, TimeoutArg::Unlimited);
+    let (out, _) = dispatch_within(cfg, SLOW);
+    let _ = served.join();
+    assert_eq!(out, Ok("7".to_string()));
+
+    // 6. A stopped node leaves its token and no socket. The token goes to no
+    // TCP port the caller did not name, and `--rpcwait` waits for the socket.
+    let dir = TmpDir::new();
+    std::fs::write(dir.join("rpc.token"), "secret").unwrap();
+    let sock = dir.join("rpc.sock");
+    let err = dispatch_call(&unix_call_cfg(dir.path(), &[])).unwrap_err();
+    assert!(err.contains(sock.to_str().unwrap()), "{err}");
+    assert!(err.contains("--rpc-url"), "{err}");
+    let (cfg, late) = (unix_call_cfg(dir.path(), &["--rpcwait"]), sock.clone());
+    let served = thread::spawn(move || {
+        thread::sleep(HOLD);
+        serve_one_rpc(UnixListener::bind(late).unwrap()).1.join()
+    });
     let (out, _) = dispatch_within(cfg, SLOW);
     let _ = served.join();
     assert_eq!(out, Ok("7".to_string()));
