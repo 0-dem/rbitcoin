@@ -498,3 +498,72 @@ fn checkpoint_listunspent_includes_a_create_above_the_watermark() {
     );
     assert_eq!(coins.len(), 3);
 }
+
+/// A reader that took its guard before the publish can still decode the
+/// previous slab. That slab joins the freelist only after the guard's epoch
+/// is empty.
+#[test]
+fn replaced_slab_stays_until_its_epoch_is_empty() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-epoch");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x51];
+    let sh = script_hash(&script);
+    connect_heights(&q, 2, |_| (script.clone(), 1));
+    let mut live = [fk_of(&q, 0).0, fk_of(&q, 1).0];
+    live.sort_unstable();
+    install_padded(
+        &q,
+        &sh,
+        &[
+            rbitcoin_primitives::Fk(live[0]),
+            rbitcoin_primitives::Fk(live[1]),
+        ],
+        2,
+    );
+    q.store
+        .scripthash
+        .replace_utxo_checkpoint(&sh, &live, live[1], 1, 2)
+        .unwrap();
+    let old = q.store.scripthash.read_utxo_checkpoint(&sh).unwrap();
+    let class = old.class.expect("two fks are a body slab");
+    assert!(!old.side_file);
+    let guard = q.sh_read_enter().expect("a history reader is admitted");
+    let second = [live[0], live[1].saturating_add(1)];
+    q.store
+        .scripthash
+        .replace_utxo_checkpoint(&sh, &second, live[1], 1, 2)
+        .unwrap();
+    let (_, home) = q.store.scripthash.locate_head(&sh).unwrap().unwrap();
+    let kh = rbitcoin_store::scripthash::KeyHome::from(home);
+    let body = q.store.scripthash.body_for(&sh, kh);
+    assert_eq!(
+        q.store.scripthash.read_slab(body, class, old.off).unwrap(),
+        old.fks,
+        "the previous slab is still the packed fks"
+    );
+    q.finish_utxo_slab_retirement().unwrap();
+    {
+        let alloc = q.store.scripthash.alloc_for(&sh, kh).lock().unwrap();
+        assert_ne!(
+            alloc.free_head[class as usize], old.off,
+            "a live reader keeps the old slab off the freelist"
+        );
+    }
+    drop(guard);
+    q.finish_utxo_slab_retirement().unwrap();
+    let alloc = q.store.scripthash.alloc_for(&sh, kh).lock().unwrap();
+    assert_eq!(
+        alloc.free_head[class as usize], old.off,
+        "the empty epoch reclaims the slab"
+    );
+    let live_pack = q.store.scripthash.read_utxo_checkpoint(&sh).unwrap();
+    assert_eq!(
+        live_pack.fks,
+        vec![
+            rbitcoin_primitives::Fk(second[0]),
+            rbitcoin_primitives::Fk(second[1])
+        ]
+    );
+    assert_ne!(live_pack.off, old.off);
+}

@@ -3946,8 +3946,10 @@ impl Query {
             if gap.iter().any(|fk| fk.0 <= snap.last_fk) {
                 return Ok(None);
             }
+            let epoch = self.sh_current_epoch();
             let pack = self.store.scripthash.read_utxo_checkpoint(scripthash)?;
-            if self.sh_publish_unchanged(seq) || attempt == 1 {
+            let stable = self.sh_publish_unchanged(seq) && self.sh_current_epoch() == epoch;
+            if stable || attempt == 1 {
                 return self.ckpt_utxos_from_parts(
                     scripthash,
                     view,

@@ -36,6 +36,11 @@ const REBUILD_BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// Pause when degraded but there is nothing the supervisor may do.
 const IDLE_WAIT: Duration = Duration::from_millis(250);
 
+struct EpochSlot {
+    id: u64,
+    n: usize,
+}
+
 /// Reader bookkeeping shared by the guards and the rebuild.
 #[derive(Default)]
 struct ShReaders {
@@ -44,12 +49,41 @@ struct ShReaders {
     /// Bumped whenever the index changes under readers: degrade, rebuild end,
     /// each unlink batch's start and end.
     generation: AtomicU64,
+    /// Current pack epoch. A publish advances it after the new header is visible.
+    epoch: AtomicU64,
+    /// Readers registered in each epoch that still has one.
+    epoch_slots: Mutex<Vec<EpochSlot>>,
     /// Unlink batches in progress: readers are refused while it is not 0.
     frozen: AtomicUsize,
     /// True while a rebuild is parked waiting for in-flight readers to drain.
     draining: AtomicBool,
     m: Mutex<()>,
     cv: Condvar,
+}
+
+fn enter_epoch(readers: &ShReaders) -> u64 {
+    let mut slots = readers
+        .epoch_slots
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let id = readers.epoch.load(Ordering::SeqCst);
+    if let Some(slot) = slots.iter_mut().rev().find(|slot| slot.id == id) {
+        slot.n += 1;
+    } else {
+        slots.push(EpochSlot { id, n: 1 });
+    }
+    id
+}
+
+fn leave_epoch(readers: &ShReaders, id: u64) {
+    let mut slots = readers
+        .epoch_slots
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = slots.iter_mut().find(|slot| slot.id == id) {
+        slot.n = slot.n.saturating_sub(1);
+    }
+    slots.retain(|slot| slot.n > 0);
 }
 
 /// Held for the whole SH read of one request. The rebuild's wipe waits for
@@ -60,6 +94,7 @@ struct ShReaders {
 pub struct ShReadGuard {
     readers: Arc<ShReaders>,
     seen: u64,
+    epoch: u64,
 }
 
 impl ShReadGuard {
@@ -73,6 +108,7 @@ impl ShReadGuard {
 
 impl Drop for ShReadGuard {
     fn drop(&mut self) {
+        leave_epoch(&self.readers, self.epoch);
         if self.readers.n.fetch_sub(1, Ordering::SeqCst) == 1 {
             let _g = self.readers.m.lock().unwrap_or_else(|e| e.into_inner());
             self.readers.cv.notify_all();
@@ -251,8 +287,42 @@ impl Query {
         let readers = Arc::clone(&self.sh_degraded.readers);
         readers.n.fetch_add(1, Ordering::SeqCst);
         let seen = readers.generation.load(Ordering::SeqCst);
-        let g = ShReadGuard { readers, seen };
+        let epoch = enter_epoch(&readers);
+        let g = ShReadGuard {
+            readers,
+            seen,
+            epoch,
+        };
         self.sh_history_available().then_some(g)
+    }
+
+    /// Epoch a pack reader registers in. A publish advances this after the
+    /// header that stopped naming the old slab is visible.
+    #[doc(hidden)]
+    pub fn sh_current_epoch(&self) -> u64 {
+        self.sh_degraded.readers.epoch.load(Ordering::SeqCst)
+    }
+
+    #[doc(hidden)]
+    pub fn advance_sh_epoch(&self) {
+        let readers = &self.sh_degraded.readers;
+        let _slots = readers
+            .epoch_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        readers.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// True when no guard remains in `tag` or any earlier epoch.
+    #[doc(hidden)]
+    pub fn sh_epochs_through_empty(&self, tag: u64) -> bool {
+        let slots = self
+            .sh_degraded
+            .readers
+            .epoch_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        !slots.iter().any(|slot| slot.id <= tag && slot.n > 0)
     }
 
     /// Freeze readers for one unlink batch. The count and generation move

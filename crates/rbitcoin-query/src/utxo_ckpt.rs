@@ -249,6 +249,7 @@ impl Query {
         self.store
             .scripthash
             .replace_utxo_checkpoint(key, &fks, ckpt_fk, pin, rows)?;
+        self.finish_utxo_slab_retirement()?;
         Ok(())
     }
 
@@ -374,6 +375,7 @@ impl Query {
         self.store
             .scripthash
             .replace_utxo_checkpoint(key, &fks, ckpt_fk, pin, rows)?;
+        self.finish_utxo_slab_retirement()?;
         Ok(())
     }
 
@@ -396,6 +398,20 @@ impl Query {
             return Ok(());
         }
         self.store.scripthash.set_utxo_ckpt_page(key, page)?;
+        Ok(())
+    }
+
+    /// Tag slabs the last publish stopped naming, then free those whose
+    /// reader epoch is empty. Does not wait on a guard.
+    #[doc(hidden)]
+    pub fn finish_utxo_slab_retirement(&self) -> Result<(), QueryError> {
+        let epoch = self.sh_current_epoch();
+        if self.store.scripthash.tag_retired_utxo(epoch) > 0 {
+            self.advance_sh_epoch();
+        }
+        self.store
+            .scripthash
+            .reclaim_retired_utxo(|tag| self.sh_epochs_through_empty(tag))?;
         Ok(())
     }
 }

@@ -1829,6 +1829,7 @@ impl Query {
         self.store
             .scripthash
             .sync_utxo_track(sh, self.utxo_track_max())?;
+        self.finish_utxo_slab_retirement()?;
         self.note_utxo_reseed(sh)?;
         self.note_utxo_compact(sh)?;
         Ok(())

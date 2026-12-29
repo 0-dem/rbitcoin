@@ -657,6 +657,21 @@ pub fn push_free_head(
     Ok(())
 }
 
+fn push_retired_slab(
+    body: &TableFile,
+    alloc_mu: &Mutex<AllocState>,
+    class: u8,
+    off: u64,
+) -> Result<(), StoreError> {
+    let mut alloc = alloc_mu.lock().unwrap();
+    let mut batch = body.batch();
+    push_free_head(&mut batch, &mut alloc.free_head, class, off)?;
+    batch.sync()?.publish_len()?;
+    write_alloc_header_no_links(body, &alloc)?;
+    body.flush()?;
+    Ok(())
+}
+
 #[doc(hidden)]
 pub fn pop_free_head(
     body: &TableFile,
@@ -793,6 +808,8 @@ pub struct ScriptHashTable {
     ovf_alloc: Option<Mutex<AllocState>>,
     /// Full-list unlinks whose empty head waits for the tip shrink.
     pending_empty: Mutex<Vec<unlink::PendingEmpty>>,
+    /// Slabs a publish stopped naming. Reclaimed when their reader epoch is empty.
+    retired_utxo: Mutex<Vec<RetiredUtxoSlab>>,
     /// [`SH_DIRTY_NAME`] for this table.
     dirty: ShDirty,
     /// A history page has been committed in this process, or open saw meta 32.
@@ -854,6 +871,17 @@ pub fn utxo_track_keeps_pack(tracked: bool, live: u32, tx_count: u32, track_max:
 struct UtxoSideFile {
     file: TableFile,
     alloc: AllocState,
+}
+
+/// A pack slab the header no longer names. `epoch` is set when the publish
+/// that dropped it becomes visible. Empty and inline packs have no slab.
+struct RetiredUtxoSlab {
+    class: u8,
+    off: u64,
+    side_file: bool,
+    /// `TableFile` identity of the body that owns a class `0..=7` slab.
+    body: usize,
+    epoch: Option<u64>,
 }
 
 /// One class `8..=24` slab in [`SH_UTXO_FILE`].
@@ -1739,6 +1767,7 @@ impl ScriptHashTable {
             allocs,
             ovf_alloc: Some(Mutex::new(ovf_st)),
             pending_empty: Mutex::new(Vec::new()),
+            retired_utxo: Mutex::new(Vec::new()),
             dirty: ShDirty::open(dir),
             history_live: AtomicBool::new(false),
             history_mark: AtomicBool::new(false),
@@ -1825,6 +1854,7 @@ impl ScriptHashTable {
             allocs,
             ovf_alloc,
             pending_empty: Mutex::new(Vec::new()),
+            retired_utxo: Mutex::new(Vec::new()),
             dirty: ShDirty::open(dir),
             history_live: AtomicBool::new(false),
             history_mark: AtomicBool::new(dir.join(SH_HISTORY_MARK).exists()),
@@ -1893,6 +1923,7 @@ impl ScriptHashTable {
 
     #[doc(hidden)]
     pub fn reset_all_bodies(&self) -> Result<(), StoreError> {
+        self.retired_utxo.lock().unwrap().clear();
         let payload0 = payload_start(FILE_HEADER_LEN);
         let empty = AllocState {
             live_count: 0,
@@ -2082,6 +2113,7 @@ impl ScriptHashTable {
     pub fn reinit_empty_for_cold_materialize(&self) -> Result<(), StoreError> {
         self.reset_all_bodies()?;
         self.pending_empty.lock().unwrap().clear();
+        self.retired_utxo.lock().unwrap().clear();
         self.wipe_overflow_heads()?;
         for slot in self.sorted_main.iter() {
             *slot.write().unwrap() = None;
@@ -4603,8 +4635,9 @@ impl ScriptHashTable {
     /// Pack `fks` into the body or the side file and stamp the last history page.
     ///
     /// 256 fks stay a body slab. 257 spills. A side-file pack stays there until
-    /// the set is [`SH_UTXO_SLAB_RETURN`] or smaller. The previous slab is left
-    /// in place: a later epoch frees it.
+    /// the set is [`SH_UTXO_SLAB_RETURN`] or smaller. The previous slab is
+    /// queued, not freed: [`Self::reclaim_retired_utxo`] pushes it once every
+    /// reader epoch through the publish's tag is empty.
     #[doc(hidden)]
     pub fn replace_utxo_checkpoint(
         &self,
@@ -4616,6 +4649,17 @@ impl ScriptHashTable {
     ) -> Result<(), StoreError> {
         let (last_page, home, prev) = self.utxo_checkpoint_home(key)?;
         let kh = KeyHome::from(home);
+        let body_id = std::ptr::from_ref(self.body_for(key, kh)) as usize;
+        let retired = match prev {
+            ShHeadValue::Slab { class, off, .. } => Some(RetiredUtxoSlab {
+                class,
+                off,
+                side_file: class >= SH_PAGE_SLAB_CLASS,
+                body: body_id,
+                epoch: None,
+            }),
+            _ => None,
+        };
         let ckpt_len = u32::try_from(fks.len())
             .map_err(|_| StoreError::Corrupt("scripthash utxo pack exceeds class 24"))?;
         let pack_word = if utxo_pack_goes_side(&prev, fks.len()) {
@@ -4648,7 +4692,94 @@ impl ScriptHashTable {
             ckpt_rows,
             ckpt_len,
             page_off,
-        )
+        )?;
+        if let Some(slab) = retired {
+            self.retired_utxo.lock().unwrap().push(slab);
+        }
+        Ok(())
+    }
+
+    /// Bind untagged retired slabs to the epoch that was current when the
+    /// publish became visible. Returns how many this call tagged.
+    #[doc(hidden)]
+    pub fn tag_retired_utxo(&self, epoch: u64) -> usize {
+        let mut n = 0usize;
+        for slab in self.retired_utxo.lock().unwrap().iter_mut() {
+            if slab.epoch.is_none() {
+                slab.epoch = Some(epoch);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Free retired slabs whose `ready` epoch is empty. Does not wait.
+    /// A slab whose body or side file is already gone is dropped, not pushed
+    /// onto a replacement freelist.
+    #[doc(hidden)]
+    pub fn reclaim_retired_utxo(&self, ready: impl Fn(u64) -> bool) -> Result<(), StoreError> {
+        let due = {
+            let mut queued = self.retired_utxo.lock().unwrap();
+            let mut left = Vec::new();
+            let mut due = Vec::new();
+            for slab in queued.drain(..) {
+                match slab.epoch {
+                    Some(tag) if ready(tag) => due.push(slab),
+                    _ => left.push(slab),
+                }
+            }
+            *queued = left;
+            due
+        };
+        for slab in due {
+            if let Err(e) = self.free_retired_utxo(&slab) {
+                self.retired_utxo.lock().unwrap().push(slab);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn free_retired_utxo(&self, slab: &RetiredUtxoSlab) -> Result<(), StoreError> {
+        let (res, gen) = {
+            let scope = self.dirty.lock_read();
+            self.dirty.mark_and_run(&scope, &self.store_dir, |_mark| {
+                self.free_retired_utxo_bytes(slab)
+            })
+        };
+        res?;
+        self.clear_published(gen)
+    }
+
+    fn free_retired_utxo_bytes(&self, slab: &RetiredUtxoSlab) -> Result<(), StoreError> {
+        if slab.side_file {
+            if self.utxo_side.lock().unwrap().is_none() {
+                return Ok(());
+            }
+            return self.with_utxo_side(false, |file, alloc| {
+                let mut batch = file.batch();
+                push_free_head(&mut batch, &mut alloc.free_head, slab.class, slab.off)?;
+                batch.sync()?.publish_len()?;
+                alloc.live_count = alloc.live_count.saturating_sub(1);
+                write_alloc_header_no_links(file, alloc)?;
+                file.flush()?;
+                Ok(())
+            });
+        }
+        if let Some(i) = self
+            .bodies
+            .iter()
+            .position(|body| std::ptr::from_ref(body) as usize == slab.body)
+        {
+            return push_retired_slab(&self.bodies[i], &self.allocs[i], slab.class, slab.off);
+        }
+        if let Some(ovf) = &self.ovf_body {
+            if std::ptr::from_ref(ovf) as usize == slab.body {
+                let alloc = self.ovf_alloc.as_ref().unwrap_or(&self.allocs[0]);
+                return push_retired_slab(ovf, alloc, slab.class, slab.off);
+            }
+        }
+        Ok(())
     }
 
     /// Load the checkpoint `replace_utxo_checkpoint` stamped.
