@@ -10,8 +10,8 @@
 use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
 use crate::store::{
-    clear_store_children, rename_legacy_inwit_files, seqsigwit_files_present, seqsigwit_reloc_path,
-    StoreLayout,
+    clear_store_dir, rename_legacy_inwit_files, seqsigwit_files_present, seqsigwit_reloc_path,
+    store_dir_names, StoreLayout,
 };
 use crate::store_secret::{secret_path, StoreSecret};
 use crate::txid_body::TxidBody;
@@ -86,18 +86,9 @@ fn record(layout: &StoreLayout) -> Result<(), StoreError> {
 
 /// The cold store holds a file other than the owner record and its tmp.
 fn holds_files(cold: &Path) -> Result<bool, StoreError> {
-    let rd = match std::fs::read_dir(cold) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(StoreError::io(cold, e)),
-    };
-    for ent in rd {
-        let name = ent.map_err(|e| StoreError::io(cold, e))?.file_name();
-        if !name.to_string_lossy().starts_with(COLD_OWNER_NAME) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(store_dir_names(cold)?
+        .iter()
+        .any(|name| !name.to_string_lossy().starts_with(COLD_OWNER_NAME)))
 }
 
 fn not_ours(layout: &StoreLayout) -> StoreError {
@@ -152,22 +143,17 @@ pub(crate) fn claim_for_creation(layout: &StoreLayout) -> Result<(), StoreError>
     record(layout)
 }
 
-/// Empty the cold store of an interrupted first creation. The record goes
-/// last, so a stop partway leaves files that still have an owner.
+/// Empty the cold store of an interrupted first creation.
 pub(crate) fn clear_creation(layout: &StoreLayout) -> Result<(), StoreError> {
     let cold = layout.seqsigwit_dir();
     let owned = refuse_another_owner(layout)?;
-    if !layout.is_split() || !cold.exists() {
+    if !layout.is_split() {
         return Ok(());
     }
     if !owned && holds_files(cold)? {
         return Err(not_ours(layout));
     }
-    clear_store_children(cold, Some(COLD_OWNER_NAME))?;
-    let sync = || crate::file::fsync_parent_dir(cold).map_err(|e| StoreError::io(cold, e));
-    sync()?;
-    clear_store_children(cold, None)?;
-    sync()
+    clear_store_dir(cold, COLD_OWNER_NAME)
 }
 
 /// Refuse a cold store that belongs to another datadir, before any repair.

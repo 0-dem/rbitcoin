@@ -2937,6 +2937,80 @@ fn kill_first_start_interrupted_cold_and_torn_bodies() {
     check_kill_first_start_torn_bodies();
 }
 
+/// A first start clears a creation that was cut short. A directory with files
+/// of something else stops it, and nothing in there or in the cold directory
+/// changes.
+#[test]
+fn first_start_clears_only_its_own_creation() {
+    let names = |dir: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let root = tmp();
+    let (hot, cold) = (root.join("hot"), root.join("cold"));
+    std::fs::create_dir_all(hot.join("photos")).unwrap();
+    std::fs::write(hot.join("photos/2019.txt"), b"photo").unwrap();
+    std::fs::write(hot.join("ledger.csv"), b"ledger").unwrap();
+    let refused = |layout: StoreLayout| {
+        let before = names(&hot);
+        match Store::open_or_create_layout(layout) {
+            Err(StoreError::Layout(msg)) => assert!(msg.contains("ledger.csv"), "{msg}"),
+            Err(other) => panic!("the error must name the directory's files: {other}"),
+            Ok(_) => panic!("a first start took over files it did not create"),
+        }
+        assert_eq!(names(&hot), before);
+        assert_eq!(
+            std::fs::read(hot.join("photos/2019.txt")).unwrap(),
+            b"photo"
+        );
+    };
+    refused(StoreLayout::tiny(&hot));
+    refused(StoreLayout::tiny(&hot).with_cold_dir(&cold));
+    assert!(!cold.exists());
+    std::fs::write(hot.join("meta"), b"the meta file of something else").unwrap();
+    refused(StoreLayout::tiny(&hot));
+
+    // The root of a new volume is empty but for `lost+found`.
+    let volume = root.join("volume");
+    std::fs::create_dir_all(volume.join("lost+found")).unwrap();
+    drop(Store::open_or_create_tiny(&volume).unwrap());
+    assert!(volume.join("lost+found").is_dir());
+
+    // The cold volume has one too, also after a creation that was cut short.
+    let (hot, cold) = (root.join("split-hot"), root.join("split-cold"));
+    std::fs::create_dir_all(cold.join("lost+found")).unwrap();
+    let split = StoreLayout::tiny(&hot).with_cold_dir(&cold);
+    drop(Store::open_or_create_layout(split.clone()).unwrap());
+    std::fs::remove_file(hot.join("meta")).unwrap();
+    drop(Store::open_or_create_layout(split.clone()).unwrap());
+    drop(Store::open_or_create_layout(split).unwrap());
+    assert!(cold.join("lost+found").is_dir());
+
+    // Killed before `store.secret`, the first file, had its name.
+    let early = root.join("early");
+    std::fs::create_dir_all(&early).unwrap();
+    std::fs::write(early.join("store.secret.tmp"), b"cut").unwrap();
+    drop(Store::open_or_create_tiny(&early).unwrap());
+
+    // Killed while clearing: what is left still shows whose creation it was.
+    #[cfg(debug_assertions)]
+    {
+        let killed = root.join("killed");
+        drop(Store::create_tiny(&killed).unwrap());
+        std::fs::remove_file(killed.join("meta")).unwrap();
+        let secret = std::fs::read(killed.join("store.secret")).unwrap();
+        rbitcoin_store::io_handle::arm_fail_dir_sync_on_thread(1);
+        assert!(Store::open_or_create_tiny(&killed).is_err());
+        assert_eq!(names(&killed), ["store.secret"]);
+        assert_eq!(std::fs::read(killed.join("store.secret")).unwrap(), secret);
+        drop(Store::open_or_create_tiny(&killed).unwrap());
+    }
+}
+
 /// A finished empty store whose table is unreadable is not an incomplete
 /// create. Replacing it would delete `store.secret`.
 #[cfg(unix)]
