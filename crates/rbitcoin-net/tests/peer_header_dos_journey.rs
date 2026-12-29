@@ -1947,13 +1947,15 @@ async fn rejected_header_logs_core_reason(hub: &rbitcoin_net::chain::ChainHub) {
     let (out_tx, _rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
     follow.requested_blocks.ask(hub, v3.block_hash());
-    rbitcoin_log::reset_repeated_info();
+    let _hdr_g = crate::log_burst::header_reject_log_lock().lock().await;
+    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::HeaderReject);
     rbitcoin_log::capture_logs(true);
     on_block(hub, &out_tx, &mut follow, None, &v3)
         .await
         .unwrap();
     let lines = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
+    drop(_hdr_g);
     let want = format!("{}, bad-version(0x00000003)", v3.block_hash());
     assert!(
         lines.iter().any(|(_, l)| l == &want),
@@ -1970,13 +1972,15 @@ async fn rejected_header_logs_core_reason(hub: &rbitcoin_net::chain::ChainHub) {
     let future = rbitcoin_consensus::mine_regtest_paying(prev, now + 3 * 3600, 111, op_true(), vec![]);
     let mut follow = PeerFollowState::new();
     follow.requested_blocks.ask(hub, future.block_hash());
-    rbitcoin_log::reset_repeated_info();
+    let _hdr_g = crate::log_burst::header_reject_log_lock().lock().await;
+    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::HeaderReject);
     rbitcoin_log::capture_logs(true);
     on_block(hub, &out_tx, &mut follow, None, &future)
         .await
         .unwrap();
     let lines = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
+    drop(_hdr_g);
     assert!(
         lines
             .iter()

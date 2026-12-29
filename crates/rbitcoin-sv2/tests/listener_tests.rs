@@ -171,7 +171,8 @@ async fn setup_connection_success_errors_and_session_cap() {
     }
     // The global cap is checked first, so this refusal is the cap's own,
     // not the IPv6 netgroup's share.
-    rbitcoin_log::reset_repeated_info();
+    let _log_g = max_sessions_log_lock().lock().await;
+    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::Sv2AtMaxSessions);
     rbitcoin_log::capture_logs(true);
     let _ = rbitcoin_log::take_logs();
     assert!(
@@ -180,6 +181,7 @@ async fn setup_connection_success_errors_and_session_cap() {
     );
     let lines = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
+    drop(_log_g);
     assert!(
         lines.iter().any(|(_, m)| m.contains("at max_sessions=")),
         "the global cap refused it: {lines:?}"
@@ -588,12 +590,18 @@ async fn panicked_sv2_disconnect_logs_at_warn() {
 /// A client that keeps connecting past its netgroup's share must not append
 /// one log line per refused socket: the port has no client auth. The accept
 /// loop runs on this thread, so the capture sees its lines.
+fn max_sessions_log_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn rejects_past_the_share_log_fewer_lines_than_rejects() {
     const EXTRA: usize = 20;
     let tc = shared_regtest(0);
     let chain = Arc::clone(&tc.chain);
-    rbitcoin_log::reset_repeated_info();
+    let _log_g = max_sessions_log_lock().lock().await;
+    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::Sv2AtMaxSessions);
     rbitcoin_log::capture_logs(true);
     let _ = rbitcoin_log::take_logs();
     let tp = run_sv2_tp(test_tp_config(chain, [7; 32]))
@@ -688,5 +696,46 @@ async fn shutdown_aborts_the_earlier_live_session() {
     assert!(
         matches!(closed, Ok(Err(_))),
         "shutdown must close the earlier session"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn repeated_unknown_sv2_frames_are_rate_limited() {
+    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::Sv2BadFrame);
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+
+    let tc = shared_regtest(0);
+    let tp = run_sv2_tp(test_tp_config(Arc::clone(&tc.chain), [8; 32]))
+        .await
+        .expect("listen");
+    let mut client = setup_ok(tp.local_addr, tp.authority_pubkey).await;
+    for _ in 0..6 {
+        client.conn.send(0xfe, 0u8).await.unwrap();
+    }
+    // Round-trip a known error reply so all 6 unknown frames have been handled.
+    client.request_transaction_data(999).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let frame = tokio::time::timeout_at(deadline, client.recv())
+            .await
+            .expect("reply before deadline")
+            .expect("frame");
+        if frame.msg_type == MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR {
+            break;
+        }
+    }
+    let lines = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    drop(client);
+    tp.shutdown().await;
+
+    let hits = lines
+        .iter()
+        .filter(|(_, l)| l.contains("sv2: ignoring message 0xfe"))
+        .count();
+    assert_eq!(
+        hits, 1,
+        "expected 1 throttled sv2 unknown-frame line, got {hits}: {lines:?}"
     );
 }

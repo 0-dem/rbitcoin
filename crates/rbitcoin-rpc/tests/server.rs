@@ -4899,7 +4899,7 @@ async fn accept_loop_shutdown_signal_and_cap_reject_logging() {
         let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let shutdown = Arc::new(AtomicBool::new(false));
         let (tx, _) = tokio::sync::watch::channel(());
-        rbitcoin_log::reset_repeated_info();
+        rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::RpcAtMaxConnections);
         rbitcoin_log::capture_logs(true);
         let _ = rbitcoin_log::take_logs();
         let task = tokio::spawn(serve_rpc(

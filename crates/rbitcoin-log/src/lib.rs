@@ -302,9 +302,13 @@ pub enum RepeatedInfo {
     /// The Esplora listener refused a socket at its connection cap or its
     /// source's share.
     EsploraAtMaxConnections = 7,
+    /// The P2P listener refused an inbound connection during admission.
+    P2pInboundReject = 8,
+    /// An SV2 session received an undecodable, unknown, or rejected frame.
+    Sv2BadFrame = 9,
 }
 
-const REPEATED_INFO_SLOTS: usize = RepeatedInfo::EsploraAtMaxConnections as usize + 1;
+const REPEATED_INFO_SLOTS: usize = RepeatedInfo::Sv2BadFrame as usize + 1;
 const REPEATED_INFO_GAP_MS: u64 = 1_000;
 
 static REPEATED_INFO_AT: Mutex<[Option<Instant>; REPEATED_INFO_SLOTS]> =
@@ -320,6 +324,12 @@ pub fn repeated_info_in_gap(prev: Instant, now: Instant) -> bool {
 #[doc(hidden)]
 pub fn reset_repeated_info() {
     *REPEATED_INFO_AT.lock().unwrap_or_else(|e| e.into_inner()) = [None; REPEATED_INFO_SLOTS];
+}
+
+/// Forget the last emit time for one slot so parallel tests do not clear each other's window.
+#[doc(hidden)]
+pub fn reset_repeated_info_slot(which: RepeatedInfo) {
+    REPEATED_INFO_AT.lock().unwrap_or_else(|e| e.into_inner())[which as usize] = None;
 }
 
 /// [`log_at`] at info, at most once per second for `which` across the process.
@@ -429,71 +439,68 @@ fn write_line(level: Level, style: Style, args: fmt::Arguments<'_>) {
 
 #[macro_export]
 macro_rules! error {
-    ($($arg:tt)*) => {
-        if $crate::level_wanted($crate::Level::Error) {
-            $crate::log_at($crate::Level::Error, format_args!($($arg)*));
-        }
-    };
+    ($($arg:tt)*) => {{
+        let _ = $crate::level_wanted($crate::Level::Error)
+            .then(|| $crate::log_at($crate::Level::Error, format_args!($($arg)*)));
+    }};
 }
 
 #[macro_export]
 macro_rules! warn {
-    ($($arg:tt)*) => {
-        if $crate::level_wanted($crate::Level::Warn) {
-            $crate::log_at($crate::Level::Warn, format_args!($($arg)*));
-        }
-    };
+    ($($arg:tt)*) => {{
+        let _ = $crate::level_wanted($crate::Level::Warn)
+            .then(|| $crate::log_at($crate::Level::Warn, format_args!($($arg)*)));
+    }};
 }
 
 #[macro_export]
 macro_rules! info {
-    ($($arg:tt)*) => {
-        if $crate::level_wanted($crate::Level::Info) {
-            $crate::log_at($crate::Level::Info, format_args!($($arg)*));
-        }
-    };
+    ($($arg:tt)*) => {{
+        let _ = $crate::level_wanted($crate::Level::Info)
+            .then(|| $crate::log_at($crate::Level::Info, format_args!($($arg)*)));
+    }};
 }
 
 /// Log an info-level line with bold emphasis (TTY only; plain when redirected).
 #[macro_export]
 macro_rules! info_bold {
-    ($($arg:tt)*) => {
-        if $crate::level_wanted($crate::Level::Info) {
+    ($($arg:tt)*) => {{
+        let _ = $crate::level_wanted($crate::Level::Info).then(|| {
             $crate::log_at_style(
                 $crate::Level::Info,
                 $crate::Style::Bold,
                 format_args!($($arg)*),
-            );
-        }
-    };
+            )
+        });
+    }};
 }
 
 /// `debug!(Mempool, "removed …")` writes `mempool: removed …`. The first
 /// argument names a [`Category`] variant; its name becomes the prefix.
 #[macro_export]
 macro_rules! debug {
-    ($cat:ident, $($arg:tt)*) => {
-        if $crate::cat_wanted($crate::Level::Debug, $crate::Category::$cat) {
+    ($cat:ident, $($arg:tt)*) => {{
+        let _ = $crate::cat_wanted($crate::Level::Debug, $crate::Category::$cat).then(|| {
             $crate::log_cat(
                 $crate::Level::Debug,
                 $crate::Category::$cat,
                 format_args!($($arg)*),
-            );
-        }
-    };
+            )
+        });
+    }};
 }
 
 /// `trace!(Api, "rpc …")` writes `api: rpc …`. Needs the category on and
 /// the level at TRACE.
 #[macro_export]
 macro_rules! trace {
-    ($cat:ident, $($arg:tt)*) => {
-        if $crate::cat_wanted($crate::Level::Trace, $crate::Category::$cat) {
+    ($cat:ident, $($arg:tt)*) => {{
+        let _ = $crate::cat_wanted($crate::Level::Trace, $crate::Category::$cat).then(|| {
             $crate::log_cat(
                 $crate::Level::Trace,
                 $crate::Category::$cat,
                 format_args!($($arg)*),
-            );
-        }
-    };
+            )
+        });
+    }};
 }

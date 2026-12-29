@@ -594,11 +594,17 @@ impl InboundService {
             .inbound_policy_entries
             .fetch_add(1, Ordering::Release);
         if self.peers.inbound_endpoint_discouraged(endpoint) {
-            rbitcoin_log::info!("p2p: reject discouraged inbound {peer}");
+            rbitcoin_log::info_repeated(
+                rbitcoin_log::RepeatedInfo::P2pInboundReject,
+                format_args!("p2p: reject discouraged inbound {peer}"),
+            );
             return None;
         }
         if self.peers.inbound_endpoint_banned(endpoint) {
-            rbitcoin_log::info!("p2p: reject banned inbound {peer}");
+            rbitcoin_log::info_repeated(
+                rbitcoin_log::RepeatedInfo::P2pInboundReject,
+                format_args!("p2p: reject banned inbound {peer}"),
+            );
             return None;
         }
         if self.shutdown.load(Ordering::SeqCst) {
@@ -615,14 +621,20 @@ impl InboundService {
             .peers
             .try_reserve_incomplete_net(endpoint.net, endpoint.addrbind)
         else {
-            rbitcoin_log::info!("p2p: reject inbound {peer} (incomplete handshakes)");
+            rbitcoin_log::info_repeated(
+                rbitcoin_log::RepeatedInfo::P2pInboundReject,
+                format_args!("p2p: reject inbound {peer} (incomplete handshakes)"),
+            );
             return None;
         };
         let permit = self.inbound_sem.clone().try_acquire_owned().ok();
         if permit.is_none() && !self.peers.try_evict_inbound() {
-            rbitcoin_log::warn!(
-                "p2p: reject inbound {peer} (at max_inbound={})",
-                self.max_inbound
+            rbitcoin_log::warn_repeated(
+                rbitcoin_log::RepeatedInfo::P2pInboundReject,
+                format_args!(
+                    "p2p: reject inbound {peer} (at max_inbound={})",
+                    self.max_inbound
+                ),
             );
             return None;
         }
@@ -656,7 +668,10 @@ impl InboundService {
                 {
                     Ok(Ok(permit)) => permit,
                     _ => {
-                        rbitcoin_log::warn!("p2p: reject inbound {peer} (evict slot wait)");
+                        rbitcoin_log::warn_repeated(
+                            rbitcoin_log::RepeatedInfo::P2pInboundReject,
+                            format_args!("p2p: reject inbound {peer} (evict slot wait)"),
+                        );
                         return;
                     }
                 },

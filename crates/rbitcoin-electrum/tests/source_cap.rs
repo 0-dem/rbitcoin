@@ -90,7 +90,7 @@ async fn electrum_caps_one_source_and_serves_another() {
         held.push(stream);
     }
 
-    rbitcoin_log::reset_repeated_info();
+    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::ElectrumAtMaxConnections);
     rbitcoin_log::capture_logs(true);
     let _ = rbitcoin_log::take_logs();
     let started = tokio::time::Instant::now();

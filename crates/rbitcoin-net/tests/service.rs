@@ -2653,3 +2653,53 @@ async fn ban_added_during_dial_blocks_session_publication() {
     far_side.abort();
     gate.abort();
 }
+
+#[tokio::test]
+async fn repeated_inbound_rejects_are_rate_limited() {
+    use tokio::io::AsyncReadExt;
+
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("inbound-log-burst");
+    let node = P2PNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    node.peers
+        .note_misbehavior_addr(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
+    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::P2pInboundReject);
+    rbitcoin_net::reactor::off_pool(|| {
+        rbitcoin_log::capture_logs(true);
+        let _ = rbitcoin_log::take_logs();
+    })
+    .await;
+
+    for _ in 0..6 {
+        let mut s = tokio::net::TcpStream::connect(node.local_addr)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let _ = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await;
+    }
+
+    let lines = rbitcoin_net::reactor::off_pool(|| {
+        let lines = rbitcoin_log::take_logs();
+        rbitcoin_log::capture_logs(false);
+        lines
+    })
+    .await;
+    node.shutdown().await;
+
+    let hits = lines
+        .iter()
+        .filter(|(_, l)| l.contains("p2p: reject discouraged inbound"))
+        .count();
+    assert_eq!(
+        hits, 1,
+        "expected 1 throttled inbound reject line, got {hits}: {lines:?}"
+    );
+}

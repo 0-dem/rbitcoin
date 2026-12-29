@@ -7,10 +7,17 @@ use rbitcoin_consensus::ConsensusError;
 use rbitcoin_log::Level;
 use rbitcoin_query::ConfirmError;
 
+pub(crate) fn header_reject_log_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[test]
 fn self_connect_and_header_reject_bursts_log_fewer_lines_than_events() {
     const N: u32 = 8;
-    rbitcoin_log::reset_repeated_info();
+    let _g = header_reject_log_lock().blocking_lock();
+    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::ConnectedToSelf);
+    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::HeaderReject);
     rbitcoin_log::capture_logs(true);
     let _ = rbitcoin_log::take_logs();
     for i in 0..N {
