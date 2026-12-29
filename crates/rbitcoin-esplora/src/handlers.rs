@@ -1891,10 +1891,11 @@ pub async fn scripthash_txs_chain(
     State(st): State<AppState>,
     Path(sh_hex): Path<String>,
     AsOf(asof): AsOf,
+    AxumQuery(q): AxumQuery<AfterTxidQuery>,
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_chain_params(&pq) {
+    let spec = match parse_chain_params(&pq, &q) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1905,10 +1906,11 @@ pub async fn scripthash_txs_chain_cursor(
     State(st): State<AppState>,
     Path((sh_hex, last)): Path<(String, String)>,
     AsOf(asof): AsOf,
+    AxumQuery(q): AxumQuery<AfterTxidQuery>,
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_chain_params(&pq) {
+    let spec = match parse_chain_params(&pq, &q) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1926,10 +1928,11 @@ pub async fn address_txs_chain(
     State(st): State<AppState>,
     Path(addr_s): Path<String>,
     AsOf(asof): AsOf,
+    AxumQuery(q): AxumQuery<AfterTxidQuery>,
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_chain_params(&pq) {
+    let spec = match parse_chain_params(&pq, &q) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1945,10 +1948,11 @@ pub async fn address_txs_chain_cursor(
     State(st): State<AppState>,
     Path((addr_s, last)): Path<(String, String)>,
     AsOf(asof): AsOf,
+    AxumQuery(q): AxumQuery<AfterTxidQuery>,
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_chain_params(&pq) {
+    let spec = match parse_chain_params(&pq, &q) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -3377,8 +3381,6 @@ pub fn mempool_txs_for_sh(st: &AppState, sh: &[u8; 32]) -> Response {
 pub struct PageParams {
     pub limit: Option<String>,
     pub order: Option<String>,
-    /// Only for `/txs/chain` to refuse it.
-    pub after_txid: Option<String>,
 }
 
 /// Largest `limit` of the full-transaction pages (`/txs`, `/txs/chain`):
@@ -3459,8 +3461,8 @@ pub fn parse_page_params(q: &PageParams, max: usize) -> Result<PageSpec, Respons
 /// every page of a walk that sends it would otherwise be the first one. An
 /// empty value is omitted, as on those routes.
 #[allow(clippy::result_large_err)] // axum Response
-fn parse_chain_params(q: &PageParams) -> Result<PageSpec, Response> {
-    if q.after_txid.as_deref().is_some_and(|s| !s.is_empty()) {
+fn parse_chain_params(q: &PageParams, after: &AfterTxidQuery) -> Result<PageSpec, Response> {
+    if after.after_txid.as_deref().is_some_and(|s| !s.is_empty()) {
         return Err(bad_request(
             "after_txid is not a parameter of /txs/chain; use /txs/chain/:last_seen_txid",
         ));

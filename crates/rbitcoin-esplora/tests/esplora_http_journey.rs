@@ -130,6 +130,16 @@ async fn chain_refuses_after_txid(addr: SocketAddr, sh1: &str, t3: &str) {
     assert_eq!(st, 200, "{first}");
     let (st, body) = http_get(addr, &format!("/scripthash/{sh1}/txs/chain?after_txid=")).await;
     assert_eq!((st, body), (200, first), "an empty value is omitted");
+    // The summary path cursor ignores the parameter, repeated or not.
+    for path in [
+        format!("/scripthash/{sh1}/txs/summary/{t3}"),
+        format!("/address/{address}/txs/summary/{t3}"),
+    ] {
+        let page = http_get(addr, &path).await;
+        assert_eq!(page.0, 200, "{path}: {}", page.1);
+        let ignored = http_get(addr, &format!("{path}?after_txid=a&after_txid=b")).await;
+        assert_eq!(ignored, page, "{path}");
+    }
 }
 
 /// `sh1` got t1 then t3; `sh2` got t2 in between.
