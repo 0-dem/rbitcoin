@@ -117,7 +117,13 @@ pub(crate) fn discard_index_for_rebuild(store_dir: &Path) -> Result<(), StoreErr
         return Ok(());
     }
     page_guard::clear_sh_marks(store_dir)?;
-    for name in ["scripthash.body", "scripthash.ovf", "scripthash.head"] {
+    for name in [
+        "scripthash.body",
+        "scripthash.ovf",
+        "scripthash.head",
+        SH_UTXO_FILE,
+        SH_HISTORY_MARK,
+    ] {
         remove_store_path(&store_dir.join(name))?;
     }
     crate::file::fsync_parent_dir(store_dir).map_err(|e| StoreError::io(store_dir, e))
@@ -1827,6 +1833,7 @@ impl ScriptHashTable {
             free_head: [0; SH_MAX_CLASS as usize + 1],
         };
         page_guard::clear_sh_marks(&self.store_dir)?;
+        self.drop_utxo_side_and_history_mark()?;
         // The unlink undo record shares the prefix block with the header. An
         // armed one names pages of the old body, so it goes with them.
         for (i, body) in self.bodies.iter().enumerate() {
@@ -2301,6 +2308,18 @@ impl ScriptHashTable {
     /// meta advanced. [`Self::forget_history_live`] does not clear it.
     pub fn history_marked(&self) -> bool {
         self.history_mark.load(Ordering::Acquire)
+    }
+
+    /// Delete the side file and the history mark, and clear the in-process bit.
+    ///
+    /// The open file is dropped first. A later [`Self::note_history_mark`]
+    /// creates the empty file, then the mark.
+    fn drop_utxo_side_and_history_mark(&self) -> Result<(), StoreError> {
+        *self.utxo_side.lock().unwrap() = None;
+        remove_store_path(&self.store_dir.join(SH_UTXO_FILE))?;
+        remove_store_path(&self.store_dir.join(SH_HISTORY_MARK))?;
+        self.history_mark.store(false, Ordering::Release);
+        fsync_parent_dir(&self.store_dir).map_err(|e| StoreError::io(&self.store_dir, e))
     }
 
     fn note_history_mark(&self) -> Result<(), StoreError> {

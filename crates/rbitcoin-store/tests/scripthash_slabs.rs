@@ -370,3 +370,63 @@ fn utxo_side_file_roundtrips_past_65535_fks() {
     assert_eq!(persisted[99_999].0, 100_000);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A rebuild removes the side file and the history mark together. The
+/// in-process mark bit drops with them, so the next install creates both.
+#[test]
+fn rebuild_drops_the_utxo_side_file_and_the_history_mark() {
+    use rbitcoin_primitives::Fk;
+    use rbitcoin_store::scripthash::{mark_sh_rebuild, SH_HISTORY_MARK, SH_UTXO_FILE};
+    use rbitcoin_store::scripthash_pages::ShHistoryStats;
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+
+    let dir = rbitcoin_store::testutil::fresh_path("sh-utxo-wipe");
+    let store = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let n = SH_MEGAKEY_MIN_FKS;
+    let rows: Vec<Fk> = (1..=u64::from(n)).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n,
+        funded_txo_count: 1,
+        funded_txo_sum: 1,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    store
+        .scripthash
+        .install_history(&[0x41; 32], &rows, n, &stats)
+        .unwrap();
+    let band: Vec<u64> = (1..=200).collect();
+    store.scripthash.write_utxo_side_pack(&band).unwrap();
+    assert!(store.scripthash.history_marked());
+    assert!(dir.join(SH_UTXO_FILE).is_file());
+    assert!(dir.join(SH_HISTORY_MARK).is_file());
+
+    store.scripthash.reset_all_bodies().unwrap();
+    assert!(
+        !store.scripthash.history_marked(),
+        "the in-process mark bit clears with the file"
+    );
+    assert!(!dir.join(SH_UTXO_FILE).exists());
+    assert!(!dir.join(SH_HISTORY_MARK).exists());
+
+    store
+        .scripthash
+        .install_history(&[0x42; 32], &rows, n, &stats)
+        .unwrap();
+    assert!(store.scripthash.history_marked());
+    assert_eq!(std::fs::metadata(dir.join(SH_UTXO_FILE)).unwrap().len(), 0);
+    assert!(dir.join(SH_HISTORY_MARK).is_file());
+    drop(store);
+
+    let store = rbitcoin_store::Store::create_tiny(&dir.join("rebuild")).unwrap();
+    let rebuild = dir.join("rebuild");
+    std::fs::File::create(rebuild.join(SH_UTXO_FILE)).unwrap();
+    std::fs::File::create(rebuild.join(SH_HISTORY_MARK)).unwrap();
+    mark_sh_rebuild(&rebuild).unwrap();
+    drop(store);
+    let store = rbitcoin_store::Store::open_tiny(&rebuild).unwrap();
+    assert!(!rebuild.join(SH_UTXO_FILE).exists());
+    assert!(!rebuild.join(SH_HISTORY_MARK).exists());
+    assert!(!store.scripthash.history_marked());
+    let _ = std::fs::remove_dir_all(&dir);
+}
