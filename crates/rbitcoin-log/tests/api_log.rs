@@ -337,3 +337,90 @@ fn quoted_hex_scan_covers_each_secret_and_leaves_a_short_quote() {
         "second secret at {second_at} is inside the cover {far_end}"
     );
 }
+
+#[test]
+fn api_log_active_tracks_file_trace_and_capture() {
+    let _g = lock_api_log();
+    close_api_log();
+    init(Level::Info);
+    capture_logs(false);
+    assert!(!api_log_active());
+    capture_logs(true);
+    assert!(api_log_active());
+    capture_logs(false);
+    init(Level::Trace);
+    assert!(api_log_active());
+    init(Level::Info);
+    assert!(!api_log_active());
+    let path = std::env::temp_dir().join(format!(
+        "rbitcoin-api-active-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&path);
+    init_api_log(&path).unwrap();
+    assert!(api_log_active());
+    close_api_log();
+    let _ = std::fs::remove_file(&path);
+    assert!(!api_log_active());
+}
+
+#[test]
+fn api_call_caps_and_redacts_method_and_err() {
+    let _g = lock_api_log();
+    let xprv = format!("xprv{}", "1".repeat(40));
+    let scan = "ab".repeat(32);
+    let long_method = format!("GET /search?q={xprv}&pad={}", "z".repeat(PARAMS_MAX + 80));
+    let esplora_err = format!("bad key {xprv} {}", "e".repeat(PARAMS_MAX + 80));
+    let sp_err = format!(
+        "bad key {xprv} and \"{scan}\" {}",
+        "e".repeat(PARAMS_MAX + 80)
+    );
+    let path = std::env::temp_dir().join(format!(
+        "rbitcoin-api-method-err-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&path);
+    init_api_log(&path).unwrap();
+    rbitcoin_log::capture_logs(true);
+    api_call(
+        "esplora",
+        "127.0.0.1:2",
+        &long_method,
+        "",
+        7,
+        Some(&esplora_err),
+    );
+    api_call(
+        "electrum",
+        "127.0.0.1:3",
+        "blockchain.silentpayments.subscribe",
+        "[]",
+        8,
+        Some(&sp_err),
+    );
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    close_api_log();
+    let body = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let trace = logs
+        .iter()
+        .map(|(_, msg)| msg.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let all = format!("{body}\n{trace}");
+    assert!(!all.contains(&xprv), "{all}");
+    assert!(!all.contains(&scan), "{all}");
+    assert!(!all.contains(&"z".repeat(PARAMS_MAX)), "{all}");
+    assert!(!all.contains(&"e".repeat(PARAMS_MAX)), "{all}");
+    assert!(all.contains("<redacted>"), "{all}");
+    assert!(body.contains('…'), "{body}");
+}

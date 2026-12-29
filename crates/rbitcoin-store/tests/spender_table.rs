@@ -316,7 +316,17 @@ fn spent_ovf_path_drops_leftover_legacy_when_both_exist() {
     t.flush().unwrap();
     drop(t);
     std::fs::write(dir.path().join(LEGACY_SPENDERS_BODY), b"stale").unwrap();
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
     let t = SpenderTable::open(dir.path()).unwrap();
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
     assert_eq!(t.count(), 1);
     assert!(!dir.path().join(LEGACY_SPENDERS_BODY).exists());
+    assert!(
+        logs.iter()
+            .any(|(level, msg)| *level == rbitcoin_log::Level::Info
+                && msg.contains("store: dropping leftover spenders.body")),
+        "expected migration log via rbitcoin-log, got: {logs:?}"
+    );
 }

@@ -1181,8 +1181,8 @@ impl Query {
         }
         let reval = store.revalidate_tip_window_n(n)?;
         if !reval.is_clean() {
-            eprintln!(
-                "rbitcoin: tip revalidate tip_before={:?} tip_after={:?} first_bad={:?} reason={:?} \
+            rbitcoin_log::warn!(
+                "store: tip revalidate tip_before={:?} tip_after={:?} first_bad={:?} reason={:?} \
                  bodies_cleared={} shrunk={}",
                 reval.tip_before,
                 reval.tip_after,
@@ -1210,7 +1210,7 @@ impl Query {
             }
             Ok(None) => (None, 0),
             Err(e) => {
-                eprintln!("rbitcoin: sp_tweaks open failed ({e}); treating as empty");
+                rbitcoin_log::warn!("sp_tweaks: open failed ({e}); treating as empty");
                 (None, 0)
             }
         };

@@ -24,6 +24,7 @@ use rbitcoin_query::{ChainView, ChainViewKind, Query, ShJoinSlot};
 #[cfg(unix)]
 #[doc(hidden)]
 pub use rbitcoin_rpc::http::bind_unix_mode;
+use rbitcoin_rpc::http::ApiPeerLabel;
 /// A response write may stall for the request timeout, and its total stall
 /// time may not exceed that plus `written / DEFAULT_MIN_DRAIN_RATE`. 16 KiB/s
 /// is a 128 kbit/s link, the slowest client a large history is expected to
@@ -73,31 +74,37 @@ pub fn perf_totals() -> (u64, u64) {
 }
 
 pub async fn meter_rest(req: Request, next: Next) -> Response {
-    let method = req.method().as_str().to_string();
-    let path = req
-        .uri()
-        .path_and_query()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| req.uri().path().to_string());
+    let log_meta = rbitcoin_log::api_log_active().then(|| {
+        let peer = req
+            .extensions()
+            .get::<rbitcoin_rpc::http::ApiPeer>()
+            .map(|p| Arc::clone(&p.0))
+            .unwrap_or_else(|| Arc::from("-"));
+        let method = req.method().as_str().to_string();
+        let path = req
+            .uri()
+            .path_and_query()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_else(|| req.uri().path().to_string());
+        (peer, method, path)
+    });
     let t0 = Instant::now();
     let resp = next.run(req).await;
     let elapsed = t0.elapsed();
     let us = elapsed.as_micros() as u64;
     METER.note(us);
-    let status = resp.status();
-    let err = if status.is_success() {
-        None
-    } else {
-        Some(status.as_str().to_string())
-    };
-    rbitcoin_log::api_call(
-        "esplora",
-        "-",
-        &format!("{method} {path}"),
-        "",
-        elapsed.as_millis() as u64,
-        err.as_deref(),
-    );
+    if let Some((peer, method, path)) = log_meta {
+        let status = resp.status();
+        let err = (!status.is_success()).then(|| status.as_str().to_string());
+        rbitcoin_log::api_call(
+            "esplora",
+            &peer,
+            &format!("{method} {path}"),
+            "",
+            elapsed.as_millis() as u64,
+            err.as_deref(),
+        );
+    }
     resp
 }
 
@@ -1515,7 +1522,7 @@ pub fn internal_routes() -> Router<AppState> {
 
 trait CappedAccept: Send + 'static {
     type Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static;
-    type Addr: std::fmt::Debug + Send + 'static;
+    type Addr: std::fmt::Debug + rbitcoin_rpc::http::ApiPeerLabel + Send + 'static;
     fn accept_one(
         &mut self,
     ) -> impl Future<Output = std::io::Result<(Self::Io, Self::Addr)>> + Send;
@@ -1559,6 +1566,7 @@ pub fn serve_http_connection<S>(
     header_timeout: Duration,
     write_timeout: Duration,
     min_drain_rate: u64,
+    peer: Option<rbitcoin_rpc::http::ApiPeer>,
 ) -> impl Future<Output = ()> + Send
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1570,6 +1578,7 @@ where
         write_timeout,
         min_drain_rate,
         None,
+        peer,
     )
 }
 
@@ -1666,6 +1675,7 @@ fn spawn_capped<L: CappedAccept>(
                                 header_timeout,
                                 write_timeout,
                                 min_drain_rate,
+                                Some(rbitcoin_rpc::http::ApiPeer(peer.api_peer_label())),
                             );
                             conns.0.push(tokio::spawn(async move {
                                 let _permit = permit;

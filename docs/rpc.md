@@ -208,9 +208,9 @@ still wait for durable SH when shindex is on.
 
 A name in both ends up off. `"all"`, `"1"`, and `""` are every category, as in Core `GetLogCategory`. Every name is checked first: an unknown one is `-8` `unknown logging category NAME` and changes nothing (Core may have applied `include` already).
 
-A category gates DEBUG lines. TRACE lines also need `--log-level trace`. INFO and above are never gated.
+A category gates DEBUG lines. TRACE lines also need `--log-level trace`, except `api`, which takes effect at any log level. INFO and above are never gated.
 
-Process-local: a restart starts from `--log-level` (all on at `debug` / `trace`, all off below). Categories are rbitcoin's message prefixes, not Core's BCLog set: `api` (per-call `api:` lines, TRACE only), `electrum`, `i2p`, `ibd`, `mempool`, `node`, `p2p`, `query`, `store`, `sv2`, `tip`, `tor`, `txrelay`.
+Process-local: a restart starts from `--log-categories` / `log_categories=` or `--log-level` (all on at `trace`, all except `api` at `debug`, all off below). Categories are rbitcoin's message prefixes, not Core's BCLog set: `api` (per-call `api:` lines, TRACE), `electrum`, `i2p`, `ibd`, `mempool`, `node`, `p2p`, `query`, `store`, `sv2`, `tip`, `tor`, `txrelay`.
 
 ### `echo` / `echojson`
 

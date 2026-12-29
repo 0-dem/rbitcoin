@@ -3460,6 +3460,7 @@ async fn mempool_txids_slow_reader_caps_churn_and_shares_oversized(
         Duration::from_secs(30),
         Duration::from_secs(30),
         16 * 1024,
+        None,
     ));
     slow_client
         .write_all(b"GET /mempool/txids HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
@@ -4356,6 +4357,7 @@ async fn outspends_enforce_dedicated_reply_bytes_budget() {
         Duration::from_secs(30),
         Duration::from_secs(30),
         16 * 1024,
+        None,
     ));
     slow_client
         .write_all(
@@ -4837,6 +4839,7 @@ async fn outspends_slow_large_reply_does_not_starve_small_or_mempool_txids() {
         Duration::from_secs(30),
         Duration::from_secs(30),
         16 * 1024,
+        None,
     ));
     slow_client
         .write_all(
@@ -4902,4 +4905,72 @@ async fn outspends_slow_large_reply_does_not_starve_small_or_mempool_txids() {
     assert!(st.reply_bytes.available() < 64 * 1024);
     st.mempool_txids_cache.lock().unwrap().take();
     assert_eq!(st.reply_bytes.available(), 64 * 1024);
+}
+
+#[tokio::test]
+async fn esplora_api_log_records_peer_and_caps_long_path() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("esplora-api-peer");
+    let q = Arc::new(q);
+    let log_path = dir.path().join("esplora-api.jsonl");
+    let cfg = EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest);
+    let tcp_handle = run_esplora(cfg, Arc::clone(&q), None).await.unwrap();
+
+    #[cfg(unix)]
+    let sock_path = dir.path().join("esplora.sock");
+    #[cfg(unix)]
+    let unix_handle = run_esplora(
+        EsploraConfig {
+            listen: rbitcoin_esplora::server::EsploraListen::Unix(sock_path.clone()),
+            ..EsploraConfig::with_network("127.0.0.1:0".parse().unwrap(), Network::Regtest)
+        },
+        Arc::clone(&q),
+        None,
+    )
+    .await
+    .unwrap();
+
+    rbitcoin_log::init_api_log(&log_path).unwrap();
+
+    let mut tcp = tokio::net::TcpStream::connect(tcp_handle.local_addr)
+        .await
+        .unwrap();
+    let tcp_local = tcp.local_addr().unwrap();
+    let long_q = "q".repeat(rbitcoin_log::PARAMS_MAX + 120);
+    let req = format!(
+        "GET /blocks/tip/height?pad={long_q} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    tcp.read_to_end(&mut resp).await.unwrap();
+
+    #[cfg(unix)]
+    {
+        let mut unix = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        let req = "GET /blocks/tip/height HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        unix.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        unix.read_to_end(&mut resp).await.unwrap();
+    }
+
+    rbitcoin_log::close_api_log();
+    tcp_handle.shutdown().await;
+    #[cfg(unix)]
+    unix_handle.shutdown().await;
+
+    let logged = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        logged.contains(&format!("\"peer\":\"{tcp_local}\"")),
+        "expected TCP peer {tcp_local} in esplora api log: {logged}"
+    );
+    assert!(
+        !logged.contains(&"q".repeat(rbitcoin_log::PARAMS_MAX)),
+        "expected long esplora path to be truncated: {logged}"
+    );
+    #[cfg(unix)]
+    assert!(
+        logged.contains("\"peer\":\"unix\""),
+        "expected unix peer in esplora api log: {logged}"
+    );
 }

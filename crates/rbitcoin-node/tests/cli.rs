@@ -2315,3 +2315,209 @@ fn print_run_err_names_startup_failures_on_stderr() {
     );
     assert!(!locked.status.success(), "{locked_err}");
 }
+
+#[test]
+fn tor_control_password_warning_respects_log_level_and_future_tip_uses_logger() {
+    let dir_err = TempDir::labeled("node-tor-pw-err").unwrap();
+    let out_err = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir_err.path().to_str().unwrap(),
+            "--no-seeds",
+            "--log-level",
+            "error",
+            "--tor-control-password",
+            "secret",
+        ])
+        .output()
+        .unwrap();
+    let stderr_err = String::from_utf8_lossy(&out_err.stderr);
+    assert!(
+        !stderr_err.contains("tor-control-password"),
+        "warning leaked at --log-level error: {stderr_err}"
+    );
+
+    let dir_warn = TempDir::labeled("node-tor-pw-warn").unwrap();
+    let out_warn = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir_warn.path().to_str().unwrap(),
+            "--no-seeds",
+            "--log-level",
+            "warn",
+            "--tor-control-password",
+            "secret",
+        ])
+        .output()
+        .unwrap();
+    let stderr_warn = String::from_utf8_lossy(&out_warn.stderr);
+    assert!(
+        stderr_warn.contains("tor-control-password"),
+        "warning missing at --log-level warn: {stderr_warn}"
+    );
+
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    rbitcoin_node::cli::print_run_err(&rbitcoin_node::error::NodeError::FutureTip);
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        logs.iter().any(|(level, msg)| {
+            *level == rbitcoin_log::Level::Error && msg == rbitcoin_node::error::FUTURE_BLOCK_DB_MSG
+        }),
+        "expected FutureTip via rbitcoin_log::error!, got: {logs:?}"
+    );
+}
+
+#[test]
+fn log_categories_flag_conf_override_and_validation() {
+    let dir = TempDir::labeled("node-log-cats").unwrap();
+    let conf = dir.path().join("rbitcoin.conf");
+    std::fs::write(&conf, "log_categories=store,mempool\n").unwrap();
+
+    let from_conf = ready(&["--conf", conf.to_str().unwrap()]);
+    assert_eq!(
+        from_conf.conf_log_categories.as_deref(),
+        Some("store,mempool")
+    );
+
+    let overridden = match operator_config_from_args(
+        [
+            "rbitcoin-node",
+            "--conf",
+            conf.to_str().unwrap(),
+            "--log-categories",
+            "ibd,p2p",
+        ],
+        &NodeEnv::default(),
+    ) {
+        Ok(OperatorArgs::Ready {
+            log_categories_cli, ..
+        }) => log_categories_cli,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(
+        overridden,
+        Some(vec![
+            rbitcoin_log::Category::Ibd,
+            rbitcoin_log::Category::P2p
+        ])
+    );
+
+    let none_cli = operator_config_from_args(
+        ["rbitcoin-node", "--log-categories=none"],
+        &NodeEnv::default(),
+    );
+    assert!(matches!(
+        none_cli,
+        Ok(OperatorArgs::Ready {
+            log_categories_cli: Some(ref v),
+            ..
+        }) if v.is_empty()
+    ));
+
+    let bad = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args(["--log-categories", "bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("bogus"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    let smoke_cli = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+            "--no-seeds",
+            "--log-level",
+            "info",
+            "--log-categories",
+            "node",
+        ])
+        .output()
+        .unwrap();
+    let smoke_cli_err = String::from_utf8_lossy(&smoke_cli.stderr);
+    assert!(
+        smoke_cli_err.contains("DEBUG node: RLIMIT_NOFILE"),
+        "expected --log-categories node to enable DEBUG node: {smoke_cli_err}"
+    );
+
+    let conf_node = dir.path().join("node.conf");
+    std::fs::write(&conf_node, "log_categories=node\n").unwrap();
+    let smoke_conf = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+            "--no-seeds",
+            "--conf",
+            conf_node.to_str().unwrap(),
+            "--log-level",
+            "info",
+        ])
+        .output()
+        .unwrap();
+    let smoke_conf_err = String::from_utf8_lossy(&smoke_conf.stderr);
+    assert!(
+        smoke_conf_err.contains("DEBUG node: RLIMIT_NOFILE"),
+        "expected conf log_categories=node to enable DEBUG node: {smoke_conf_err}"
+    );
+
+    let smoke_override = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+            "--no-seeds",
+            "--conf",
+            conf_node.to_str().unwrap(),
+            "--log-level",
+            "info",
+            "--log-categories",
+            "none",
+        ])
+        .output()
+        .unwrap();
+    let smoke_override_err = String::from_utf8_lossy(&smoke_override.stderr);
+    assert!(
+        !smoke_override_err.contains("DEBUG node: RLIMIT_NOFILE"),
+        "expected --log-categories none to override conf: {smoke_override_err}"
+    );
+
+    let conf_bogus = dir.path().join("bogus.conf");
+    std::fs::write(&conf_bogus, "log_categories=bogus\n").unwrap();
+    let bad_conf = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir.path().to_str().unwrap(),
+            "--no-seeds",
+            "--conf",
+            conf_bogus.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_conf.status.code(), Some(2));
+    let bad_conf_err = String::from_utf8_lossy(&bad_conf.stderr);
+    assert!(bad_conf_err.contains("bogus"), "{bad_conf_err}");
+    assert!(bad_conf_err.contains("log_categories"), "{bad_conf_err}");
+    assert!(!bad_conf_err.contains("--log-categories"), "{bad_conf_err}");
+}

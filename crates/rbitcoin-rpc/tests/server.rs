@@ -537,6 +537,7 @@ async fn busy_txoutsetinfo_rejects_before_store_budget_and_after_param_check() {
             RPC_WRITE_TIMEOUT,
             RPC_MIN_DRAIN_RATE,
             stop_rx.clone(),
+            None,
         ));
         let head = format!(
             "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1011,6 +1012,7 @@ async fn unread_body_is_read_before_the_answer_up_to_the_cap() {
             RPC_WRITE_TIMEOUT,
             RPC_MIN_DRAIN_RATE,
             stop_rx,
+            None,
         ));
         stalled
             .write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n{")
@@ -2018,6 +2020,7 @@ fn spawn_duplex_http(
         stall,
         min_drain_rate,
         stop_rx,
+        None,
     ));
     (client, task, stop_tx)
 }
@@ -4680,6 +4683,11 @@ fn gbt_longpoll_outside_the_http_server_does_not_wait() {
     assert_eq!(template["longpollid"], current);
 }
 
+fn api_log_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// A mainnet longpoll that fails the peer check before its wait answers with
 /// that error. A peer that connects while the call waits for a work slot
 /// must not turn the reply into a template the client already has. The
@@ -4691,6 +4699,7 @@ async fn gbt_longpoll_answers_the_check_its_wait_failed() {
     use bitcoin::p2p::ServiceFlags;
     use rbitcoin_query::ApiSurface;
 
+    let _api_g = api_log_lock().lock().await;
     let (ctx, dir) = http_wait_ctx_on(Network::Mainnet);
     let api_log = dir.join("api.jsonl");
     rbitcoin_log::init_api_log(&api_log).unwrap();
@@ -4785,11 +4794,13 @@ async fn http_gbt_logs_request_line_once() {
             "params": [{ "rules": ["segwit"] }],
             "id": 1
         }),
+        "-",
     );
     let gbt = rbitcoin_log::take_logs();
     let _ = exec_one(
         &ctx,
         &serde_json::json!({ "method": "getblockcount", "params": [], "id": 2 }),
+        "-",
     );
     let other = rbitcoin_log::take_logs();
     assert_eq!(
@@ -4851,7 +4862,7 @@ async fn http_gbt_logs_request_line_once() {
     ctx.stop.store(true, Ordering::SeqCst);
     assert_eq!(waiter.await.unwrap(), vec![true]);
     rbitcoin_rpc::methods::set_http_wait_satisfied(true);
-    let _ = exec_one(&ctx, &req);
+    let _ = exec_one(&ctx, &req, "-");
     rbitcoin_rpc::methods::set_http_wait_satisfied(false);
     lines.extend(rbitcoin_log::take_logs());
     rbitcoin_log::capture_logs(false);
@@ -4899,7 +4910,7 @@ async fn accept_loop_shutdown_signal_and_cap_reject_logging() {
         let (listener, addr) = rbitcoin_net::testutil::bind_loopback().await;
         let shutdown = Arc::new(AtomicBool::new(false));
         let (tx, _) = tokio::sync::watch::channel(());
-        rbitcoin_log::reset_repeated_info();
+        rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::RpcAtMaxConnections);
         rbitcoin_log::capture_logs(true);
         let _ = rbitcoin_log::take_logs();
         let task = tokio::spawn(serve_rpc(
@@ -4948,7 +4959,7 @@ async fn accept_loop_shutdown_signal_and_cap_reject_logging() {
         ]);
         let flags = satisfy_http_wait(&ctx, &body).await;
         assert_eq!(flags, vec![true, false]);
-        let HttpRpcOut::Json(_, value) = exec_http_rpc(&ctx, body, &flags) else {
+        let HttpRpcOut::Json(_, value) = exec_http_rpc(&ctx, body, &flags, "-") else {
             panic!("expected a json body");
         };
         let err = &value.as_array().expect("batch")[1]["error"];
@@ -5501,5 +5512,69 @@ async fn rest_entry_holds_queue_on_drop_and_reserves_budget_before_build() {
         "actual block.json ({}) must fit under BLK_BUDGET - 1 ({}) so only pre-build ensure refuses",
         blk_body.len(),
         BLK_BUDGET - 1
+    );
+}
+
+#[tokio::test]
+async fn rpc_api_log_records_tcp_and_unix_peer() {
+    let _api_g = api_log_lock().lock().await;
+    let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-api-peer").unwrap();
+    let query = Query::open_or_create_tiny(dir.path()).unwrap();
+    let log_path = dir.path().join("api.jsonl");
+    #[cfg(unix)]
+    let sock_path = dir.path().join("rpc.sock");
+    let cfg = RpcConfig {
+        #[cfg(unix)]
+        socket_path: Some(sock_path.clone()),
+        ..regtest_rpc(dir.path())
+    };
+    let handle = start_rpc(cfg, Arc::new(query), None, None, None, None, None)
+        .await
+        .unwrap();
+    let token = std::fs::read_to_string(&handle.token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    let addr = handle.local_addr.unwrap();
+
+    rbitcoin_log::init_api_log(&log_path).unwrap();
+
+    // TCP call
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tcp_local = tcp.local_addr().unwrap();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#;
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    tcp.read_to_end(&mut resp).await.unwrap();
+
+    // Unix socket call
+    #[cfg(unix)]
+    {
+        let mut unix = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        unix.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        unix.read_to_end(&mut resp).await.unwrap();
+    }
+
+    rbitcoin_log::close_api_log();
+    handle.shutdown().await;
+
+    let logged = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        logged.contains(&format!("\"peer\":\"{tcp_local}\"")),
+        "expected TCP peer {tcp_local} in api log: {logged}"
+    );
+    #[cfg(unix)]
+    assert!(
+        logged.contains("\"peer\":\"unix\""),
+        "expected unix peer in api log: {logged}"
     );
 }

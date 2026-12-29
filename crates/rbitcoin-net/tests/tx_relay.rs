@@ -34,7 +34,7 @@ pub(super) fn block_on_test<T>(fut: impl std::future::Future<Output = T>) -> T {
 /// per thread and that thread is shared by every test in the process, so two
 /// captures at once would drain each other's lines. A test that does not
 /// capture still logs there: look for lines that name the test's own tx.
-static OFF_POOL_LOG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static OFF_POOL_LOG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()

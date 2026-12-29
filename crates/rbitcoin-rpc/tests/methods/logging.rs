@@ -43,16 +43,20 @@ fn logging_rpc_categories_validation_and_help() {
     let _g = lock_categories();
     let (ctx, _dir) = ctx_empty();
 
-    // No-args returns every category as bool; Debug enables all.
+    // No-args returns every category as bool; Debug enables all except api.
     let map = dispatch(&ctx, "logging", vec![]).unwrap();
     let obj = map.as_object().unwrap();
     let keys: Vec<_> = obj.keys().map(String::as_str).collect();
     assert_eq!(keys, all_names());
     assert!(obj.values().all(|v| v == &json!(false)), "{map}");
     rbitcoin_log::init(Level::Debug);
+    let debug_expected: Vec<&str> = all_names()
+        .into_iter()
+        .filter(|name| *name != "api")
+        .collect();
     assert_eq!(
         on_names(&dispatch(&ctx, "logging", vec![]).unwrap()),
-        all_names()
+        debug_expected
     );
     rbitcoin_log::init(Level::Info);
 

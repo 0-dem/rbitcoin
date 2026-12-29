@@ -21,6 +21,28 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 pub use rbitcoin_net::write_deadline::DEFAULT_MIN_DRAIN_RATE;
 
+/// Peer label attached to an HTTP request by the accept loop for API logs.
+#[derive(Clone, Debug)]
+pub struct ApiPeer(pub Arc<str>);
+
+/// Convert a listener address into the peer label recorded in API logs.
+pub trait ApiPeerLabel {
+    fn api_peer_label(&self) -> Arc<str>;
+}
+
+impl ApiPeerLabel for std::net::SocketAddr {
+    fn api_peer_label(&self) -> Arc<str> {
+        Arc::from(self.to_string())
+    }
+}
+
+#[cfg(unix)]
+impl ApiPeerLabel for tokio::net::unix::SocketAddr {
+    fn api_peer_label(&self) -> Arc<str> {
+        Arc::from("unix")
+    }
+}
+
 /// Built bulk reply bytes still held by caches or waiting to be written, across
 /// a listener. A reply holds its share until the cache, every response body,
 /// and every queued write slice are dropped. A single reply larger than this
@@ -118,6 +140,30 @@ fn remove_stale_socket(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+struct WithApiPeer {
+    inner: TowerToHyperService<Router>,
+    peer: Option<ApiPeer>,
+}
+
+impl hyper::service::Service<hyper::Request<hyper::body::Incoming>> for WithApiPeer {
+    type Response = <TowerToHyperService<Router> as hyper::service::Service<
+        hyper::Request<hyper::body::Incoming>,
+    >>::Response;
+    type Error = <TowerToHyperService<Router> as hyper::service::Service<
+        hyper::Request<hyper::body::Incoming>,
+    >>::Error;
+    type Future = <TowerToHyperService<Router> as hyper::service::Service<
+        hyper::Request<hyper::body::Incoming>,
+    >>::Future;
+
+    fn call(&self, mut req: hyper::Request<hyper::body::Incoming>) -> Self::Future {
+        if let Some(peer) = &self.peer {
+            req.extensions_mut().insert(peer.clone());
+        }
+        self.inner.call(req)
+    }
+}
+
 /// Serve one accepted HTTP/1 socket with header and response-write deadlines.
 /// When `shutdown` is `Some`, firing it triggers graceful connection shutdown.
 pub fn serve_http1_connection<S>(
@@ -127,6 +173,7 @@ pub fn serve_http1_connection<S>(
     write_timeout: Duration,
     min_drain_rate: u64,
     shutdown: Option<watch::Receiver<()>>,
+    peer: Option<ApiPeer>,
 ) -> impl Future<Output = ()> + Send
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -142,7 +189,10 @@ where
             response
         }
     }));
-    let service = TowerToHyperService::new(app);
+    let service = WithApiPeer {
+        inner: TowerToHyperService::new(app),
+        peer,
+    };
     async move {
         let mut http = http1::Builder::new();
         http.timer(TokioTimer::new())

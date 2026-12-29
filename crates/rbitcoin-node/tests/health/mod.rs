@@ -587,7 +587,7 @@ mod metrics;
 #[tokio::test(flavor = "current_thread")]
 async fn health_rejects_past_the_cap_log_fewer_lines_than_rejects() {
     const EXTRA: usize = 20;
-    rbitcoin_log::reset_repeated_info();
+    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::HealthAtMaxConnections);
     rbitcoin_log::capture_logs(true);
     let _ = rbitcoin_log::take_logs();
     let status = NodeStatus::new(Network::Regtest, false);

@@ -1645,6 +1645,108 @@ impl ReplyError {
     }
 }
 
+#[doc(hidden)]
+pub fn params_for_log(method: &str, params: &Value) -> String {
+    const CAP: usize = 4 * rbitcoin_log::PARAMS_MAX;
+    struct Head(Vec<u8>);
+    impl std::io::Write for Head {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let room = CAP - self.0.len();
+            let n = room.min(bytes.len());
+            self.0.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Head {
+        fn full(&self) -> bool {
+            self.0.len() >= CAP
+        }
+    }
+    fn write_str(head: &mut Head, s: &str, redact_hex64: bool) {
+        use std::io::Write;
+        if redact_hex64 && s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let _ = head.write_all(br#""<redacted>""#);
+        } else {
+            let _ = serde_json::to_writer(head, s);
+        }
+    }
+    fn write_json_head(
+        head: &mut Head,
+        value: &Value,
+        redact_hex64: bool,
+        redact_first_elem: bool,
+    ) {
+        use std::io::Write;
+        if head.full() {
+            return;
+        }
+        match value {
+            Value::String(s) => write_str(head, s, redact_hex64),
+            Value::Array(items) => {
+                let _ = head.write_all(b"[");
+                for (i, item) in items.iter().enumerate() {
+                    if head.full() {
+                        break;
+                    }
+                    if i > 0 {
+                        let _ = head.write_all(b",");
+                    }
+                    if redact_first_elem && i == 0 {
+                        let _ = head.write_all(br#""<redacted>""#);
+                    } else {
+                        write_json_head(head, item, redact_hex64, false);
+                    }
+                }
+                let _ = head.write_all(b"]");
+            }
+            Value::Object(map) => {
+                let _ = head.write_all(b"{");
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if head.full() {
+                        break;
+                    }
+                    if i > 0 {
+                        let _ = head.write_all(b",");
+                    }
+                    write_str(head, k, redact_hex64);
+                    let _ = head.write_all(b":");
+                    if redact_hex64 {
+                        let _ = head.write_all(br#""<redacted>""#);
+                    } else {
+                        write_json_head(head, v, redact_hex64, false);
+                    }
+                }
+                let _ = head.write_all(b"}");
+            }
+            other => {
+                let _ = serde_json::to_writer(head, other);
+            }
+        }
+    }
+    let mut head = Head(Vec::new());
+    let is_sp = method.contains("silentpayment");
+    write_json_head(&mut head, params, is_sp, is_sp);
+    String::from_utf8_lossy(&head.0)
+        .trim_end_matches(char::REPLACEMENT_CHARACTER)
+        .to_string()
+}
+
+fn log_sp_subscribe(peer: &SocketAddr, params_v: &Value, t0: Instant, err: Option<&str>) {
+    if rbitcoin_log::api_log_active() {
+        rbitcoin_log::api_call(
+            "electrum",
+            &peer.to_string(),
+            "blockchain.silentpayments.subscribe",
+            &params_for_log("blockchain.silentpayments.subscribe", params_v),
+            t0.elapsed().as_millis() as u64,
+            err,
+        );
+    }
+}
+
 /// Status bookkeeping, metering, the API log line, and the reply object.
 #[allow(clippy::too_many_arguments)] // call-site args stay unbundled
 fn finish_reply(
@@ -1665,7 +1767,6 @@ fn finish_reply(
     drop_unsubscribed_status(last_sent, &conn.sh_subs);
     let wall_ms = took.elapsed().as_millis() as u64;
     meter_dispatch_wall(took.elapsed().as_micros() as u64);
-    let params_s = serde_json::to_string(&params_v).unwrap_or_else(|_| "[]".into());
     match result {
         Ok(v) => {
             if method == "blockchain.scripthash.subscribe" {
@@ -1679,25 +1780,29 @@ fn finish_reply(
                     last_sent.remove(&sh);
                 }
             }
-            rbitcoin_log::api_call(
-                "electrum",
-                &ctx.peer.to_string(),
-                method,
-                &params_s,
-                wall_ms,
-                None,
-            );
+            if rbitcoin_log::api_log_active() {
+                rbitcoin_log::api_call(
+                    "electrum",
+                    &ctx.peer.to_string(),
+                    method,
+                    &params_for_log(method, &params_v),
+                    wall_ms,
+                    None,
+                );
+            }
             rpc_result(&id, &v, stamped.as_ref())
         }
         Err(e) => {
-            rbitcoin_log::api_call(
-                "electrum",
-                &ctx.peer.to_string(),
-                method,
-                &params_s,
-                wall_ms,
-                Some(&e.message),
-            );
+            if rbitcoin_log::api_log_active() {
+                rbitcoin_log::api_call(
+                    "electrum",
+                    &ctx.peer.to_string(),
+                    method,
+                    &params_for_log(method, &params_v),
+                    wall_ms,
+                    Some(&e.message),
+                );
+            }
             let code = if e.message == RAW_TX_NOT_FOUND {
                 2
             } else {
@@ -1727,10 +1832,12 @@ async fn serve_sp_subscribe<W>(
 where
     W: AsyncWrite + Unpin,
 {
+    let t0 = Instant::now();
     let max_subs = config.max_sp_subs;
     let mut sub = match parse_sp_sub(params_v, query, chain).await {
         Ok(s) => s,
         Err(e) => {
+            log_sp_subscribe(peer, params_v, t0, Some(&e));
             writer
                 .line(json!({"jsonrpc":"2.0","id": id, "error": {"code": 1, "message": e}}))
                 .await?;
@@ -1747,6 +1854,7 @@ where
     let held = conn.sp_subs.len() + conn.sp_scans.len() + conn.sp_waiting.len();
     if held_range.is_none() && held >= max_subs {
         let message = format!("subscription limit reached ({max_subs}) for this connection");
+        log_sp_subscribe(peer, params_v, t0, Some(&message));
         writer
             .line(json!({"jsonrpc":"2.0","id": id, "error": {"code": 1, "message": message}}))
             .await?;
@@ -1763,6 +1871,7 @@ where
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
     if let Err(message) = readable {
+        log_sp_subscribe(peer, params_v, t0, Some(&message));
         writer
             .line(json!({"jsonrpc":"2.0","id": id, "error": {"code": 1, "message": message}}))
             .await?;
@@ -1784,6 +1893,7 @@ where
                 Ok(slot) => slot,
                 Err(_) => {
                     let message = "silent payment scan limit reached, try again later";
+                    log_sp_subscribe(peer, params_v, t0, Some(message));
                     writer
                     .line(json!({"jsonrpc":"2.0","id": id, "error": {"code": 1, "message": message}}))
                     .await?;
@@ -1793,14 +1903,7 @@ where
         }),
     };
     let result = crate::silent_scan::subscribe_result(&sub);
-    rbitcoin_log::api_call(
-        "electrum",
-        &peer.to_string(),
-        "blockchain.silentpayments.subscribe",
-        &redact_sp_params(params_v),
-        0,
-        None,
-    );
+    log_sp_subscribe(peer, params_v, t0, None);
     writer.line(rpc_result(&id, &result, None)).await?;
     // A waiting address subscribed again keeps its turn.
     let turn = conn
@@ -2483,17 +2586,6 @@ async fn block_outpoint_touch(query: &Arc<Query>, height: u32) -> Option<Arc<Out
     .flatten()
 }
 
-#[doc(hidden)]
-pub fn redact_sp_params(params: &Value) -> String {
-    let mut v = params.clone();
-    if let Some(arr) = v.as_array_mut() {
-        if !arr.is_empty() {
-            arr[0] = json!("<redacted>");
-        }
-    }
-    serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())
-}
-
 /// Last height of the scan chunk of `chunk` heights that starts at `from`,
 /// at most `last`.
 #[doc(hidden)]
@@ -2895,14 +2987,16 @@ pub async fn tweaks_sub_err<W: AsyncWrite + Unpin>(
     wall_ms: u64,
     e: &str,
 ) -> Result<(), std::io::Error> {
-    rbitcoin_log::api_call(
-        "electrum",
-        &peer.to_string(),
-        "blockchain.tweaks.subscribe",
-        &serde_json::to_string(params_v).unwrap_or_else(|_| "[]".into()),
-        wall_ms,
-        Some(e),
-    );
+    if rbitcoin_log::api_log_active() {
+        rbitcoin_log::api_call(
+            "electrum",
+            &peer.to_string(),
+            "blockchain.tweaks.subscribe",
+            &params_for_log("blockchain.tweaks.subscribe", params_v),
+            wall_ms,
+            Some(e),
+        );
+    }
     writer
         .line(json!({"jsonrpc":"2.0","id": id, "error": {"code": 1, "message": e}}))
         .await
@@ -2910,14 +3004,16 @@ pub async fn tweaks_sub_err<W: AsyncWrite + Unpin>(
 
 #[doc(hidden)]
 pub fn tweaks_sub_ok_log(peer: &SocketAddr, params_v: &Value, wall_ms: u64) {
-    rbitcoin_log::api_call(
-        "electrum",
-        &peer.to_string(),
-        "blockchain.tweaks.subscribe",
-        &serde_json::to_string(params_v).unwrap_or_else(|_| "[]".into()),
-        wall_ms,
-        None,
-    );
+    if rbitcoin_log::api_log_active() {
+        rbitcoin_log::api_call(
+            "electrum",
+            &peer.to_string(),
+            "blockchain.tweaks.subscribe",
+            &params_for_log("blockchain.tweaks.subscribe", params_v),
+            wall_ms,
+            None,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3020,14 +3116,16 @@ where
         let batch = match batch {
             Ok(v) => v,
             Err(e) => {
-                rbitcoin_log::api_call(
-                    "electrum",
-                    &peer.to_string(),
-                    "blockchain.tweaks.subscribe",
-                    &format!("[{batch_start},batch]"),
-                    0,
-                    Some(&e),
-                );
+                if rbitcoin_log::api_log_active() {
+                    rbitcoin_log::api_call(
+                        "electrum",
+                        &peer.to_string(),
+                        "blockchain.tweaks.subscribe",
+                        &format!("[{batch_start},batch]"),
+                        0,
+                        Some(&e),
+                    );
+                }
                 break;
             }
         };

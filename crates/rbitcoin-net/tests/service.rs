@@ -1061,6 +1061,7 @@ async fn proxied_name_connect_gets_the_socks_bound() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn listener_cap_silent_inbound_releases_the_slot() {
     use tokio::io::AsyncWriteExt;
+    let _off_pool_g = crate::tx_relay::OFF_POOL_LOG.lock().await;
     let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("inbound-deadline");
     let node = P2PNode::start_with_agent(
         "127.0.0.1:0".parse().unwrap(),
@@ -1219,6 +1220,8 @@ async fn marked_onion_listener_ignores_the_ordinary_source_cap() {
     use rbitcoin_net::peer::V2PlainSession;
     use rbitcoin_net::peers::MAX_INCOMPLETE_INBOUND_PER_ADDR;
     use tokio::net::TcpStream;
+
+    let _off_pool_g = crate::tx_relay::OFF_POOL_LOG.lock().await;
 
     let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("onion-inbound-limit");
     let loopback = "127.0.0.1:0".parse().unwrap();
@@ -2652,4 +2655,55 @@ async fn ban_added_during_dial_blocks_session_publication() {
     );
     far_side.abort();
     gate.abort();
+}
+
+#[tokio::test]
+async fn repeated_inbound_rejects_are_rate_limited() {
+    use tokio::io::AsyncReadExt;
+
+    let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("inbound-log-burst");
+    let node = P2PNode::start(
+        "127.0.0.1:0".parse().unwrap(),
+        query,
+        ChainParams::regtest(),
+        Milestone::NONE,
+        rbitcoin_net::REDIAL_INTERVAL_TEST,
+    )
+    .await
+    .unwrap();
+    node.peers
+        .note_misbehavior_addr(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+
+    let _off_pool_g = crate::tx_relay::OFF_POOL_LOG.lock().await;
+    rbitcoin_net::reactor::off_pool(|| {
+        rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::P2pInboundReject);
+        rbitcoin_log::capture_logs(true);
+        let _ = rbitcoin_log::take_logs();
+    })
+    .await;
+
+    for _ in 0..6 {
+        let mut s = tokio::net::TcpStream::connect(node.local_addr)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let _ = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await;
+    }
+
+    let lines = rbitcoin_net::reactor::off_pool(|| {
+        let lines = rbitcoin_log::take_logs();
+        rbitcoin_log::capture_logs(false);
+        lines
+    })
+    .await;
+    node.shutdown().await;
+
+    let hits = lines
+        .iter()
+        .filter(|(_, l)| l.contains("p2p: reject discouraged inbound"))
+        .count();
+    assert!(
+        (1..6).contains(&hits),
+        "expected 1..6 throttled inbound reject lines, got {hits}: {lines:?}"
+    );
 }

@@ -27,10 +27,9 @@ pub mod progress;
 
 #[doc(hidden)]
 pub use api_log::PARAMS_MAX;
-pub use api_log::{api_call, close_api_log, init_api_log};
+pub use api_log::{api_call, api_log_active, close_api_log, init_api_log};
 pub use category::{category_enabled, category_map, log_enabled, update_categories, Category};
 
-use std::cell::RefCell;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -162,6 +161,11 @@ thread_local! {
     static CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CAPTURED: std::cell::RefCell<Vec<(Level, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-thread repeat-limit window used only while [`capture_logs`]`(true)`
+    /// is active so parallel tests in one binary cannot steal each other's
+    /// slot. Production (`CAPTURE == false`) always uses `REPEATED_INFO_AT`.
+    static CAPTURED_REPEATED_INFO_AT: std::cell::RefCell<[Option<Instant>; REPEATED_INFO_SLOTS]> =
+        const { std::cell::RefCell::new([None; REPEATED_INFO_SLOTS]) };
 }
 
 /// Record [`log_at`] lines on this thread until [`take_logs`]. Off in production.
@@ -177,17 +181,17 @@ pub fn take_logs() -> Vec<(Level, String)> {
     CAPTURED.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }
 
-/// Set the maximum log level (inclusive). Every debug category is on at
-/// DEBUG or TRACE and off below that.
+/// Set the maximum log level (inclusive). At DEBUG every category except `api`
+/// is on; at TRACE every category is on; below DEBUG all categories are off.
 pub fn init(level: Level) {
     MAX_LEVEL.store(level as u8, Ordering::Relaxed);
-    category::set_all(level >= Level::Debug);
+    category::init_for_level(Some(level));
 }
 
 /// Disable all logging, debug categories included.
 pub fn init_off() {
     MAX_LEVEL.store(0, Ordering::Relaxed);
-    category::set_all(false);
+    category::init_for_level(None);
 }
 
 /// Whether `level` would be emitted under the current max.
@@ -303,15 +307,21 @@ pub enum RepeatedInfo {
     /// The Esplora listener refused a socket at its connection cap or its
     /// source's share.
     EsploraAtMaxConnections = 7,
+    /// The P2P listener refused an inbound connection during admission (INFO).
+    P2pInboundReject = 8,
+    /// The P2P listener refused an inbound connection at capacity (WARN).
+    P2pInboundCapReject = 9,
+    /// An SV2 session received an undecodable or unknown frame.
+    Sv2BadFrame = 10,
+    /// An SV2 session rejected a `SubmitSolution` frame.
+    Sv2SolutionReject = 11,
 }
 
-const REPEATED_INFO_SLOTS: usize = RepeatedInfo::EsploraAtMaxConnections as usize + 1;
+const REPEATED_INFO_SLOTS: usize = RepeatedInfo::Sv2SolutionReject as usize + 1;
 const REPEATED_INFO_GAP_MS: u64 = 1_000;
 
-thread_local! {
-    static REPEATED_INFO_AT: RefCell<[Option<Instant>; REPEATED_INFO_SLOTS]> =
-        const { RefCell::new([None; REPEATED_INFO_SLOTS]) };
-}
+static REPEATED_INFO_AT: Mutex<[Option<Instant>; REPEATED_INFO_SLOTS]> =
+    Mutex::new([None; REPEATED_INFO_SLOTS]);
 
 /// True when `now` is still inside the one-second repeat gap after `prev`.
 #[doc(hidden)]
@@ -319,13 +329,34 @@ pub fn repeated_info_in_gap(prev: Instant, now: Instant) -> bool {
     now.saturating_duration_since(prev) < Duration::from_millis(REPEATED_INFO_GAP_MS)
 }
 
-/// Forget this thread's last emit time. Tests start a burst from an empty window.
-#[doc(hidden)]
-pub fn reset_repeated_info() {
-    REPEATED_INFO_AT.with(|slot| *slot.borrow_mut() = [None; REPEATED_INFO_SLOTS]);
+fn claim_repeated_slot(
+    slots: &mut [Option<Instant>; REPEATED_INFO_SLOTS],
+    which: RepeatedInfo,
+    now: Instant,
+) -> bool {
+    let prev = slots[which as usize];
+    if prev.is_some_and(|t| repeated_info_in_gap(t, now)) {
+        return false;
+    }
+    slots[which as usize] = Some(now);
+    true
 }
 
-/// [`log_at`] at info, at most once per second for `which` on this thread.
+/// Forget the last emit time for every slot. Tests start a burst from an empty window.
+#[doc(hidden)]
+pub fn reset_repeated_info() {
+    *REPEATED_INFO_AT.lock().unwrap_or_else(|e| e.into_inner()) = [None; REPEATED_INFO_SLOTS];
+    CAPTURED_REPEATED_INFO_AT.with(|slots| *slots.borrow_mut() = [None; REPEATED_INFO_SLOTS]);
+}
+
+/// Forget the last emit time for one slot so parallel tests do not clear each other's window.
+#[doc(hidden)]
+pub fn reset_repeated_info_slot(which: RepeatedInfo) {
+    REPEATED_INFO_AT.lock().unwrap_or_else(|e| e.into_inner())[which as usize] = None;
+    CAPTURED_REPEATED_INFO_AT.with(|slots| slots.borrow_mut()[which as usize] = None);
+}
+
+/// [`log_at`] at info, at most once per second for `which` across the process.
 ///
 /// A repeat inside the gap is dropped before capture and before stderr.
 /// The slot is the event class, so a new header hash does not open a new line.
@@ -339,17 +370,21 @@ pub fn warn_repeated(which: RepeatedInfo, args: fmt::Arguments<'_>) {
     log_repeated(Level::Warn, which, args);
 }
 
+/// While [`capture_logs`]`(true)` is active on the calling thread, track the
+/// gap per thread so parallel tests stay isolated; otherwise share the
+/// process-wide `REPEATED_INFO_AT` mutex.
 fn log_repeated(level: Level, which: RepeatedInfo, args: fmt::Arguments<'_>) {
+    if !level_wanted(level) {
+        return;
+    }
     let now = Instant::now();
-    let emit = REPEATED_INFO_AT.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let prev = slot[which as usize];
-        if prev.is_some_and(|t| repeated_info_in_gap(t, now)) {
-            return false;
-        }
-        slot[which as usize] = Some(now);
-        true
-    });
+    let emit = if CAPTURE.with(|c| c.get()) {
+        CAPTURED_REPEATED_INFO_AT
+            .with(|slots| claim_repeated_slot(&mut slots.borrow_mut(), which, now))
+    } else {
+        let mut slots = REPEATED_INFO_AT.lock().unwrap_or_else(|e| e.into_inner());
+        claim_repeated_slot(&mut slots, which, now)
+    };
     if emit {
         log_at(level, args);
     }
@@ -365,13 +400,17 @@ struct EscapedMessage<'a>(&'a str);
 impl fmt::Display for EscapedMessage<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut start = 0;
-        for (i, byte) in self.0.bytes().enumerate() {
-            if !byte.is_ascii_control() {
+        for (i, ch) in self.0.char_indices() {
+            if !ch.is_control() {
                 continue;
             }
             f.write_str(&self.0[start..i])?;
-            write!(f, "\\x{byte:02x}")?;
-            start = i + 1;
+            if ch.is_ascii() {
+                write!(f, "\\x{:02x}", ch as u8)?;
+            } else {
+                write!(f, "\\u{{{:04x}}}", ch as u32)?;
+            }
+            start = i + ch.len_utf8();
         }
         f.write_str(&self.0[start..])
     }
@@ -394,6 +433,12 @@ pub fn log_cat(level: Level, cat: Category, args: fmt::Arguments<'_>) {
     if log_enabled(level, cat) {
         write_line(level, Style::Plain, format_args!("{name}: {args}"));
     }
+}
+
+/// Whether a [`log_at`] line at `level` is written or captured.
+#[doc(hidden)]
+pub fn level_wanted(level: Level) -> bool {
+    CAPTURE.with(|c| c.get()) || enabled(level)
 }
 
 /// Whether a [`log_cat`] line at `level` in `cat` is written or captured.
@@ -425,59 +470,68 @@ fn write_line(level: Level, style: Style, args: fmt::Arguments<'_>) {
 
 #[macro_export]
 macro_rules! error {
-    ($($arg:tt)*) => {
-        $crate::log_at($crate::Level::Error, format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => {{
+        let _ = $crate::level_wanted($crate::Level::Error)
+            .then(|| $crate::log_at($crate::Level::Error, format_args!($($arg)*)));
+    }};
 }
 
 #[macro_export]
 macro_rules! warn {
-    ($($arg:tt)*) => {
-        $crate::log_at($crate::Level::Warn, format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => {{
+        let _ = $crate::level_wanted($crate::Level::Warn)
+            .then(|| $crate::log_at($crate::Level::Warn, format_args!($($arg)*)));
+    }};
 }
 
 #[macro_export]
 macro_rules! info {
-    ($($arg:tt)*) => {
-        $crate::log_at($crate::Level::Info, format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => {{
+        let _ = $crate::level_wanted($crate::Level::Info)
+            .then(|| $crate::log_at($crate::Level::Info, format_args!($($arg)*)));
+    }};
 }
 
 /// Log an info-level line with bold emphasis (TTY only; plain when redirected).
 #[macro_export]
 macro_rules! info_bold {
-    ($($arg:tt)*) => {
-        $crate::log_at_style(
-            $crate::Level::Info,
-            $crate::Style::Bold,
-            format_args!($($arg)*),
-        )
-    };
+    ($($arg:tt)*) => {{
+        let _ = $crate::level_wanted($crate::Level::Info).then(|| {
+            $crate::log_at_style(
+                $crate::Level::Info,
+                $crate::Style::Bold,
+                format_args!($($arg)*),
+            )
+        });
+    }};
 }
 
 /// `debug!(Mempool, "removed …")` writes `mempool: removed …`. The first
 /// argument names a [`Category`] variant; its name becomes the prefix.
 #[macro_export]
 macro_rules! debug {
-    ($cat:ident, $($arg:tt)*) => {
-        $crate::log_cat(
-            $crate::Level::Debug,
-            $crate::Category::$cat,
-            format_args!($($arg)*),
-        )
-    };
+    ($cat:ident, $($arg:tt)*) => {{
+        let _ = $crate::cat_wanted($crate::Level::Debug, $crate::Category::$cat).then(|| {
+            $crate::log_cat(
+                $crate::Level::Debug,
+                $crate::Category::$cat,
+                format_args!($($arg)*),
+            )
+        });
+    }};
 }
 
 /// `trace!(Api, "rpc …")` writes `api: rpc …`. Needs the category on and
-/// the level at TRACE.
+/// the level at TRACE, except `Api`, which follows its category flag directly.
 #[macro_export]
 macro_rules! trace {
-    ($cat:ident, $($arg:tt)*) => {
-        $crate::log_cat(
-            $crate::Level::Trace,
-            $crate::Category::$cat,
-            format_args!($($arg)*),
-        )
-    };
+    ($cat:ident, $($arg:tt)*) => {{
+        let _ = $crate::cat_wanted($crate::Level::Trace, $crate::Category::$cat).then(|| {
+            $crate::log_cat(
+                $crate::Level::Trace,
+                $crate::Category::$cat,
+                format_args!($($arg)*),
+            )
+        });
+    }};
 }

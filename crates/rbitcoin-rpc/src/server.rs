@@ -7,6 +7,7 @@ use crate::auth::{
 #[cfg(unix)]
 #[doc(hidden)]
 pub use crate::http::bind_unix_mode;
+use crate::http::ApiPeerLabel;
 #[doc(hidden)]
 pub use crate::http::ReplyBytes;
 #[doc(hidden)]
@@ -65,7 +66,7 @@ pub async fn serve_rpc<L>(
     shutdown_tx: tokio::sync::watch::Sender<()>,
 ) where
     L: axum::serve::Listener,
-    L::Addr: std::fmt::Debug,
+    L::Addr: std::fmt::Debug + crate::http::ApiPeerLabel,
 {
     let mut stop_rx = shutdown_tx.subscribe();
     loop {
@@ -91,6 +92,7 @@ pub async fn serve_rpc<L>(
                     RPC_WRITE_TIMEOUT,
                     RPC_MIN_DRAIN_RATE,
                     shutdown_tx.subscribe(),
+                    Some(crate::http::ApiPeer(addr.api_peer_label())),
                 );
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -114,6 +116,7 @@ pub fn serve_rpc_connection<S>(
     write_timeout: std::time::Duration,
     min_drain_rate: u64,
     shutdown: tokio::sync::watch::Receiver<()>,
+    peer: Option<crate::http::ApiPeer>,
 ) -> impl std::future::Future<Output = ()> + Send
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -125,6 +128,7 @@ where
         write_timeout,
         min_drain_rate,
         Some(shutdown),
+        peer,
     )
 }
 
@@ -868,16 +872,17 @@ pub async fn satisfy_http_wait(
     if let Some(batch) = parsed.as_array() {
         let mut flags = Vec::with_capacity(batch.len());
         for item in batch {
-            flags.push(satisfy_one_http_wait(ctx, item).await.satisfied());
+            flags.push(satisfy_one_http_wait(ctx, item, "-").await.satisfied());
         }
         return flags;
     }
-    vec![satisfy_one_http_wait(ctx, parsed).await.satisfied()]
+    vec![satisfy_one_http_wait(ctx, parsed, "-").await.satisfied()]
 }
 
 async fn satisfy_one_http_wait(
     ctx: &Arc<crate::methods::RpcContext>,
     parsed: &serde_json::Value,
+    peer: &str,
 ) -> HttpWaitPrep {
     use crate::methods::chain::{parse_waitfor, WaitFor, WaitForMethod};
     use crate::methods::tip_hash_height;
@@ -893,7 +898,7 @@ async fn satisfy_one_http_wait(
     };
     let Some(wait_method) = WaitForMethod::from_name(method) else {
         if method == "getblocktemplate" {
-            return satisfy_gbt_longpoll(ctx, parsed, params).await;
+            return satisfy_gbt_longpoll(ctx, parsed, params, peer).await;
         }
         return HttpWaitPrep::Skip;
     };
@@ -963,6 +968,7 @@ async fn satisfy_gbt_longpoll(
     ctx: &Arc<crate::methods::RpcContext>,
     parsed: &serde_json::Value,
     params: crate::methods::RpcParams,
+    peer: &str,
 ) -> HttpWaitPrep {
     use crate::methods::mine::{gbt_request, GbtRequest};
     let method = "getblocktemplate";
@@ -991,15 +997,17 @@ async fn satisfy_gbt_longpoll(
                 _ => return HttpWaitPrep::Skip,
             };
             rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");
-            let params_s = params_for_log(parsed);
-            rbitcoin_log::api_call(
-                "rpc",
-                "-",
-                method,
-                &params_s,
-                t0.elapsed().as_millis() as u64,
-                err.get("message").and_then(|m| m.as_str()),
-            );
+            if rbitcoin_log::api_log_active() {
+                let params_s = params_for_log(parsed);
+                rbitcoin_log::api_call(
+                    "rpc",
+                    peer,
+                    method,
+                    &params_s,
+                    t0.elapsed().as_millis() as u64,
+                    err.get("message").and_then(|m| m.as_str()),
+                );
+            }
             return HttpWaitPrep::Reply(error_reply(&env, err));
         }
     };
@@ -1181,6 +1189,11 @@ impl HttpBody for TrackedBody {
 }
 
 pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
+    let peer = req
+        .extensions()
+        .get::<crate::http::ApiPeer>()
+        .map(|p| Arc::clone(&p.0))
+        .unwrap_or_else(|| Arc::from("-"));
     let body = match read_http_body(req).await {
         Ok(body) => body,
         Err(response) => return response,
@@ -1209,7 +1222,7 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
         let budget = ctx.query.api_read_budget();
         #[cfg(all(debug_assertions, feature = "testutil"))]
         let waiters = store_budget_waiters(&ctx);
-        let rpc = exec_http_rpc_async(&state, parsed, scan_cancel);
+        let rpc = exec_http_rpc_async(&state, parsed, scan_cancel, &peer);
         #[cfg(all(debug_assertions, feature = "testutil"))]
         let rpc = rbitcoin_net::with_store_budget_waiters(waiters, rpc);
         let out = rbitcoin_net::with_store_budget(budget, ApiSurface::Rpc, rpc).await;
@@ -1255,7 +1268,7 @@ pub async fn rpc_post(State(state): State<AppState>, req: Request) -> Response {
         // keeps running. Keep its permits with the blocking work, the store
         // permit up to the encode, which reads no store.
         let _permit = permit;
-        let out = exec_http_rpc(&ctx, parsed, &[]);
+        let out = exec_http_rpc(&ctx, parsed, &[], &peer);
         drop(store_permit);
         match out {
             HttpRpcOut::Json(status, body) => json_rpc_response(status, &body),
@@ -1650,6 +1663,7 @@ async fn prepare_ordered_call(
     state: &AppState,
     req: &serde_json::Value,
     hold: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    peer: &str,
 ) -> Result<HttpWaitPrep, QueueFull> {
     // Refuse a full queue before any tip poll or store-budget wait.
     if hold.is_none() {
@@ -1667,7 +1681,7 @@ async fn prepare_ordered_call(
         return Ok(HttpWaitPrep::Skip);
     }
     drop(hold.take());
-    let prep = satisfy_one_http_wait(&state.ctx, req).await;
+    let prep = satisfy_one_http_wait(&state.ctx, req, peer).await;
     // Preserve the observed result and the order of later calls in this POST.
     *hold = Some(reacquire_work(state).await?);
     Ok(prep)
@@ -1677,12 +1691,13 @@ async fn exec_http_rpc_async(
     state: &AppState,
     parsed: serde_json::Value,
     scan_cancel: Option<Arc<AtomicBool>>,
+    peer: &Arc<str>,
 ) -> Result<HttpRpcOut, ()> {
     if let Some(arr) = parsed.as_array() {
-        return exec_http_batch_async(state, arr, scan_cancel).await;
+        return exec_http_batch_async(state, arr, scan_cancel, peer).await;
     }
     if parsed.is_object() {
-        return exec_http_object_async(state, parsed, scan_cancel).await;
+        return exec_http_object_async(state, parsed, scan_cancel, peer).await;
     }
     Ok(HttpRpcOut::Json(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1698,11 +1713,12 @@ async fn exec_http_batch_async(
     state: &AppState,
     arr: &[serde_json::Value],
     scan_cancel: Option<Arc<AtomicBool>>,
+    peer: &Arc<str>,
 ) -> Result<HttpRpcOut, ()> {
     let mut hold = None;
     let mut out = Vec::new();
     for (i, req) in arr.iter().enumerate() {
-        let prep = match prepare_ordered_call(state, req, &mut hold).await {
+        let prep = match prepare_ordered_call(state, req, &mut hold, peer).await {
             Ok(prep) => prep,
             Err(QueueFull::ReceivedTip) => {
                 out.extend(work_queue_exceeded_reply(req));
@@ -1729,7 +1745,7 @@ async fn exec_http_batch_async(
         } else {
             None
         };
-        match exec_one_async(state, req, prep, &mut hold, one_cancel).await {
+        match exec_one_async(state, req, prep, &mut hold, one_cancel, peer).await {
             OneOut::Reply(body) => out.push(body),
             OneOut::Notification => {}
             OneOut::BadVersion { error } => {
@@ -1754,13 +1770,14 @@ async fn exec_http_object_async(
     state: &AppState,
     parsed: serde_json::Value,
     scan_cancel: Option<Arc<AtomicBool>>,
+    peer: &Arc<str>,
 ) -> Result<HttpRpcOut, ()> {
     let mut hold = None;
-    let prep = prepare_ordered_call(state, &parsed, &mut hold)
+    let prep = prepare_ordered_call(state, &parsed, &mut hold, peer)
         .await
         .map_err(|_| ())?;
     Ok(
-        match exec_one_async(state, &parsed, prep, &mut hold, scan_cancel).await {
+        match exec_one_async(state, &parsed, prep, &mut hold, scan_cancel, peer).await {
             OneOut::Reply(body) => {
                 let ver = parse_jsonrpc_ver(&parsed).unwrap_or(JsonRpcVer::V1);
                 let status = if ver == JsonRpcVer::V2 {
@@ -1788,6 +1805,7 @@ async fn exec_blocking_method(
     prep: HttpWaitPrep,
     hold: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     scan_cancel: Option<Arc<AtomicBool>>,
+    peer: &Arc<str>,
 ) -> OneOut {
     let id = req.get("id").cloned();
     let req = req.clone();
@@ -1829,6 +1847,7 @@ async fn exec_blocking_method(
         }
     };
     let work = hold.take();
+    let peer = Arc::clone(peer);
     match tokio::task::spawn_blocking(move || {
         let _g = BlockingRegion::enter();
         // The ordered batch path drops this request future independently of
@@ -1842,7 +1861,7 @@ async fn exec_blocking_method(
             crate::methods::set_http_wait_snap(snap);
         }
         crate::methods::set_scan_cancel(scan_cancel);
-        let out = exec_one(&ctx, &req);
+        let out = exec_one(&ctx, &req, &peer);
         crate::methods::set_scan_cancel(None);
         crate::methods::set_http_wait_satisfied(false);
         crate::methods::set_http_wait_snap(None);
@@ -1977,10 +1996,11 @@ async fn exec_one_async(
     prep: HttpWaitPrep,
     hold: &mut Option<tokio::sync::OwnedSemaphorePermit>,
     scan_cancel: Option<Arc<AtomicBool>>,
+    peer: &Arc<str>,
 ) -> OneOut {
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     if !crate::methods::request_task_method(method) {
-        return exec_blocking_method(state, req, method, prep, hold, scan_cancel).await;
+        return exec_blocking_method(state, req, method, prep, hold, scan_cancel, peer).await;
     }
     let env = match parse_envelope(req) {
         Ok(env) => env,
@@ -1990,7 +2010,7 @@ async fn exec_one_async(
         Ok(p) => p,
         Err(err) => return invalid_request_reply(&env, err),
     };
-    let params_s = params_for_log(req);
+    let params_s = rbitcoin_log::api_log_active().then(|| params_for_log(req));
     let t0 = Instant::now();
     // A task of its own, as Core runs a call to its end: the work goes on when
     // the client is gone, so its work slot does too.
@@ -2008,20 +2028,24 @@ async fn exec_one_async(
         }
         Err(e) => Err(serde_json::json!({ "code": -1, "message": format!("rpc join: {e}") })),
     };
-    let wall_ms = t0.elapsed().as_millis() as u64;
-    let err_s = match &dispatched {
-        Err(e) => e
-            .get("message")
-            .and_then(|m| m.as_str())
-            .map(str::to_string),
-        Ok(_) => None,
-    };
-    rbitcoin_log::api_call("rpc", "-", method, &params_s, wall_ms, err_s.as_deref());
+    if let Some(params_s) = params_s {
+        let wall_ms = t0.elapsed().as_millis() as u64;
+        let err_s = dispatched
+            .as_ref()
+            .err()
+            .and_then(|e| e.get("message").and_then(|m| m.as_str()));
+        rbitcoin_log::api_call("rpc", peer, method, &params_s, wall_ms, err_s);
+    }
     dispatch_reply(&env, dispatched)
 }
 
 #[doc(hidden)]
-pub fn exec_http_rpc(ctx: &RpcContext, parsed: serde_json::Value, waited: &[bool]) -> HttpRpcOut {
+pub fn exec_http_rpc(
+    ctx: &RpcContext,
+    parsed: serde_json::Value,
+    waited: &[bool],
+    peer: &str,
+) -> HttpRpcOut {
     if let Some(arr) = parsed.as_array() {
         let mut out = Vec::new();
         for (i, req) in arr.iter().enumerate() {
@@ -2029,7 +2053,7 @@ pub fn exec_http_rpc(ctx: &RpcContext, parsed: serde_json::Value, waited: &[bool
             if slot {
                 crate::methods::set_http_wait_satisfied(true);
             }
-            let one = exec_one(ctx, req);
+            let one = exec_one(ctx, req, peer);
             if slot {
                 crate::methods::set_http_wait_satisfied(false);
             }
@@ -2055,7 +2079,7 @@ pub fn exec_http_rpc(ctx: &RpcContext, parsed: serde_json::Value, waited: &[bool
         if slot {
             crate::methods::set_http_wait_satisfied(true);
         }
-        let one = exec_one(ctx, &parsed);
+        let one = exec_one(ctx, &parsed, peer);
         if slot {
             crate::methods::set_http_wait_satisfied(false);
         }
@@ -2096,7 +2120,7 @@ pub enum OneOut {
 }
 
 #[doc(hidden)]
-pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value) -> OneOut {
+pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value, peer: &str) -> OneOut {
     // A non-object batch element: Core's `JSONRPCRequest::parse` throws
     // before it reads an id or version, so the reply is v1 with `id: null`.
     if !req.is_object() {
@@ -2126,18 +2150,17 @@ pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value) -> OneOut {
     if method == "getblocktemplate" && !crate::methods::http_wait_satisfied() {
         rbitcoin_log::info!("ThreadRPCServer method=getblocktemplate");
     }
-    let params_s = params_for_log(req);
+    let params_s = rbitcoin_log::api_log_active().then(|| params_for_log(req));
     let t0 = Instant::now();
     let dispatched = handle_request_dispatch(ctx, method, params);
-    let wall_ms = t0.elapsed().as_millis() as u64;
-    let err_s = match &dispatched {
-        Err(e) => e
-            .get("message")
-            .and_then(|m| m.as_str())
-            .map(|s| s.to_string()),
-        Ok(_) => None,
-    };
-    rbitcoin_log::api_call("rpc", "-", method, &params_s, wall_ms, err_s.as_deref());
+    if let Some(params_s) = params_s {
+        let wall_ms = t0.elapsed().as_millis() as u64;
+        let err_s = dispatched
+            .as_ref()
+            .err()
+            .and_then(|e| e.get("message").and_then(|m| m.as_str()));
+        rbitcoin_log::api_call("rpc", peer, method, &params_s, wall_ms, err_s);
+    }
     dispatch_reply(&env, dispatched)
 }
 

@@ -3547,7 +3547,7 @@ fn finish_spend_delta_adoption(
 pub fn drop_leftover_tx_height(path: &Path) {
     let leftover_h = path.join("tx_height.body");
     if leftover_h.exists() {
-        eprintln!(
+        rbitcoin_log::info!(
             "store: dropping leftover tx_height.body (schema 16 uses a RAM fence from header_txs)"
         );
         let _ = std::fs::remove_file(&leftover_h);
