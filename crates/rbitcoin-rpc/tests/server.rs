@@ -5564,13 +5564,15 @@ async fn rpc_api_log_records_peers_and_hides_wallet_params() {
         unix.read_to_end(&mut resp).await.unwrap();
     }
 
-    // Calls meant for a wallet, then one this node serves and one it refuses.
+    // Calls meant for a wallet, one that runs on the request task, then one
+    // this node serves and one it refuses.
     let batch = serde_json::json!([
         { "id": 1, "method": "walletpassphrase", "params": ["made-up phrase", 60] },
         { "id": 2, "method": "signrawtransactionwithkey", "params": ["00", ["made-up phrase"]] },
         { "id": 3, "method": "importprivkey", "params": { "privkey": "made-up phrase" } },
-        { "id": 4, "method": "getblockhash", "params": [0] },
-        { "id": 5, "method": "getblockhash", "params": [4242] },
+        { "id": 4, "method": "generate", "params": { "maxtries": 7 } },
+        { "id": 5, "method": "getblockhash", "params": [0] },
+        { "id": 6, "method": "getblockhash", "params": [4242] },
     ])
     .to_string();
     let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -5611,9 +5613,10 @@ async fn rpc_api_log_records_peers_and_hides_wallet_params() {
         ("walletpassphrase", "<redacted>"),
         ("signrawtransactionwithkey", "<redacted>"),
         ("importprivkey", "<redacted>"),
+        ("generate", "<redacted>"),
         ("getblockhash", "[0]"),
         ("getblockhash", "[4242]"),
     ]
     .map(|(method, params)| (method.to_string(), params.to_string()));
-    assert_eq!(calls, want, "wallet calls lose their params");
+    assert_eq!(calls, want, "only served calls keep their params");
 }
