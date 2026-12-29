@@ -1117,6 +1117,34 @@ fn stale_child_body_clears_before_confirm() {
     );
 }
 
+/// A parent with no stored body cannot prove the next archive. That child
+/// is cleared before confirm plans the pair.
+#[test]
+fn missing_parent_body_clears_the_following_child() {
+    let (_dir, q) = temp_query("missing-parent-body");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash0 = h0.hash;
+    let fk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let (h1, _) = coinbase_block(1, fk0, Some(hash0));
+    let hash1 = h1.hash;
+    let fk1 = q.commit_class_a_only(&h1, &[]).unwrap();
+    let (h2, t2) = coinbase_block(2, fk1, Some(hash1));
+    let fk2 = q.commit_class_a_only(&h2, &[t2]).unwrap();
+    assert!(
+        q.store().header_txs.get_range(fk1).unwrap().is_none(),
+        "the parent has no archived body"
+    );
+    let (child_first, _) = q.store().header_txs.get_range(fk2).unwrap().unwrap();
+    let (parent0, n0) = q.store().header_txs.get_range(fk0).unwrap().unwrap();
+    assert!(
+        child_first.0 > parent0.0 + u64::from(n0) - 1,
+        "the child sits above the grandparent, so only the missing parent makes it stale"
+    );
+    assert!(q.clear_stale_archived_bodies(&[fk1, fk2]).unwrap());
+    assert!(!q.store().header_txs.has_body(fk2).unwrap());
+    assert!(q.store().header_txs.has_body(fk0).unwrap());
+}
+
 /// A head with no include mark and no SEAL proves nothing. Recovery must
 /// not walk the chain from height 0. Tip entry deletes that head and
 /// materializes from Class A. A mark written with the head still names the

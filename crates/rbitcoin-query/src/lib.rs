@@ -4990,8 +4990,11 @@ impl Query {
             if let Some((first, n)) = range {
                 if n > 0 && !first.is_null() {
                     prev_last = Some(first.0 + u64::from(n) - 1);
+                    continue;
                 }
             }
+            // No stored body. A later archive cannot be proven above this block.
+            prev_last = Some(u64::MAX);
         }
         Ok(false)
     }
