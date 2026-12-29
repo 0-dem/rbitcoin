@@ -438,8 +438,8 @@ Milestone: skip script/sig checks at/below HEIGHT.\n\
   Explicit HEIGHT is height-only. Use 0 for full scripts.\n\
 Check-blocks: --check-blocks N revalidates the last N confirmed heights on open (default 6; 0 = all).\n\
 Mempool: --mempool-size-mb (default 300 → 300e6 WU; N × 1_000_000 weight, not MiB).\n\
-Peer mempool sync: --peer-mempool-sync (default off) sends BIP35 `mempool` once to each --connect or\n\
-  --trust-peer peer that relays transactions, after tx relay turns on, and again after a relay pause.\n\
+Peer mempool sync: --peer-mempool-sync (default off) sends BIP35 `mempool` to each --connect or\n\
+  --trust-peer peer that relays transactions, after tx relay turns on and after a relay pause, and repeats it five times at doubling distances from 1 minute on, each once the reply before is worked off.\n\
   Addrman, addnode-only, block-relay-only, feeler and inbound peers are never asked. The peer must grant whitelist=mempool@<this node> (rbitcoin: --net-permission mempool@<this node>), or it disconnects. With only noban it stays connected and does not answer.\n\
   --peer-mempool-max-mb N is the peer's -maxmempool (default 300); it bounds the reply entries kept per session.\n\
 Peers: --max-outbound (default 16 live download), --max-inbound (default 200; half for tx-relaying peers).\n\
