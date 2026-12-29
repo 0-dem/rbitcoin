@@ -4973,6 +4973,11 @@ impl Query {
     pub fn clear_stale_archived_bodies(&self, header_fks: &[Fk]) -> Result<bool, QueryError> {
         let mut prev_last: Option<u64> = None;
         for (i, &hfk) in header_fks.iter().enumerate() {
+            // A load batch can name one header twice. The second copy is the
+            // same block, not a child, and its own tail would look stale.
+            if header_fks[..i].contains(&hfk) {
+                continue;
+            }
             let rec = self.store.headers.get(hfk)?;
             if i == 0 && !rec.prev_fk.is_null() {
                 // The parent is outside this batch. No stored range cannot

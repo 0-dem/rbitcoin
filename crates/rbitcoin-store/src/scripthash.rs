@@ -4582,8 +4582,13 @@ impl ScriptHashTable {
         // The new head is durable. Readers of the old pages keep them until
         // that epoch is empty; the freelist link would tear the first bytes.
         self.enqueue_retired(body_id, false, &old_slabs);
+        // The new page may name the pack the old page named. Retiring that
+        // slab would free bytes a reader of either page still follows.
         if let Some(pack) = old_pack {
-            self.retired_utxo.lock().unwrap().push(pack);
+            let kept = ckpt.is_some_and(|stamp| Self::stamp_names_slab(stamp.pack8, &pack));
+            if !kept {
+                self.retired_utxo.lock().unwrap().push(pack);
+            }
         }
         Ok(())
     }
@@ -4617,6 +4622,13 @@ impl ScriptHashTable {
             body: std::ptr::from_ref(body) as usize,
             epoch: None,
         }))
+    }
+
+    fn stamp_names_slab(pack8: u64, pack: &RetiredUtxoSlab) -> bool {
+        match unpack8(pack8) {
+            Ok(ShHeadValue::Slab { class, off, .. }) => class == pack.class && off == pack.off,
+            _ => false,
+        }
     }
 
     fn enqueue_retired(&self, body: usize, side_file: bool, slabs: &[(u8, u64)]) {
@@ -4990,8 +5002,8 @@ impl ScriptHashTable {
     ///
     /// `page_off == 0` means the last page. A non-`NONE` checkpoint whose
     /// `ckpt_fk` is 0, or whose stored page does not contain `ckpt_fk`, walks
-    /// from the first page and sets `stale_page`. `None` when no page contains
-    /// a non-zero `ckpt_fk`.
+    /// from the first page and sets `stale_page`. `None` when that walk cannot
+    /// read a page, including a zero `ckpt_fk` whose first page does not decode.
     #[doc(hidden)]
     pub fn utxo_tail_fks(
         &self,
@@ -5007,8 +5019,9 @@ impl ScriptHashTable {
         let first = sh_page_first_off(last).unwrap_or(0);
         let chain_start = if first == 0 { last_page } else { first };
         if ckpt_fk == 0 {
-            let fks =
-                collect_tail_from(body, chain_start, last_page, 0, false)?.unwrap_or_default();
+            let Some(fks) = collect_tail_from(body, chain_start, last_page, 0, false)? else {
+                return Ok(None);
+            };
             let expected = if chain_start == last_page {
                 0
             } else {

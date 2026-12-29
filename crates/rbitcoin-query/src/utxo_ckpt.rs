@@ -234,10 +234,10 @@ impl Query {
     }
 
     fn reseed_utxo_key(&self, key: &[u8; 32]) -> Result<(), QueryError> {
+        let gen = self.disconnect_gen.load(Ordering::Acquire);
         let Some(pin) = self.utxo_worker_pin() else {
             return Ok(());
         };
-        let gen = self.disconnect_gen.load(Ordering::Acquire);
         let before = self
             .header_at_height(Height(pin))?
             .map(|(_, header)| header.hash);
@@ -246,10 +246,19 @@ impl Query {
             if this.sh_degraded() || this.disconnect_gen.load(Ordering::Acquire) != gen {
                 return Ok(false);
             }
+            if before.is_none() {
+                return Ok(false);
+            }
             let after = this
                 .header_at_height(Height(pin))?
                 .map(|(_, header)| header.hash);
             if before != after {
+                return Ok(false);
+            }
+            let Some(through) = this.sh_indexed_through_height() else {
+                return Ok(false);
+            };
+            if through < pin {
                 return Ok(false);
             }
             this.store

@@ -33,8 +33,8 @@ use rbitcoin_store::scripthash_materialize::{
 };
 
 use rbitcoin_store::scripthash_pages::{
-    sh_page_entries, sh_page_extent_creates, sh_page_history_stats, sh_page_next,
-    sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_pack_history_last_fks,
+    sh_page_entries, sh_page_extent_creates, sh_page_first_off, sh_page_history_stats,
+    sh_page_next, sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_pack_history_last_fks,
     sh_page_set_extent, sh_page_set_extent_creates, sh_page_set_history, ShHistoryStats,
     ShStatDelta, SH_HISTORY_APPEND_NEEDS_DELTA, SH_HISTORY_REPACK_NEEDS_DELTA,
     SH_HISTORY_UNLINK_CREATES, SH_HISTORY_UNLINK_DELTA_MISMATCH, SH_HISTORY_UNLINK_NOT_SUFFIX,
@@ -5527,6 +5527,50 @@ fn stale_page_on_a_later_page_serves_the_tail() {
     assert!(tail.stale_page);
     assert!(tail.fks.iter().all(|fk| fk.0 > late));
     assert!(!tail.fks.is_empty());
+}
+
+/// `ckpt_fk == 0` walks from the first page. A page that does not decode is
+/// not an empty tail: the caller walks history and surfaces the failed read.
+#[test]
+fn torn_first_page_with_zero_ckpt_fk_is_not_an_empty_tail() {
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x49]);
+    let n = SH_PAGE_HISTORY_STREAM_MAX as u64 + 8;
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: n as u32,
+        funded_txo_sum: n as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    t.replace_utxo_checkpoint(&sh, &[1], 0, 1, 1).unwrap();
+    let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("history stays an extent");
+    };
+    let home = t.key_home(&sh).unwrap();
+    let body = t.body_for(&sh, home);
+    let mut last = [0u8; SH_PAGE_SIZE];
+    body.read_at(last_page, &mut last).unwrap();
+    let first = sh_page_first_off(&last).unwrap();
+    assert_ne!(first, 0, "the torn page is not the last page");
+    let intact = t
+        .utxo_tail_fks(&sh, 0, first)
+        .unwrap()
+        .expect("a readable first page still has a tail");
+    assert!(!intact.fks.is_empty());
+    let mut torn_page = [0u8; SH_PAGE_SIZE];
+    body.read_at(first, &mut torn_page).unwrap();
+    torn_page[SH_PAGE_OFF_VER] = 0x7f;
+    body.write_at(first, &torn_page).unwrap();
+    let torn = t.utxo_tail_fks(&sh, 0, first).unwrap();
+    assert!(
+        torn.is_none(),
+        "a first page that does not decode is not an empty tail"
+    );
 }
 
 /// A full unlink of a history list that spilled past one page retires every
