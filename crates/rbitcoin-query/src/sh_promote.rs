@@ -601,6 +601,8 @@ impl Query {
         } else {
             None
         };
+        // The new head may already name this pack. Retiring it would let a
+        // reader follow that head into a slab the freelist can hand out.
         if let Err(e) = self.store.scripthash.install_history_around(
             &key,
             &fks,
@@ -612,9 +614,7 @@ impl Query {
                 publish()
             },
         ) {
-            self.abandon_promoted(&key, slot.as_ref())?;
-            drop(_appender);
-            self.finish_utxo_slab_retirement()?;
+            self.mark_sh_degraded(&format!("scripthash history install: {e}"));
             return Err(e);
         }
         if !*published {

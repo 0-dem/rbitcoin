@@ -198,6 +198,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static FAIL_NEXT_UTXO_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_NEXT_UTXO_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_HISTORY_INSTALL_CLEAR: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(debug_assertions)]
@@ -244,6 +246,30 @@ pub fn fail_next_utxo_publish() {
 #[cfg(debug_assertions)]
 fn take_fail_utxo_publish() -> bool {
     FAIL_NEXT_UTXO_PUBLISH.with(|c| c.replace(false))
+}
+
+/// The next history install fails once, after the new head is visible and
+/// before its dirty generation is cleared.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_history_install_clear() {
+    FAIL_NEXT_HISTORY_INSTALL_CLEAR.with(|c| c.set(true));
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_history_install_clear() -> bool {
+    FAIL_NEXT_HISTORY_INSTALL_CLEAR.with(|c| c.replace(false))
+}
+
+fn history_install_clear_fault() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        take_fail_history_install_clear()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -4520,6 +4546,10 @@ impl ScriptHashTable {
         let gen = self.commit_staged_batch_around(&scope, &batch, false, around_head)?;
         self.history_live.store(true, Ordering::Release);
         drop(scope);
+        if history_install_clear_fault() {
+            let _ = self.hold_dirty();
+            return Err(StoreError::Corrupt("injected history install clear"));
+        }
         self.clear_published(gen)?;
         // The new head is durable. Readers of the old pages keep them until
         // that epoch is empty; the freelist link would tear the first bytes.

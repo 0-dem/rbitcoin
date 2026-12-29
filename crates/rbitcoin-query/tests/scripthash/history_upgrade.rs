@@ -1656,6 +1656,40 @@ fn promotion_pack_stamps_in_band_on_the_flip() {
     assert_eq!(got, live);
 }
 
+/// A history install that fails after the new head is visible must not free
+/// the pack that head names. The index is degraded, and the next reserve
+/// gets a different slab.
+#[test]
+fn failed_history_install_does_not_free_the_named_pack() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-install-clear");
+    let _keep = dir;
+    let (sh, _payers, _live) = connect_pinned_megakey(&q, 200);
+    rbitcoin_store::scripthash::fail_next_history_install_clear();
+    let err = q.index_sh_spends().unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Corrupt(_)),
+        "the armed install clear fails: {err}"
+    );
+    assert!(
+        q.sh_degraded(),
+        "a failed install after the head is visible marks the index degraded"
+    );
+    assert!(q.sh_degraded_marker_present());
+    let packed = q.store.scripthash.read_utxo_checkpoint(&sh).unwrap();
+    assert!(packed.ckpt_len > 1, "the live header names a pack");
+    let fks: Vec<u64> = packed.fks.iter().map(|fk| fk.0).collect();
+    let again = q
+        .store
+        .scripthash
+        .reserve_utxo_pack(&sh, &fks)
+        .unwrap()
+        .expect("a second pack of the same length");
+    assert_ne!(
+        again.off, packed.off,
+        "the live header still names this slab"
+    );
+}
+
 /// `U` above `--utxo-track-max` still promotes, and the page stays `NONE`.
 #[test]
 fn promotion_pack_stays_none_above_the_track_ceiling() {
