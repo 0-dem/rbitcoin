@@ -218,8 +218,21 @@ impl PeerChain {
         height: u32,
         headers: &[Header],
     ) {
-        self.probed = true;
         let hashes: Vec<BlockHash> = headers.iter().map(|h| h.block_hash()).collect();
+        self.note_hashed_headers(path, confirmed, tip, height, headers, &hashes);
+    }
+
+    /// [`Self::note_headers`] with `hashes[i]` the hash of `headers[i]`.
+    pub(crate) fn note_hashed_headers(
+        &mut self,
+        path: &impl HeightOccupants,
+        confirmed: impl Fn(u32) -> Option<BlockHash>,
+        tip: u32,
+        height: u32,
+        headers: &[Header],
+        hashes: &[BlockHash],
+    ) {
+        self.probed = true;
         let mut split_moved = false;
         let ours = |ht: u32| {
             path.occupant(ht)
@@ -235,7 +248,7 @@ impl PeerChain {
                 self.split = None;
             }
         }
-        for (ht, hash) in (height..).zip(&hashes) {
+        for (ht, hash) in (height..).zip(hashes) {
             let on_path = path.occupant(ht);
             let Some(our) = ours(ht) else {
                 continue;
