@@ -753,7 +753,7 @@ pub fn prove_history_suffix_keeps_an_earlier_spend() {
     let spend_fk = q
         .store
         .get_fk_by_txid_tip(&spend_txid)
-        .unwrap()
+        .expect("spend fk")
         .expect("spend confirmed");
     let pin_h = q
         .history_anchor(&AtomicBool::new(false))
