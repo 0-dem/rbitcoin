@@ -256,8 +256,9 @@ async fn long_socket_path_fallback_and_bind_error() {
     }
 }
 
-/// A start replaces the socket file a stopped server left. An ordinary file
-/// and the socket of a running server stop it and stay as they are.
+/// A start replaces the socket file a stopped server left. An ordinary file,
+/// the socket of a running server, and a start that is under way at the same
+/// path stop it and stay as they are.
 #[cfg(unix)]
 #[tokio::test]
 async fn unix_bind_replaces_only_a_stale_socket() {
@@ -299,7 +300,24 @@ async fn unix_bind_replaces_only_a_stale_socket() {
 
     running.shutdown().await;
     assert!(sock.exists(), "the stopped server leaves its socket file");
+
+    // Another start has seen the stale file and not bound yet.
+    let lock_path = dir.path().join("s.sock.lock");
+    let lock = std::fs::File::create(&lock_path).unwrap();
+    lock.lock().unwrap();
+    let inode = std::fs::metadata(&sock).unwrap().ino();
+    let err = start().await.err().expect("another start holds the path");
+    assert!(err.contains("another process"), "{err}");
+    assert_eq!(std::fs::metadata(&sock).unwrap().ino(), inode);
+    lock.unlock().unwrap();
     start().await.unwrap().shutdown().await;
+
+    std::fs::remove_file(&lock_path).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, &lock_path).unwrap();
+    let err = start().await.err().expect("a symlinked lock is refused");
+    assert!(err.contains("s.sock.lock"), "{err}");
+    assert!(!elsewhere.exists(), "the open created the link's target");
 }
 
 /// Smoke-tests TCP RPC (`getblockcount`, `help`, `getmempoolinfo`,

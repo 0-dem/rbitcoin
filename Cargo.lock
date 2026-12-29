@@ -1086,6 +1086,7 @@ dependencies = [
  "http-body",
  "hyper",
  "hyper-util",
+ "libc",
  "rbitcoin-consensus",
  "rbitcoin-log",
  "rbitcoin-net",
