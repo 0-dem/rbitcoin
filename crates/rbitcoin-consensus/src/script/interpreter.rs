@@ -267,10 +267,10 @@ impl LegacyBudget {
 }
 
 /// Legacy sighashes one eval context keeps for [`sighash_for_script`]. A miss
-/// only costs a charge again, so the bound limits memory and not accuracy.
+/// only hashes and charges again, so the bound limits memory and not accuracy.
 const LEGACY_HASH_MEMO_SLOTS: usize = 8;
 
-/// One legacy sighash an unconfirmed eval context already paid for.
+/// One legacy sighash an eval context already computed.
 struct LegacyHashMemo {
     ty_raw: u32,
     script_code: Vec<u8>,
@@ -474,8 +474,7 @@ pub struct EvalContext<'a> {
     /// The transaction's remaining legacy-sighash budget. Set by
     /// [`Self::apply_job_flags`] so every input of one job shares it.
     shared_legacy_budget: Option<&'a LegacyBudget>,
-    /// Legacy hashes already paid for under the unconfirmed cap, newest last.
-    /// Always empty on the consensus path.
+    /// Legacy hashes this script already computed, newest last.
     legacy_hash_memo: RefCell<Vec<LegacyHashMemo>>,
     /// Structure/lookup midstates (WitnessV0 BIP143).
     pub pre: Cow<'a, crate::TxScriptPrecompute>,
@@ -1915,18 +1914,18 @@ pub fn sighash_for_script(
         PreTapscript::Base => {
             // Raw hashtype 0 is not SIGHASH_ALL=1. The caller already dropped
             // a bare OP_CODESEPARATOR.
+            // The same (hash type, scriptCode) of this input hashes to the
+            // same digest: nothing more to hash and nothing more to pay.
+            let seen = ctx
+                .legacy_hash_memo
+                .borrow()
+                .iter()
+                .find(|m| m.ty_raw == ty_raw && m.script_code == script_bytes)
+                .map(|m| m.hash);
+            if let Some(hash) = seen {
+                return Ok(hash);
+            }
             if ctx.const_scriptcode {
-                // The same (hash type, scriptCode) of this input hashes to the
-                // same digest: nothing more to hash and nothing more to pay.
-                let seen = ctx
-                    .legacy_hash_memo
-                    .borrow()
-                    .iter()
-                    .find(|m| m.ty_raw == ty_raw && m.script_code == script_bytes)
-                    .map(|m| m.hash);
-                if let Some(hash) = seen {
-                    return Ok(hash);
-                }
                 ctx.shared_legacy_budget
                     .unwrap_or(&ctx.own_legacy_budget)
                     .charge(ctx.tx, ctx.input_index.get(), ty_raw, script_bytes.len())?;
@@ -1936,17 +1935,15 @@ pub fn sighash_for_script(
             let hash =
                 crypto::legacy_signature_hash(cache, ctx.input_index.get(), script_code, ty_raw)
                     .ok_or_else(|| ConsensusError::Script("legacy sighash".into()))?;
-            if ctx.const_scriptcode {
-                let mut memo = ctx.legacy_hash_memo.borrow_mut();
-                if memo.len() >= LEGACY_HASH_MEMO_SLOTS {
-                    memo.remove(0);
-                }
-                memo.push(LegacyHashMemo {
-                    ty_raw,
-                    script_code: script_bytes.to_vec(),
-                    hash,
-                });
+            let mut memo = ctx.legacy_hash_memo.borrow_mut();
+            if memo.len() >= LEGACY_HASH_MEMO_SLOTS {
+                memo.remove(0);
             }
+            memo.push(LegacyHashMemo {
+                ty_raw,
+                script_code: script_bytes.to_vec(),
+                hash,
+            });
             Ok(hash)
         }
         PreTapscript::WitnessV0 => crypto::bip143_p2wsh_signature_hash(
