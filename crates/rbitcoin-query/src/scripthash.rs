@@ -54,6 +54,14 @@ struct SeekWalk<'a> {
     cache: &'a mut [Option<Vec<Fk>>],
 }
 
+/// What a limited-page attempt decided. `Sort` means fk order is not chain
+/// order, including a queued block that is not a higher suffix.
+enum LimitedHistory {
+    Page(FilteredHistory<ScriptHashHistoryItem>),
+    Sort,
+    Scan,
+}
+
 /// A limited page with no height window and no cursor reads only its edge.
 fn history_filter_is_edge(filter: &HistoryFilter) -> bool {
     filter.limit.is_some()
@@ -3209,49 +3217,65 @@ impl Query {
         })
     }
 
-    /// A limited page with no height window. `None` when the list is not a
-    /// contiguous extent, so the caller reads the whole chain.
+    /// A limited page with no height window. [`LimitedHistory::Scan`] when the
+    /// list is not a contiguous extent, so the caller reads the whole chain.
+    /// [`LimitedHistory::Sort`] when fk order is not chain order.
     fn seek_limited_history(
         &self,
         scripthash: &[u8; 32],
         filter: &HistoryFilter,
         view: &ChainView,
-    ) -> Result<Option<FilteredHistory<ScriptHashHistoryItem>>, QueryError> {
-        let Some(limit) = filter.limit else {
-            return Ok(None);
-        };
-        if limit == 0 && filter.after_txid.is_none() {
-            return Ok(Some(FilteredHistory {
-                rows: Vec::new(),
-                cursor_missing: false,
-            }));
+    ) -> Result<LimitedHistory, QueryError> {
+        if let Some(0) = filter.limit {
+            if filter.after_txid.is_none() {
+                return Ok(LimitedHistory::Page(FilteredHistory {
+                    rows: Vec::new(),
+                    cursor_missing: false,
+                }));
+            }
+        }
+        let (sort, span, gap) = self.read_stable_sh_publish(|q| {
+            let span = q.sh_read_latching(|| q.store.scripthash.open_extent_span(scripthash))?;
+            let (gap, _) = q.history_gap(scripthash, view.height.0)?;
+            // The span open already read the last page. A second stats read
+            // would blow the two-page budget of a limited seek.
+            let unordered = match &span {
+                Some(span) => span.unordered,
+                None => q.sh_read_latching(|| {
+                    Ok(q.store
+                        .scripthash
+                        .history_stats(scripthash)?
+                        .is_some_and(|stats| stats.unordered))
+                })?,
+            };
+            let sort = unordered || q.gap_breaks_chain_order(span.as_ref(), &gap)?;
+            Ok((sort, span, gap))
+        })?;
+        if sort {
+            return Ok(LimitedHistory::Sort);
         }
         if filter.from_height != 0 || filter.to_height.is_some() {
-            return Ok(None);
+            return Ok(LimitedHistory::Scan);
         }
-        let opened = self.read_stable_sh_publish(|q| {
-            let Some(span) =
-                q.sh_read_latching(|| q.store.scripthash.open_extent_span(scripthash))?
-            else {
-                return Ok(None);
-            };
-            let (gap, _) = q.history_gap(scripthash, view.height.0)?;
-            Ok(Some((span, gap)))
-        })?;
-        let Some((span, gap)) = opened else {
-            return Ok(None);
+        let Some(limit) = filter.limit else {
+            return Ok(LimitedHistory::Scan);
+        };
+        let Some(span) = span else {
+            return Ok(LimitedHistory::Scan);
         };
         if span.n_pages == 0 {
-            return Ok(None);
+            return Ok(LimitedHistory::Scan);
         }
         let cursor = if filter.after_txid.is_some() {
             let Some(scan) = self.newest_page_scan(filter, view)? else {
-                return Ok(Some(FilteredHistory {
+                return Ok(LimitedHistory::Page(FilteredHistory {
                     rows: Vec::new(),
                     cursor_missing: true,
                 }));
             };
-            scan.after
+            // Height stays with the fk. A cursor from another script is not
+            // a position in this list's fk order.
+            scan.after.map(|fk| (scan.high, fk))
         } else {
             None
         };
@@ -3263,10 +3287,10 @@ impl Query {
             cache: &mut cache,
         };
         let durable_max = span.newest_fk().map(|fk| fk.0).unwrap_or(0);
-        // Pending rows at or below the tail are not a suffix. The full list
-        // merges them. A pure higher suffix still seeks.
+        // Pending rows at or below the tail are not a suffix. The caller
+        // sorts by height. A pure higher suffix still seeks.
         if gap.iter().any(|fk| fk.0 <= durable_max) {
-            return Ok(None);
+            return Ok(LimitedHistory::Sort);
         }
         let pending = gap;
         let walked = if pending.is_empty() {
@@ -3277,26 +3301,73 @@ impl Query {
         // The extent was replaced between the span open and a page read.
         // The full list reads the head again. This is not a bad index.
         let (mut fks, cursor_missing) = match walked {
-            Err(StoreError::Stale(_)) => return Ok(None),
+            // The extent moved under the read. Sorting the list we read next
+            // is right whether or not that rewrite cleared fk order.
+            Err(StoreError::Stale(_)) => return Ok(LimitedHistory::Sort),
             other => other?,
         };
         if filter.order == HistoryOrder::NewestFirst {
             fks.reverse();
         }
-        Ok(Some(FilteredHistory {
+        Ok(LimitedHistory::Page(FilteredHistory {
             rows: self.history_items_of(&fks)?,
             cursor_missing,
         }))
+    }
+
+    /// Queued rows are not a chain-order suffix of the durable tail.
+    /// `gap` is in fk order. A higher fk can still be an older block.
+    fn gap_breaks_chain_order(
+        &self,
+        span: Option<&rbitcoin_store::scripthash::ShExtentSpan>,
+        gap: &[Fk],
+    ) -> Result<bool, QueryError> {
+        if gap.is_empty() {
+            return Ok(false);
+        }
+        let Some(span) = span else {
+            return Ok(true);
+        };
+        let Some(tail) = span.newest_fk() else {
+            return Ok(true);
+        };
+        if gap.iter().any(|fk| fk.0 <= tail.0) {
+            return Ok(true);
+        }
+        let mut probe = Vec::with_capacity(gap.len() + 1);
+        probe.extend_from_slice(gap);
+        probe.push(tail);
+        let heights = self.store.tx_height_get_batch(&probe)?;
+        if heights.len() != probe.len() {
+            return Ok(true);
+        }
+        let Some(tail_h) = heights.last().copied().flatten() else {
+            return Ok(true);
+        };
+        let mut prev: Option<u32> = None;
+        for height in &heights[..gap.len()] {
+            let Some(height) = height else {
+                return Ok(true);
+            };
+            if *height <= tail_h {
+                return Ok(true);
+            }
+            if prev.is_some_and(|earlier| *height < earlier) {
+                return Ok(true);
+            }
+            prev = Some(*height);
+        }
+        Ok(false)
     }
 
     fn seek_span_fks(
         &self,
         walk: &mut SeekWalk<'_>,
         filter: &HistoryFilter,
-        cursor: Option<Fk>,
+        cursor: Option<(u32, Fk)>,
         limit: usize,
     ) -> Result<(Vec<Fk>, bool), QueryError> {
-        let Some(cursor) = cursor else {
+        let Some((cursor_h, cursor)) = cursor else {
             let last = walk.span.n_pages - 1;
             let fks = match filter.order {
                 HistoryOrder::NewestFirst => self.seek_backward(walk, last, None, limit)?,
@@ -3305,17 +3376,22 @@ impl Query {
             return Ok((fks, false));
         };
         let (page, exact) = self.seek_cursor_page(walk, cursor)?;
-        if !exact && !filter.after_absent_keeps_older {
+        if exact {
+            let fks = match filter.order {
+                HistoryOrder::NewestFirst => {
+                    self.seek_backward(walk, page, Some(cursor.0), limit)?
+                }
+                HistoryOrder::HeightAsc => {
+                    self.seek_forward(walk, page, Some(cursor.0), None, limit)?
+                }
+            };
+            return Ok((fks, false));
+        }
+        if !filter.after_absent_keeps_older {
             return Ok((Vec::new(), true));
         }
-        let fks = match filter.order {
-            HistoryOrder::NewestFirst => self.seek_backward(walk, page, Some(cursor.0), limit)?,
-            HistoryOrder::HeightAsc if exact => {
-                self.seek_forward(walk, page, Some(cursor.0), None, limit)?
-            }
-            HistoryOrder::HeightAsc => self.seek_forward(walk, 0, None, Some(cursor.0), limit)?,
-        };
-        Ok((fks, !exact))
+        let fks = self.seek_rows_older_than(walk, filter.order, cursor_h, cursor, limit)?;
+        Ok((fks, true))
     }
 
     /// The page that holds `cursor`, or the page just before a cursor that
@@ -3378,11 +3454,11 @@ impl Query {
         &self,
         walk: &mut SeekWalk<'_>,
         filter: &HistoryFilter,
-        cursor: Option<Fk>,
+        cursor: Option<(u32, Fk)>,
         limit: usize,
         pending: &[Fk],
     ) -> Result<(Vec<Fk>, bool), QueryError> {
-        let Some(cursor) = cursor else {
+        let Some((cursor_h, cursor)) = cursor else {
             let fks = match filter.order {
                 HistoryOrder::NewestFirst => self.newest_with_pending(walk, limit, pending)?,
                 HistoryOrder::HeightAsc => self.oldest_with_pending(walk, limit, pending)?,
@@ -3392,9 +3468,6 @@ impl Query {
         let durable_max = walk.span.newest_fk().map(|fk| fk.0).unwrap_or(0);
         if cursor.0 > durable_max {
             let on_pending = pending.binary_search_by_key(&cursor.0, |fk| fk.0).is_ok();
-            if !on_pending && !filter.after_absent_keeps_older {
-                return Ok((Vec::new(), true));
-            }
             if on_pending && filter.order == HistoryOrder::HeightAsc {
                 let fks = pending
                     .iter()
@@ -3404,21 +3477,33 @@ impl Query {
                     .collect();
                 return Ok((fks, false));
             }
-            let older: Vec<Fk> = pending
-                .iter()
-                .copied()
-                .filter(|fk| fk.0 < cursor.0)
-                .collect();
-            let fks = match filter.order {
-                HistoryOrder::NewestFirst => self.newest_with_pending(walk, limit, &older)?,
-                HistoryOrder::HeightAsc => self.oldest_with_pending(walk, limit, &older)?,
+            if on_pending {
+                let older: Vec<Fk> = pending
+                    .iter()
+                    .copied()
+                    .filter(|fk| fk.0 < cursor.0)
+                    .collect();
+                let fks = match filter.order {
+                    HistoryOrder::NewestFirst => self.newest_with_pending(walk, limit, &older)?,
+                    HistoryOrder::HeightAsc => self.oldest_with_pending(walk, limit, &older)?,
+                };
+                return Ok((fks, false));
+            }
+            if !filter.after_absent_keeps_older {
+                return Ok((Vec::new(), true));
+            }
+            let older = self.rows_older_than(pending, cursor_h, cursor)?;
+            let fks = if older.is_empty() {
+                self.seek_rows_older_than(walk, filter.order, cursor_h, cursor, limit)?
+            } else {
+                match filter.order {
+                    HistoryOrder::NewestFirst => self.newest_with_pending(walk, limit, &older)?,
+                    HistoryOrder::HeightAsc => self.oldest_with_pending(walk, limit, &older)?,
+                }
             };
-            return Ok((fks, !on_pending));
+            return Ok((fks, true));
         }
         let (page, exact) = self.seek_cursor_page(walk, cursor)?;
-        if !exact && !filter.after_absent_keeps_older {
-            return Ok((Vec::new(), true));
-        }
         if exact && filter.order == HistoryOrder::HeightAsc {
             let mut fks = self.seek_forward(walk, page, Some(cursor.0), None, limit)?;
             if fks.len() < limit {
@@ -3427,11 +3512,177 @@ impl Query {
             }
             return Ok((fks, false));
         }
-        let fks = match filter.order {
-            HistoryOrder::NewestFirst => self.seek_backward(walk, page, Some(cursor.0), limit)?,
-            HistoryOrder::HeightAsc => self.seek_forward(walk, 0, None, Some(cursor.0), limit)?,
+        if exact {
+            let fks = self.seek_backward(walk, page, Some(cursor.0), limit)?;
+            return Ok((fks, false));
+        }
+        if !filter.after_absent_keeps_older {
+            return Ok((Vec::new(), true));
+        }
+        let fks = self.seek_rows_older_than(walk, filter.order, cursor_h, cursor, limit)?;
+        Ok((fks, true))
+    }
+
+    /// Rows of an ordered list that are strictly before `(cursor_h, cursor)`
+    /// in chain order. The cursor is another transaction: its fk is not a cut
+    /// in this list.
+    fn seek_rows_older_than(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        order: HistoryOrder,
+        cursor_h: u32,
+        cursor: Fk,
+        limit: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        match order {
+            HistoryOrder::HeightAsc => {
+                let fks = self.span_page(walk, 0)?;
+                let Some(first) = fks.first() else {
+                    return Ok(Vec::new());
+                };
+                if !self.fk_is_older(*first, cursor_h, cursor)? {
+                    return Ok(Vec::new());
+                }
+                self.seek_forward_older(walk, cursor_h, cursor, limit)
+            }
+            HistoryOrder::NewestFirst => {
+                let Some(page) = self.last_page_with_older_row(walk, cursor_h, cursor)? else {
+                    return Ok(Vec::new());
+                };
+                self.seek_backward_older(walk, page, cursor_h, cursor, limit)
+            }
+        }
+    }
+
+    fn fk_is_older(&self, fk: Fk, cursor_h: u32, cursor: Fk) -> Result<bool, QueryError> {
+        let heights = self.store.tx_height_get_batch(&[fk])?;
+        let Some(Some(height)) = heights.first().copied() else {
+            return Ok(false);
         };
-        Ok((fks, !exact))
+        Ok(height < cursor_h || (height == cursor_h && fk.0 < cursor.0))
+    }
+
+    fn rows_older_than(
+        &self,
+        fks: &[Fk],
+        cursor_h: u32,
+        cursor: Fk,
+    ) -> Result<Vec<Fk>, QueryError> {
+        if fks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let heights = self.store.tx_height_get_batch(fks)?;
+        if heights.len() != fks.len() {
+            return Err(StoreError::Corrupt(
+                "invariant: SH history height batch length",
+            ));
+        }
+        let mut older = Vec::new();
+        for (fk, height) in fks.iter().zip(heights) {
+            let Some(height) = height else {
+                continue;
+            };
+            if height < cursor_h || (height == cursor_h && fk.0 < cursor.0) {
+                older.push(*fk);
+            }
+        }
+        Ok(older)
+    }
+
+    /// Rightmost page whose first row is strictly older than the cursor.
+    /// Chain order makes that the page where the older prefix ends.
+    fn last_page_with_older_row(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        cursor_h: u32,
+        cursor: Fk,
+    ) -> Result<Option<u32>, QueryError> {
+        let mut lo = 0u32;
+        let mut hi = walk.span.n_pages - 1;
+        let mut found = None;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let fks = self.span_page(walk, mid)?;
+            let Some(first) = fks.first() else {
+                return Err(StoreError::Corrupt("scripthash extent page empty"));
+            };
+            if self.fk_is_older(*first, cursor_h, cursor)? {
+                found = Some(mid);
+                if mid == hi {
+                    break;
+                }
+                lo = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Ok(found)
+    }
+
+    fn seek_forward_older(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        cursor_h: u32,
+        cursor: Fk,
+        limit: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        let mut acc = Vec::new();
+        let mut index = 0u32;
+        while index < walk.span.n_pages {
+            let fks = self.span_page(walk, index)?;
+            let older = self.rows_older_than(&fks, cursor_h, cursor)?;
+            for fk in &older {
+                if !self.confirmed_strong_in(*fk, walk.view)? {
+                    continue;
+                }
+                acc.push(*fk);
+                if acc.len() == limit {
+                    return Ok(acc);
+                }
+            }
+            if older.len() != fks.len() {
+                break;
+            }
+            index += 1;
+        }
+        Ok(acc)
+    }
+
+    fn seek_backward_older(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        page: u32,
+        cursor_h: u32,
+        cursor: Fk,
+        limit: usize,
+    ) -> Result<Vec<Fk>, QueryError> {
+        let mut acc = Vec::new();
+        let mut index = page;
+        loop {
+            let fks = self.span_page(walk, index)?;
+            let older = self.rows_older_than(&fks, cursor_h, cursor)?;
+            for fk in older.iter().rev() {
+                if !self.confirmed_strong_in(*fk, walk.view)? {
+                    continue;
+                }
+                acc.push(*fk);
+                if acc.len() == limit {
+                    acc.reverse();
+                    return Ok(acc);
+                }
+            }
+            if index == 0 {
+                break;
+            }
+            index -= 1;
+        }
+        acc.reverse();
+        Ok(acc)
     }
 
     /// Newest `limit` rows: the pending suffix first, then the durable tail.
@@ -3549,32 +3800,26 @@ impl Query {
         filter: &HistoryFilter,
         view: &ChainView,
     ) -> Result<FilteredHistory<ScriptHashHistoryItem>, QueryError> {
-        // A lower fk merged into the list is not chain order. Seek would
-        // return the wrong page. Sort this key by height instead.
-        let unordered = self.sh_read_latching(|| {
-            Ok(self
-                .store
-                .scripthash
-                .history_stats(scripthash)?
-                .is_some_and(|stats| stats.unordered))
-        })?;
-        if unordered {
-            let mut owned = filter.clone();
-            if owned.after_at.is_none() && owned.after_txid.is_some() {
-                let Some(scan) = self.newest_page_scan(&owned, view)? else {
-                    return Ok(FilteredHistory {
-                        rows: Vec::new(),
-                        cursor_missing: true,
-                    });
-                };
-                owned.after_at = scan.after.map(|fk| (i64::from(scan.high), fk));
+        // A lower fk, on disk or still queued, is not chain order. Seek
+        // would return the wrong page. Sort that key by height instead.
+        match self.seek_limited_history(scripthash, filter, view)? {
+            LimitedHistory::Page(page) => return Ok(page),
+            LimitedHistory::Sort => {
+                let mut owned = filter.clone();
+                if owned.after_at.is_none() && owned.after_txid.is_some() {
+                    let Some(scan) = self.newest_page_scan(&owned, view)? else {
+                        return Ok(FilteredHistory {
+                            rows: Vec::new(),
+                            cursor_missing: true,
+                        });
+                    };
+                    owned.after_at = scan.after.map(|fk| (i64::from(scan.high), fk));
+                }
+                let fks = self.history_fks_through(scripthash, view)?;
+                let strong = self.history_strong_prefix(&fks, view, None)?;
+                return self.chain_order_page(strong, &owned);
             }
-            let fks = self.history_fks_through(scripthash, view)?;
-            let strong = self.history_strong_prefix(&fks, view, None)?;
-            return self.chain_order_page(strong, &owned);
-        }
-        if let Some(page) = self.seek_limited_history(scripthash, filter, view)? {
-            return Ok(page);
+            LimitedHistory::Scan => {}
         }
         let mut owned = filter.clone();
         if owned.after_at.is_none() && owned.after_txid.is_some() {
@@ -3635,6 +3880,27 @@ impl Query {
         Ok(strong)
     }
 
+    /// `(height, fk)` ascending. A missing height is a broken row, not height 0.
+    fn fks_in_chain_order(&self, fks: Vec<Fk>) -> Result<Vec<(u32, Fk)>, QueryError> {
+        let heights = self.store.tx_height_get_batch(&fks)?;
+        if heights.len() != fks.len() {
+            return Err(StoreError::Corrupt(
+                "invariant: SH history height batch length",
+            ));
+        }
+        let mut keyed = Vec::with_capacity(fks.len());
+        for (fk, height) in fks.into_iter().zip(heights) {
+            let Some(height) = height else {
+                return Err(StoreError::Corrupt(
+                    "invariant: SH history row missing height",
+                ));
+            };
+            keyed.push((height, fk));
+        }
+        keyed.sort_by_key(|(height, fk)| (*height, fk.0));
+        Ok(keyed)
+    }
+
     /// Page a list whose fk order is not chain order. `fks` are the confirmed
     /// rows. Height, then fk, is the block position.
     fn chain_order_page(
@@ -3642,18 +3908,7 @@ impl Query {
         fks: Vec<Fk>,
         filter: &HistoryFilter,
     ) -> Result<FilteredHistory<ScriptHashHistoryItem>, QueryError> {
-        let heights = self.store.tx_height_get_batch(&fks)?;
-        if heights.len() != fks.len() {
-            return Err(StoreError::Corrupt(
-                "invariant: SH history height batch length",
-            ));
-        }
-        let mut keyed: Vec<(u32, Fk)> = fks
-            .iter()
-            .zip(heights)
-            .map(|(fk, height)| (height.unwrap_or(0), *fk))
-            .collect();
-        keyed.sort_by_key(|(height, fk)| (*height, fk.0));
+        let mut keyed = self.fks_in_chain_order(fks)?;
         let from = filter.from_height;
         keyed.retain(|(height, _)| {
             if *height < from {
@@ -3817,7 +4072,7 @@ impl Query {
     }
 
     /// `after_txid` is not in this list. A merged page may keep older rows.
-    /// Fk order is chain order, so an older row has the smaller fk.
+    /// Older is chain order, `(height, fk)`, not the cursor fk by itself.
     fn history_cursor_absent(
         &self,
         ordered: &[Fk],
@@ -3826,11 +4081,11 @@ impl Query {
         if !filter.after_absent_keeps_older {
             return Ok((Vec::new(), true));
         }
-        let Some((_, fk)) = filter.after_at else {
+        let Some((high, cursor)) = filter.after_at else {
             return Ok((ordered.to_vec(), true));
         };
-        let kept = ordered.iter().copied().filter(|row| row.0 < fk.0).collect();
-        Ok((kept, true))
+        let cut = u32::try_from(high).unwrap_or(0);
+        Ok((self.rows_older_than(ordered, cut, cursor)?, true))
     }
 
     fn history_items_of(&self, fks: &[Fk]) -> Result<Vec<ScriptHashHistoryItem>, QueryError> {
@@ -4093,7 +4348,12 @@ impl ShHistoryWalk {
         let _admit = q.heavy_turn(q.history_admit_count(&self.scripthash)?)?;
         if !self.loaded {
             let fks = q.history_fks_through(&self.scripthash, &self.view)?;
-            self.history_fks = q.history_strong_prefix(&fks, &self.view, None)?;
+            let strong = q.history_strong_prefix(&fks, &self.view, None)?;
+            self.history_fks = q
+                .fks_in_chain_order(strong)?
+                .into_iter()
+                .map(|(_, fk)| fk)
+                .collect();
             self.loaded = true;
         }
         if self.next >= self.history_fks.len() {

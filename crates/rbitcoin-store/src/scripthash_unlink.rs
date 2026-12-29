@@ -296,6 +296,11 @@ impl ScriptHashTable {
         let before = live.len();
         live.retain(|fk| !remove.contains(&fk.0));
         let removed = (before - live.len()) as u64;
+        // A queued block was never installed. Removing nothing is not a
+        // torn list. A partial hit still is.
+        if removed == 0 {
+            return Ok(());
+        }
         if removed != remove.len() as u64 {
             return Err(StoreError::Corrupt(SH_HISTORY_UNLINK_DELTA_MISMATCH));
         }
@@ -327,7 +332,20 @@ impl ScriptHashTable {
                 "scripthash history create count exceeds the row list",
             ));
         }
+        // The rows leave before the tip shrink. Keep `scripthash.dirty` until
+        // a full flush, the same as a suffix unlink. Clearing it here would
+        // let a crash serve a chain that still contains the block.
+        self.owe_history_rewrite()?;
         self.install_history(key, &live, creates, &stats)
+    }
+
+    /// The marker stays through the later tip shrink. `install_history` must
+    /// not clear it: that publish is not the whole disconnect.
+    fn owe_history_rewrite(&self) -> Result<(), StoreError> {
+        let scope = self.dirty.lock_read();
+        self.dirty.mark(&scope, &self.store_dir)?;
+        self.dirty.owe_flush();
+        Ok(())
     }
 
     fn extent_is_history(&self, body: &TableFile, last_page: u64) -> Result<bool, StoreError> {

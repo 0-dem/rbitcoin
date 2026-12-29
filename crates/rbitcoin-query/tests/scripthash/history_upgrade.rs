@@ -833,6 +833,44 @@ fn history_upgrade_merges_a_lower_fk_than_the_tail() {
         .all(|fk| fk.0 > early_fk.0));
     q.confirm_block(Height(2), &header2.hash)
         .expect("early block confirms");
+    {
+        let view = q.pin_sh_chain_view().unwrap().expect("queued tip");
+        let mut filter = rbitcoin_query::HistoryFilter::esplora_chain_page(None);
+        filter.limit = Some(1);
+        let page = q
+            .scripthash_history_summary_filtered_in(&sh_a, &filter, &view)
+            .unwrap();
+        assert_eq!(
+            page.rows.first().map(|row| row.tx_fk),
+            Some(early_fk),
+            "a queued lower fk is the newest row"
+        );
+        q.disconnect_tip()
+            .expect("an unapplied lower fk disconnects");
+        assert!(
+            !q.sh_degraded(),
+            "an unapplied row is not a bad history unlink"
+        );
+        assert!(
+            !q.store
+                .scripthash
+                .create_fks(&sh_a)
+                .unwrap()
+                .contains(&early_fk),
+            "the queued row was not on the list"
+        );
+        assert_eq!(
+            q.store
+                .scripthash
+                .history_stats(&sh_a)
+                .unwrap()
+                .expect("still history")
+                .tx_count,
+            payers
+        );
+        q.confirm_block(Height(2), &header2.hash)
+            .expect("early block confirms again");
+    }
     q.apply_sh_pending().expect("early block applies");
     assert!(!q.sh_degraded(), "the lower fk merges");
     let list = q.store.scripthash.create_fks(&sh_a).unwrap();
@@ -860,8 +898,22 @@ fn history_upgrade_merges_a_lower_fk_than_the_tail() {
         page.rows[0].tx_fk, early_fk,
         "the newest page is the later height"
     );
+    let mut walk = rbitcoin_query::scripthash::ShHistoryWalk::new(&sh_a, &view, 64);
+    let mut walked = Vec::new();
+    while let Some(rows) = walk.next_rows(&q).expect("history walk") {
+        walked.extend(rows);
+    }
+    assert_eq!(
+        walked.last().map(|row| row.tx_fk),
+        Some(early_fk),
+        "the walk ends at the later height"
+    );
     q.disconnect_tip().expect("disconnect the early block");
     assert!(!q.sh_degraded(), "a middle history row unlinks");
+    assert!(
+        rbitcoin_store::scripthash::sh_dirty_marked(q.store.path()),
+        "the rewrite stays dirty until the tip shrink is flushed"
+    );
     let list = q.store.scripthash.create_fks(&sh_a).unwrap();
     assert!(!list.contains(&early_fk), "the early block leaves the list");
     let back = q
@@ -872,6 +924,104 @@ fn history_upgrade_merges_a_lower_fk_than_the_tail() {
         .expect("the key stays history");
     assert_eq!(back.tx_count, payers);
     assert_eq!(back.funded_txo_count, payers);
+}
+
+/// A cursor from another script can have a lower fk and a later height.
+/// The next page keeps rows that are older in chain order.
+#[test]
+fn history_page_keeps_rows_older_than_a_lower_fk_cursor() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-foreign-cursor");
+    let _keep = dir;
+    let script_a = vec![0x51];
+    let script_f = vec![0x53];
+    let payers = SH_MEGAKEY_MIN_FKS;
+    let header0 = header_at(0, Fk::NULL, None);
+    let genesis = tx_at(
+        0,
+        0xcb,
+        vec![coinbase_in(0)],
+        vec![OutputRecord::unspent(COIN, script_a.clone())],
+    );
+    q.set_genesis_coinbase_txid(genesis.tx.txid);
+    let prev0 = q
+        .connect_block(Height(0), &header0, &[genesis])
+        .expect("genesis");
+    let header1 = header_at(1, prev0, Some(header0.hash));
+    let h1 = q
+        .commit_class_a_only(&header1, &[])
+        .expect("height 1 header");
+    let early = tx_at(
+        7,
+        0xce,
+        vec![coinbase_in(2)],
+        vec![OutputRecord::unspent(COIN, script_f.clone())],
+    );
+    let early_txid = early.tx.txid;
+    let header2 = header_at(2, h1, Some(header1.hash));
+    q.commit_class_a_only(&header2, &[early])
+        .expect("early block archives");
+    let mut fund_outs = Vec::with_capacity(payers as usize);
+    for _ in 0..payers {
+        fund_outs.push(OutputRecord::unspent(COIN, script_f.clone()));
+    }
+    let fund = tx_at(0, 0xcc, vec![coinbase_in(1)], fund_outs);
+    let fund_txid = fund.tx.txid;
+    let mut txs = vec![fund];
+    for i in 1..=payers {
+        txs.push(tx_at(
+            i,
+            0xcc,
+            vec![InputRecord {
+                prev_txid: fund_txid,
+                parent: rbitcoin_store::InputParent::Prevout {
+                    create_fk: Fk(1),
+                    vout: i - 1,
+                },
+                sequence: u32::MAX,
+                script_sig: vec![i as u8],
+                witness: vec![],
+            }],
+            vec![OutputRecord::unspent(COIN, script_a.clone())],
+        ));
+    }
+    q.connect_block(Height(1), &header1, &txs)
+        .expect("parent block connects");
+    let sh_a = script_hash(&script_a);
+    q.index_sh_spends().expect("promotion");
+    let stats = q
+        .store
+        .scripthash
+        .history_stats(&sh_a)
+        .unwrap()
+        .expect("ordered history");
+    assert!(!stats.unordered, "this key's own fks are chain order");
+    q.confirm_block(Height(2), &header2.hash)
+        .expect("early block confirms");
+    let newest = q
+        .store
+        .scripthash
+        .create_fks(&sh_a)
+        .unwrap()
+        .last()
+        .copied()
+        .expect("a payer");
+    let view = q.pin_sh_chain_view().unwrap().expect("tip");
+    let filter = rbitcoin_query::HistoryFilter {
+        after_txid: Some(early_txid),
+        after_absent_keeps_older: true,
+        limit: Some(1),
+        order: rbitcoin_query::HistoryOrder::NewestFirst,
+        ..rbitcoin_query::HistoryFilter::open()
+    };
+    let page = q
+        .scripthash_history_summary_filtered_in(&sh_a, &filter, &view)
+        .unwrap();
+    assert!(page.cursor_missing, "the cursor pays the other script");
+    assert_eq!(
+        page.rows.first().map(|row| row.tx_fk),
+        Some(newest),
+        "the row older than the later height stays on the page"
+    );
 }
 
 /// A torn history page is an index fault. Disconnect still moves the tip.

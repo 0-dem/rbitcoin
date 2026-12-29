@@ -1220,6 +1220,8 @@ pub struct ShExtentSpan {
     pub base: u64,
     pub n_pages: u32,
     pub(crate) last_fks: Vec<Fk>,
+    /// The last page's history flag. Fk order is not chain order.
+    pub unordered: bool,
 }
 
 impl ShExtentSpan {
@@ -2470,10 +2472,12 @@ impl ScriptHashTable {
         }
         let mut last_fks = Vec::new();
         sh_page_entries_into(page, &mut last_fks)?;
+        let unordered = sh_page_history_stats(page).is_some_and(|stats| stats.unordered);
         Ok(Some(ShExtentSpan {
             base,
             n_pages: n,
             last_fks,
+            unordered,
         }))
     }
 
