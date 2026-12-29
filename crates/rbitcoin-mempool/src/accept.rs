@@ -2446,11 +2446,10 @@ impl ActiveMempool {
         }
         self.last_evicted.clear();
         // The insert itself then checks that no parent of `tx` left.
-        let made_room = if sync_deaths {
-            self.make_room()
-        } else {
-            self.make_room_protecting(&body, prep.package.as_deref())
-        };
+        let made_room = self.make_room_protecting(&body, prep.package.as_deref());
+        if sync_deaths && !made_room.is_empty() {
+            let _ = self.store.sync_deaths();
+        }
         let mut committed = self.insert_after_script(&body, prep, trim, sync_deaths, deltas);
         match &mut committed {
             Ok((r, _)) => {

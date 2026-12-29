@@ -2758,11 +2758,13 @@ fn a_pool_with_no_slot_left_makes_room_for_the_next_tx() {
         BTreeSet::from_iter(ids[..2].to_vec())
     );
 
-    // The room it makes can cost the new tx its own parent.
+    // Protecting the parent keeps a CPFP child from evicting it.
     let (_dir, mut mp, ids, _, utxos) = full();
     let orphaned = spend_tx(OutPoint::new(ids[0], 0), 10_000);
-    mp.accept_tx(&orphaned, &utxos, TIP_OK).unwrap_err();
-    assert_eq!(package_live_set(&mp), BTreeSet::from([ids[2], ids[3]]));
+    let r = mp
+        .accept_tx(&orphaned, &utxos, TIP_OK)
+        .expect("parent is protected while making room");
+    assert_eq!(package_live_set(&mp), BTreeSet::from([ids[0], r.txid]));
 
     // A package makes room too, before its first member.
     let (_dir, mut mp, ids, new, utxos) = full();
@@ -2782,14 +2784,17 @@ fn a_pool_with_no_slot_left_makes_room_for_the_next_tx() {
         BTreeSet::from_iter(ids[..2].to_vec())
     );
 
-    // A member that leaves for a later one is not among those.
+    // An earlier package member is protected while making room for its child.
     let (_dir, mut mp, ids, _, utxos) = full();
     mp.store.live_limit = 3;
     let cheap = spend_tx(new_op, 85_000);
     let child = spend_tx(OutPoint::new(cheap.compute_txid(), 0), 10_000);
-    mp.accept_package(&[cheap, child], &utxos, TIP_OK)
-        .unwrap_err();
-    assert_eq!(mp.take_failed_evictions(), vec![ids[0]]);
+    mp.accept_package(&[cheap.clone(), child.clone()], &utxos, TIP_OK)
+        .expect("child protects its earlier package parent while making room");
+    assert_eq!(
+        package_live_set(&mp),
+        BTreeSet::from([ids[3], cheap.compute_txid(), child.compute_txid()])
+    );
 
     let (_dir, mut mp, ids, _, _) = full();
     assert_eq!(
