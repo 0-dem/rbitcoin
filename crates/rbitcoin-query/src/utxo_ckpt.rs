@@ -262,37 +262,77 @@ impl Query {
             if !still(self)? {
                 return Ok(());
             }
-            self.store.scripthash.reserve_utxo_pack(key, &fks)?
+            match self.store.scripthash.reserve_utxo_pack(key, &fks) {
+                Ok(slot) => slot,
+                Err(e) => {
+                    self.mark_sh_degraded(&format!("scripthash utxo reserve: {e}"));
+                    return Err(e);
+                }
+            }
         };
         if let Some(slot) = &slot {
             if let Err(e) = self.store.scripthash.write_reserved_utxo(key, slot, &fks) {
                 let _appender = self.sh.appender.lock().unwrap();
-                self.store.scripthash.abandon_reserved_utxo(key, slot)?;
+                self.degrade_reserved_utxo(
+                    key,
+                    Some(slot),
+                    &format!("scripthash utxo write: {e}"),
+                )?;
                 return Err(e);
             }
         }
         {
             let _appender = self.sh.appender.lock().unwrap();
-            if !still(self)? {
-                if let Some(slot) = &slot {
-                    self.store.scripthash.abandon_reserved_utxo(key, slot)?;
+            let keep = match still(self) {
+                Ok(keep) => keep,
+                Err(e) => {
+                    self.degrade_reserved_utxo(
+                        key,
+                        slot.as_ref(),
+                        &format!("scripthash utxo recheck: {e}"),
+                    )?;
+                    return Err(e);
                 }
-            } else {
-                let page = self.utxo_page_for_publish(key, ckpt_fk, pin)?;
-                let ckpt = rbitcoin_store::scripthash::utxo_install_ckpt(
+            };
+            if !keep {
+                if let Some(slot) = &slot {
+                    if let Err(e) = self.store.scripthash.abandon_reserved_utxo(key, slot) {
+                        self.mark_sh_degraded(&format!("scripthash utxo abandon: {e}"));
+                        return Err(e);
+                    }
+                }
+            } else if let Err(e) =
+                self.stamp_reserved_utxo(key, &fks, ckpt_fk, pin, rows, slot.as_ref())
+            {
+                self.degrade_reserved_utxo(
+                    key,
                     slot.as_ref(),
-                    &fks,
-                    ckpt_fk,
-                    pin,
-                    rows,
+                    &format!("scripthash utxo stamp: {e}"),
                 )?;
-                let _seq = self.enter_sh_publish();
-                self.store
-                    .scripthash
-                    .publish_reserved_utxo(key, &ckpt, page)?;
+                return Err(e);
             }
         }
         self.finish_utxo_slab_retirement()?;
+        Ok(())
+    }
+
+    /// Stamp a reserved pack. The caller holds `sh.appender`. The page walk
+    /// finishes before the sequence goes odd.
+    fn stamp_reserved_utxo(
+        &self,
+        key: &[u8; 32],
+        fks: &[u64],
+        ckpt_fk: u64,
+        height: u32,
+        rows: u32,
+        slot: Option<&rbitcoin_store::scripthash::ReservedUtxo>,
+    ) -> Result<(), QueryError> {
+        let page = self.utxo_page_for_publish(key, ckpt_fk, height)?;
+        let ckpt = rbitcoin_store::scripthash::utxo_install_ckpt(slot, fks, ckpt_fk, height, rows)?;
+        let _seq = self.enter_sh_publish();
+        self.store
+            .scripthash
+            .publish_reserved_utxo(key, &ckpt, page)?;
         Ok(())
     }
 
@@ -487,34 +527,54 @@ impl Query {
             if !still(self)? {
                 return Ok(());
             }
-            self.store.scripthash.reserve_utxo_pack(key, &fks)?
+            match self.store.scripthash.reserve_utxo_pack(key, &fks) {
+                Ok(slot) => slot,
+                Err(e) => {
+                    self.mark_sh_degraded(&format!("scripthash utxo reserve: {e}"));
+                    return Err(e);
+                }
+            }
         };
         if let Some(slot) = &slot {
             if let Err(e) = self.store.scripthash.write_reserved_utxo(key, slot, &fks) {
                 let _appender = self.sh.appender.lock().unwrap();
-                self.store.scripthash.abandon_reserved_utxo(key, slot)?;
+                self.degrade_reserved_utxo(
+                    key,
+                    Some(slot),
+                    &format!("scripthash utxo write: {e}"),
+                )?;
                 return Err(e);
             }
         }
         {
             let _appender = self.sh.appender.lock().unwrap();
-            if !still(self)? {
-                if let Some(slot) = &slot {
-                    self.store.scripthash.abandon_reserved_utxo(key, slot)?;
+            let keep = match still(self) {
+                Ok(keep) => keep,
+                Err(e) => {
+                    self.degrade_reserved_utxo(
+                        key,
+                        slot.as_ref(),
+                        &format!("scripthash utxo recheck: {e}"),
+                    )?;
+                    return Err(e);
                 }
-            } else {
-                let page = self.utxo_page_for_publish(key, ckpt_fk, pin)?;
-                let ckpt = rbitcoin_store::scripthash::utxo_install_ckpt(
+            };
+            if !keep {
+                if let Some(slot) = &slot {
+                    if let Err(e) = self.store.scripthash.abandon_reserved_utxo(key, slot) {
+                        self.mark_sh_degraded(&format!("scripthash utxo abandon: {e}"));
+                        return Err(e);
+                    }
+                }
+            } else if let Err(e) =
+                self.stamp_reserved_utxo(key, &fks, ckpt_fk, pin, rows, slot.as_ref())
+            {
+                self.degrade_reserved_utxo(
+                    key,
                     slot.as_ref(),
-                    &fks,
-                    ckpt_fk,
-                    pin,
-                    rows,
+                    &format!("scripthash utxo stamp: {e}"),
                 )?;
-                let _seq = self.enter_sh_publish();
-                self.store
-                    .scripthash
-                    .publish_reserved_utxo(key, &ckpt, page)?;
+                return Err(e);
             }
         }
         self.finish_utxo_slab_retirement()?;
@@ -558,11 +618,35 @@ impl Query {
 
     /// Tag slabs the last publish stopped naming, then free those whose
     /// reader epoch is empty. Does not wait on a guard. Takes the appender so
-    /// a wipe cannot reset the freelist under this free.
+    /// a wipe cannot reset the freelist under this free. A free that fails
+    /// marks the index degraded before the lock drops, so the next start
+    /// rebuilds instead of refusing a dirty file.
     #[doc(hidden)]
     pub fn finish_utxo_slab_retirement(&self) -> Result<(), QueryError> {
         let _appender = self.sh.appender.lock().unwrap();
-        self.retire_utxo_slabs_locked()
+        if let Err(e) = self.retire_utxo_slabs_locked() {
+            self.mark_sh_degraded(&format!("scripthash utxo reclaim: {e}"));
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Drop a reserve that will not be stamped and mark the index degraded.
+    /// The caller holds `sh.appender`.
+    fn degrade_reserved_utxo(
+        &self,
+        key: &[u8; 32],
+        slot: Option<&rbitcoin_store::scripthash::ReservedUtxo>,
+        why: &str,
+    ) -> Result<(), QueryError> {
+        if let Some(slot) = slot {
+            if let Err(abandon) = self.store.scripthash.abandon_reserved_utxo(key, slot) {
+                self.mark_sh_degraded(&format!("{why}; abandon: {abandon}"));
+                return Err(abandon);
+            }
+        }
+        self.mark_sh_degraded(why);
+        Ok(())
     }
 }
 

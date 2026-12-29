@@ -196,6 +196,8 @@ thread_local! {
     static PAUSE_BEFORE_STAGED_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AFTER_STAGED_PART: std::cell::Cell<Option<AfterStagedPart>> =
         const { std::cell::Cell::new(None) };
+    static FAIL_NEXT_UTXO_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_UTXO_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(debug_assertions)]
@@ -207,6 +209,41 @@ type AfterStagedPart = Box<dyn FnOnce(&ScriptHashTable)>;
 #[doc(hidden)]
 pub fn arm_after_staged_part(then: impl FnOnce(&ScriptHashTable) + 'static) {
     AFTER_STAGED_PART.set(Some(Box::new(then)));
+}
+
+/// The next utxo reclaim fails once, after the freelist link is staged.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_utxo_reclaim() {
+    FAIL_NEXT_UTXO_RECLAIM.with(|c| c.set(true));
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_utxo_reclaim() -> bool {
+    FAIL_NEXT_UTXO_RECLAIM.with(|c| c.replace(false))
+}
+
+fn utxo_reclaim_fault() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        take_fail_utxo_reclaim()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// The next checkpoint stamp fails once, before the header write.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_utxo_publish() {
+    FAIL_NEXT_UTXO_PUBLISH.with(|c| c.set(true));
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_utxo_publish() -> bool {
+    FAIL_NEXT_UTXO_PUBLISH.with(|c| c.replace(false))
 }
 
 #[cfg(debug_assertions)]
@@ -708,11 +745,28 @@ fn push_retired_slab(
     off: u64,
 ) -> Result<(), StoreError> {
     let mut alloc = alloc_mu.lock().unwrap();
+    let saved_head = alloc.free_head;
     let mut batch = body.batch();
-    push_free_head(&mut batch, &mut alloc.free_head, class, off)?;
-    batch.sync()?.publish_len()?;
-    write_alloc_header_no_links(body, &alloc)?;
-    body.flush()?;
+    if let Err(e) = push_free_head(&mut batch, &mut alloc.free_head, class, off) {
+        alloc.free_head = saved_head;
+        return Err(e);
+    }
+    // The link is in RAM before the sync. A failure puts the old head back so
+    // the next pack of this class does not receive a slab that is still live.
+    let published = if utxo_reclaim_fault() {
+        Err(StoreError::Corrupt("scripthash utxo reclaim failed"))
+    } else {
+        batch.sync().and_then(|synced| {
+            synced.publish_len()?;
+            write_alloc_header_no_links(body, &alloc)?;
+            body.flush()?;
+            Ok(())
+        })
+    };
+    if let Err(e) = published {
+        alloc.free_head = saved_head;
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -5206,6 +5260,10 @@ impl ScriptHashTable {
         ckpt: &UtxoInstallCkpt,
         page_off: u64,
     ) -> Result<(), StoreError> {
+        #[cfg(debug_assertions)]
+        if take_fail_utxo_publish() {
+            return Err(StoreError::Corrupt("scripthash utxo publish failed"));
+        }
         let (last_page, home, prev) = self.utxo_checkpoint_home(key)?;
         let kh = KeyHome::from(home);
         let body_id = std::ptr::from_ref(self.body_for(key, kh)) as usize;
@@ -5321,12 +5379,31 @@ impl ScriptHashTable {
     fn free_retired_utxo_bytes(&self, slab: &RetiredUtxoSlab) -> Result<(), StoreError> {
         if slab.side_file {
             return self.with_utxo_side(false, |file, alloc| {
+                let saved_head = alloc.free_head;
+                let saved_live = alloc.live_count;
                 let mut batch = file.batch();
-                push_free_head(&mut batch, &mut alloc.free_head, slab.class, slab.off)?;
-                batch.sync()?.publish_len()?;
-                alloc.live_count = alloc.live_count.saturating_sub(1);
-                write_alloc_header_no_links(file, alloc)?;
-                file.flush()?;
+                if let Err(e) =
+                    push_free_head(&mut batch, &mut alloc.free_head, slab.class, slab.off)
+                {
+                    alloc.free_head = saved_head;
+                    return Err(e);
+                }
+                let published = if utxo_reclaim_fault() {
+                    Err(StoreError::Corrupt("scripthash utxo reclaim failed"))
+                } else {
+                    batch.sync().and_then(|synced| {
+                        synced.publish_len()?;
+                        alloc.live_count = alloc.live_count.saturating_sub(1);
+                        write_alloc_header_no_links(file, alloc)?;
+                        file.flush()?;
+                        Ok(())
+                    })
+                };
+                if let Err(e) = published {
+                    alloc.free_head = saved_head;
+                    alloc.live_count = saved_live;
+                    return Err(e);
+                }
                 Ok(())
             });
         }

@@ -152,6 +152,74 @@ fn reseed_stamps_off_the_appender_after_the_query_returns() {
     assert!(!q.run_utxo_ckpt_once().unwrap(), "the queue is empty");
 }
 
+/// A stamp that fails after the reserve marks the index degraded. The next
+/// start rebuilds instead of refusing a dirty index with no marker.
+#[test]
+fn failed_utxo_stamp_marks_the_index_degraded() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-stamp-fail");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x54];
+    let sh = script_hash(&script);
+    connect_heights(&q, 8, |_| (script.clone(), 1));
+    let live = [fk_of(&q, 0), fk_of(&q, 1)];
+    install_padded(&q, &sh, &live, 2);
+    q.scripthash_listunspent(&sh).unwrap();
+    assert!(q.utxo_reseed_queued(&sh));
+    rbitcoin_store::scripthash::fail_next_utxo_publish();
+    let err = q.run_utxo_ckpt_once().unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Corrupt(_)),
+        "the armed stamp fails: {err}"
+    );
+    assert!(
+        q.sh_degraded(),
+        "a failed stamp after the reserve marks the index degraded"
+    );
+    assert!(q.sh_degraded_marker_present());
+    assert_eq!(q.store.scripthash.utxo_ckpt_height(&sh).unwrap(), u32::MAX);
+}
+
+/// The checkpoint worker's reclaim failure marks the index degraded. A logged
+/// error alone leaves the dirty file and no rebuild marker.
+#[test]
+fn failed_utxo_reclaim_on_the_worker_marks_the_index_degraded() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-reclaim-fail");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x55];
+    let sh = script_hash(&script);
+    connect_heights(&q, 8, |h| {
+        if h <= 1 {
+            (script.clone(), 1)
+        } else {
+            (vec![0x56], 1)
+        }
+    });
+    let live = [fk_of(&q, 0), fk_of(&q, 1)];
+    install_padded(&q, &sh, &live, 2);
+    q.scripthash_listunspent(&sh).unwrap();
+    assert!(q.run_utxo_ckpt_once().unwrap());
+    q.store
+        .scripthash
+        .replace_utxo_checkpoint(&sh, &[live[0].0], live[0].0, 1, 1)
+        .unwrap();
+    assert!(q
+        .utxo_ckpt
+        .try_push(&sh, rbitcoin_query::utxo_ckpt::UtxoCkptOp::Repack));
+    rbitcoin_store::scripthash::fail_next_utxo_reclaim();
+    let err = q.run_utxo_ckpt_once().unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Corrupt(_)),
+        "the armed reclaim fails: {err}"
+    );
+    assert!(
+        q.sh_degraded(),
+        "the worker marks the index degraded when a retired slab cannot be freed"
+    );
+    assert!(q.sh_degraded_marker_present());
+}
+
 #[test]
 fn esplora_utxo_limit_is_not_the_electrum_create_cap() {
     let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-limit");

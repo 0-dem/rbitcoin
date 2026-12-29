@@ -5615,6 +5615,45 @@ fn reopen_reclaims_a_side_pack_before_the_file_is_opened() {
     );
 }
 
+/// A reclaim that fails after linking the slab does not leave that offset on
+/// the freelist. The next pack of the same class gets a different block.
+#[test]
+fn failed_reclaim_does_not_hand_the_slab_out() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x4a]);
+    let n = u64::from(SH_MEGAKEY_MIN_FKS);
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: n as u32,
+        funded_txo_sum: n as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    let packed: Vec<u64> = (1..=n).collect();
+    t.replace_utxo_checkpoint(&sh, &packed, n, 1, n as u32)
+        .unwrap();
+    let off = t.read_utxo_checkpoint(&sh).unwrap().off;
+    t.replace_utxo_checkpoint(&sh, &[1, 2], 2, 1, 2).unwrap();
+    assert!(t.tag_retired_utxo(1) > 0, "the side slab is retired");
+    fail_next_utxo_reclaim();
+    let err = t.reclaim_retired_utxo(|_| true).unwrap_err();
+    assert!(
+        matches!(err, StoreError::Corrupt(_)),
+        "the armed reclaim fails: {err}"
+    );
+    let again: Vec<u64> = (1..=n).collect();
+    let slot = t.reserve_utxo_pack(&sh, &again).unwrap().unwrap();
+    assert_ne!(
+        slot.off, off,
+        "a failed reclaim must not hand the retired slab to the next pack"
+    );
+}
+
 #[test]
 fn history_append_rejects_a_bad_delta_before_allocating() {
     let n = SH_PAGE_HISTORY_STREAM_MAX as u64;
