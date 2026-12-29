@@ -655,6 +655,7 @@ paths:
     get:
       tags: [addresses]
       summary: 25 confirmed txs, newest first
+      description: The cursor is in the path. A non-empty `after_txid` is 400.
       parameters:
         - { $ref: "#/components/parameters/Address" }
         - { $ref: "#/components/parameters/AsOf" }
@@ -669,7 +670,7 @@ paths:
     get:
       tags: [addresses]
       summary: Next 25 confirmed txs after `last_seen_txid`
-      description: A well-formed txid that is not in this script's confirmed history is 422 `after_txid not found`. A bad address is 400; 404 is a malformed cursor or a bad `asof`.
+      description: A well-formed txid that is not in this script's confirmed history is 422 `after_txid not found`. A bad address or a non-empty `after_txid` is 400; 404 is a malformed cursor or a bad `asof`.
       parameters:
         - { $ref: "#/components/parameters/Address" }
         - { $ref: "#/components/parameters/LastSeenTxid" }
@@ -686,6 +687,7 @@ paths:
     get:
       tags: [addresses]
       summary: 25 confirmed txs, newest first
+      description: The cursor is in the path. A non-empty `after_txid` is 400.
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
         - { $ref: "#/components/parameters/AsOf" }
@@ -700,7 +702,7 @@ paths:
     get:
       tags: [addresses]
       summary: Next 25 confirmed txs after `last_seen_txid`
-      description: A well-formed txid that is not in this script's confirmed history is 422 `after_txid not found`. A bad scripthash is 400; 404 is a malformed cursor or a bad `asof`.
+      description: A well-formed txid that is not in this script's confirmed history is 422 `after_txid not found`. A bad scripthash or a non-empty `after_txid` is 400; 404 is a malformed cursor or a bad `asof`.
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
         - { $ref: "#/components/parameters/LastSeenTxid" }

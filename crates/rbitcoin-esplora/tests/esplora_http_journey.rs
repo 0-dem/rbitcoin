@@ -109,6 +109,29 @@ async fn tip_headers_and_powered_by(pad: &HttpPad) {
     assert!(body.to_ascii_lowercase().contains("not found") || body.contains("Not Found"));
 }
 
+/// `/txs/chain` takes its cursor in the path. Ignored, the parameter would
+/// make every page of a walk the first one.
+async fn chain_refuses_after_txid(addr: SocketAddr, sh1: &str, t3: &str) {
+    let (address, _) = regtest_p2wpkh();
+    for path in [
+        format!("/scripthash/{sh1}/txs/chain"),
+        format!("/scripthash/{sh1}/txs/chain/{t3}"),
+        format!("/address/{address}/txs/chain"),
+        format!("/address/{address}/txs/chain/{t3}"),
+    ] {
+        let (st, body) = http_get(addr, &format!("{path}?after_txid={t3}")).await;
+        assert_eq!(st, 400, "{path}: {body}");
+        assert_eq!(
+            body, "after_txid is not a parameter of /txs/chain; use /txs/chain/:last_seen_txid",
+            "{path}"
+        );
+    }
+    let (st, first) = http_get(addr, &format!("/scripthash/{sh1}/txs/chain")).await;
+    assert_eq!(st, 200, "{first}");
+    let (st, body) = http_get(addr, &format!("/scripthash/{sh1}/txs/chain?after_txid=")).await;
+    assert_eq!((st, body), (200, first), "an empty value is omitted");
+}
+
 /// `sh1` got t1 then t3; `sh2` got t2 in between.
 async fn wallet_pages_after_txid(addr: SocketAddr, sh1: &str) {
     let [t1, t3] = [0x11, 0x33].map(|tag| block_hash_hex(&pay_txid(tag)));
@@ -144,6 +167,7 @@ async fn wallet_pages_after_txid(addr: SocketAddr, sh1: &str) {
     }
     let (st, body) = http_get(addr, &format!("/scripthash/{sh1}/txs?after_txid=zz")).await;
     assert_eq!(st, 422, "{body}");
+    chain_refuses_after_txid(addr, sh1, &t3).await;
     let (st, body) = http_get(addr, &format!("/scripthash/{sh1}/txs/chain/{t3}")).await;
     assert_eq!(st, 200, "{body}");
     let page: Vec<Value> = serde_json::from_str(&body).unwrap();

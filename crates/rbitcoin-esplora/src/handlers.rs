@@ -1894,7 +1894,7 @@ pub async fn scripthash_txs_chain(
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+    let spec = match parse_chain_params(&pq) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1908,7 +1908,7 @@ pub async fn scripthash_txs_chain_cursor(
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+    let spec = match parse_chain_params(&pq) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1929,7 +1929,7 @@ pub async fn address_txs_chain(
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+    let spec = match parse_chain_params(&pq) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1948,7 +1948,7 @@ pub async fn address_txs_chain_cursor(
     AxumQuery(pq): AxumQuery<PageParams>,
     JoinClient(client): JoinClient,
 ) -> Response {
-    let spec = match parse_page_params(&pq, HISTORY_TXS_MAX_LIMIT) {
+    let spec = match parse_chain_params(&pq) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -3377,6 +3377,8 @@ pub fn mempool_txs_for_sh(st: &AppState, sh: &[u8; 32]) -> Response {
 pub struct PageParams {
     pub limit: Option<String>,
     pub order: Option<String>,
+    /// Only for `/txs/chain` to refuse it.
+    pub after_txid: Option<String>,
 }
 
 /// Largest `limit` of the full-transaction pages (`/txs`, `/txs/chain`):
@@ -3450,6 +3452,20 @@ pub fn parse_page_params(q: &PageParams, max: usize) -> Result<PageSpec, Respons
         Some(_) => return Err(bad_request("order must be asc or desc")),
     };
     Ok(PageSpec { limit, asc })
+}
+
+/// [`parse_page_params`] of `/txs/chain`. Its cursor is in the path:
+/// `after_txid`, the cursor of `/txs` and `/txs/summary`, is a 400 here, as
+/// every page of a walk that sends it would otherwise be the first one. An
+/// empty value is omitted, as on those routes.
+#[allow(clippy::result_large_err)] // axum Response
+fn parse_chain_params(q: &PageParams) -> Result<PageSpec, Response> {
+    if q.after_txid.as_deref().is_some_and(|s| !s.is_empty()) {
+        return Err(bad_request(
+            "after_txid is not a parameter of /txs/chain; use /txs/chain/:last_seen_txid",
+        ));
+    }
+    parse_page_params(q, HISTORY_TXS_MAX_LIMIT)
 }
 
 #[derive(Deserialize, Default, Clone)]
