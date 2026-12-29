@@ -22,6 +22,7 @@ pub mod confirm_parent_cache;
 pub mod confirm_stats;
 #[doc(hidden)]
 pub mod connect;
+pub mod header_merkle;
 #[doc(hidden)]
 pub mod in_flight;
 #[doc(hidden)]
@@ -736,6 +737,8 @@ pub struct Query {
     ///
     /// Avoids O(tip) header walks on Esplora/P2P `height_of_hash`.
     pub height_by_hash: std::sync::RwLock<HeightByHashIndex>,
+    /// Kept roots for Electrum checkpoint proofs ([`Self::header_merkle_proof`]).
+    pub header_merkle: header_merkle::HeaderMerkleCache,
     /// `reconstruct_archived_block` calls (`/raw` and Esplora size/weight).
     /// Debug builds only.
     #[cfg(debug_assertions)]
@@ -1262,6 +1265,7 @@ impl Query {
             #[cfg(all(debug_assertions, feature = "testutil"))]
             txid_lookup_fail: std::sync::Mutex::new(None),
             height_by_hash: std::sync::RwLock::new(HeightByHashIndex::default()),
+            header_merkle: header_merkle::HeaderMerkleCache::default(),
             #[cfg(debug_assertions)]
             reconstruct_archived: AtomicU64::new(0),
             block_touch_cache: Mutex::new(VecDeque::new()),

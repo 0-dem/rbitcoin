@@ -4230,32 +4230,8 @@ fn dispatch_method(
             *header_sub = true;
             tip_header_obj(query)
         }
-        "blockchain.block.header" => {
-            let height = param_u32(params, 0)?;
-            refuse_cp_height(params, 1)?;
-            let hdr = query
-                .wire_header_at_height(Height(height))
-                .map_err(|e| e.to_string())?;
-            Ok(json!(header_hex(&hdr)))
-        }
-        "blockchain.block.headers" => {
-            let start = param_u32(params, 0)?;
-            let count = param_u32(params, 1)?.min(2016);
-            refuse_cp_height(params, 2)?;
-            let mut hexes = Vec::new();
-            for h in start..start.saturating_add(count) {
-                match query.wire_header_at_height(Height(h)) {
-                    Ok(hdr) => hexes.push(header_hex(&hdr)),
-                    Err(_) => break,
-                }
-            }
-            let n = hexes.len() as u32;
-            if protocol_ge_1_6(&protocol) {
-                Ok(json!({"count": n, "headers": hexes, "max": 2016}))
-            } else {
-                Ok(json!({"count": n, "hex": hexes.concat(), "max": 2016}))
-            }
-        }
+        "blockchain.block.header" => block_header(query, params),
+        "blockchain.block.headers" => block_headers(query, params, protocol_ge_1_6(&protocol)),
         "blockchain.scripthash.subscribe" => {
             let sh = param_scripthash(params, 0)?;
             if !sh_subs.contains_key(&sh) && sh_subs.len() >= config.max_scripthash_subs {
@@ -4411,14 +4387,89 @@ pub fn header_hex(hdr: &bitcoin::block::Header) -> String {
     rbitcoin_primitives::hex_encode(&(buf))
 }
 
-/// Checkpoint proofs (`branch` and `root`) are not served, so a non-zero
-/// `cp_height` is refused rather than answered with the plain header reply.
-fn refuse_cp_height(params: &Value, idx: usize) -> Result<(), String> {
-    let asked = params.as_array().is_some_and(|a| a.len() > idx);
-    if asked && param_u32(params, idx)? != 0 {
-        return Err("cp_height is not supported; checkpoint proofs are not served".into());
+/// `blockchain.block.header(height, cp_height=0)`: the raw header, or with a
+/// non-zero `cp_height` an object that adds its checkpoint proof.
+fn block_header(query: &Query, params: &Value) -> Result<Value, String> {
+    let height = param_u32(params, 0)?;
+    let cp_height = param_cp_height(params, 1)?;
+    let hdr = query
+        .wire_header_at_height(Height(height))
+        .map_err(|e| e.to_string())?;
+    if cp_height == 0 {
+        return Ok(json!(header_hex(&hdr)));
     }
-    Ok(())
+    let mut proof = checkpoint_proof(query, cp_height, height, &hdr)?;
+    proof.insert("header".into(), json!(header_hex(&hdr)));
+    Ok(Value::Object(proof))
+}
+
+/// `blockchain.block.headers(start_height, count, cp_height=0)`: up to 2016
+/// headers. With a non-zero `cp_height` and at least one header returned,
+/// the last returned header's checkpoint proof is added.
+fn block_headers(query: &Query, params: &Value, header_list: bool) -> Result<Value, String> {
+    let start = param_u32(params, 0)?;
+    let count = param_u32(params, 1)?.min(2016);
+    let cp_height = param_cp_height(params, 2)?;
+    let mut hexes = Vec::new();
+    let mut last = None;
+    for h in start..start.saturating_add(count) {
+        match query.wire_header_at_height(Height(h)) {
+            Ok(hdr) => {
+                hexes.push(header_hex(&hdr));
+                last = Some(hdr);
+            }
+            Err(_) => break,
+        }
+    }
+    let n = hexes.len() as u32;
+    let mut reply = serde_json::Map::new();
+    reply.insert("count".into(), json!(n));
+    reply.insert("max".into(), json!(2016));
+    if header_list {
+        reply.insert("headers".into(), json!(hexes));
+    } else {
+        reply.insert("hex".into(), json!(hexes.concat()));
+    }
+    if let Some(hdr) = last.filter(|_| cp_height != 0) {
+        reply.extend(checkpoint_proof(query, cp_height, start + n - 1, &hdr)?);
+    }
+    Ok(Value::Object(reply))
+}
+
+/// `cp_height`, 0 when the client leaves it out.
+fn param_cp_height(params: &Value, idx: usize) -> Result<u32, String> {
+    match params.as_array().and_then(|a| a.get(idx)) {
+        Some(_) => param_u32(params, idx),
+        None => Ok(0),
+    }
+}
+
+/// `branch` and `root` proving `hdr`, the best-chain header at `height`,
+/// against the tree of block hashes `0..=cp_height`, in display hex. The
+/// bounds are ElectrumX's: `height <= cp_height <= tip`.
+fn checkpoint_proof(
+    query: &Query,
+    cp_height: u32,
+    height: u32,
+    hdr: &bitcoin::block::Header,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let tip = query.tip_height().map_or(0, |t| t.0);
+    if height > cp_height || cp_height > tip {
+        return Err(format!(
+            "require header height {height} <= cp_height {cp_height} <= chain height {tip}"
+        ));
+    }
+    let leaf = bitcoin::hashes::Hash::to_byte_array(hdr.block_hash());
+    let proof = query
+        .header_merkle_proof(Height(cp_height), Height(height), leaf)
+        .map_err(|e| e.to_string())?;
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "branch".into(),
+        proof.branch.iter().map(hash_hex_rev).collect(),
+    );
+    out.insert("root".into(), json!(hash_hex_rev(&proof.root)));
+    Ok(out)
 }
 
 pub fn param_u32(params: &Value, idx: usize) -> Result<u32, String> {
