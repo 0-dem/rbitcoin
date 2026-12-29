@@ -556,8 +556,9 @@ impl Store {
         Ok(())
     }
 
-    /// A stored mismatch drops the block's body association. A failed read
-    /// leaves it.
+    /// A stored mismatch drops this header's body and every later header on
+    /// its prev chain. Their create fks were assigned against the old tail.
+    /// A failed read leaves the associations.
     fn drop_body_on_bad(
         &self,
         write: &crate::array_table::ClassCWrite,
@@ -566,10 +567,45 @@ impl Store {
         fault: TipFault,
     ) -> TipFault {
         if let TipFault::Bad(_) = fault {
-            let _ = self.header_txs.clear_body(write, header_fk);
-            report.bodies_cleared = report.bodies_cleared.saturating_add(1);
+            let suffix = self
+                .header_body_suffix(header_fk)
+                .unwrap_or_else(|_| vec![header_fk]);
+            for fk in suffix {
+                if self.header_txs.clear_body(write, fk).unwrap_or(false) {
+                    report.bodies_cleared = report.bodies_cleared.saturating_add(1);
+                }
+            }
         }
         fault
+    }
+
+    /// `start` and every header whose prev chain reaches it.
+    #[doc(hidden)]
+    pub fn header_body_suffix(&self, start: Fk) -> Result<Vec<Fk>, StoreError> {
+        let n = self.headers.count();
+        let mut children: std::collections::HashMap<u64, Vec<Fk>> =
+            std::collections::HashMap::new();
+        for id in 1..=n {
+            let fk = Fk(id);
+            let rec = self.headers.get(fk)?;
+            if rec.prev_fk.is_null() {
+                continue;
+            }
+            children.entry(rec.prev_fk.0).or_default().push(fk);
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![start];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(fk) = stack.pop() {
+            if !seen.insert(fk.0) {
+                continue;
+            }
+            out.push(fk);
+            if let Some(kids) = children.get(&fk.0) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        Ok(out)
     }
 
     /// Parent edges for one confirmed block. The first tx is the coinbase.

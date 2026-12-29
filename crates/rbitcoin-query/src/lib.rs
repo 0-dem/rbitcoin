@@ -5030,30 +5030,7 @@ impl Query {
     /// `start` and every header that chains from it. One scan of the header
     /// table: this runs on a torn-body clear, not on the confirm hot path.
     fn archived_body_suffix(&self, start: Fk) -> Result<Vec<Fk>, QueryError> {
-        let n = self.store.headers.count();
-        let mut children: std::collections::HashMap<u64, Vec<Fk>> =
-            std::collections::HashMap::new();
-        for id in 1..=n {
-            let fk = Fk(id);
-            let rec = self.store.headers.get(fk)?;
-            if rec.prev_fk.is_null() {
-                continue;
-            }
-            children.entry(rec.prev_fk.0).or_default().push(fk);
-        }
-        let mut out = Vec::new();
-        let mut stack = vec![start];
-        let mut seen = std::collections::HashSet::new();
-        while let Some(fk) = stack.pop() {
-            if !seen.insert(fk.0) {
-                continue;
-            }
-            out.push(fk);
-            if let Some(kids) = children.get(&fk.0) {
-                stack.extend(kids.iter().copied());
-            }
-        }
-        Ok(out)
+        self.store.header_body_suffix(start)
     }
 
     /// Clear on the calling thread. The confirm-write thread calls this after
