@@ -26,6 +26,10 @@ allow = [
   "eval_script",
   "ibd_cancellable",
   "pread_batch_on_session_inner",
+  # History upgrade and the disconnect that keeps a promoted key. Each pass
+  # is one lock-and-publish sequence; cargo-crap scores them at 53 and 40.
+  "Query::index_sh_spends_until",
+  "Query::unlink_sh_creates_of",
   "run",
   "run_ibd_or_skip",
   "run_pair_loads",
