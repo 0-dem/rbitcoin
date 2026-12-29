@@ -4753,3 +4753,140 @@ fn accept_package_enforces_dynamic_mempool_min_fee() {
         "package below dynamic mempool min fee must be rejected, got {err}"
     );
 }
+
+#[test]
+fn trim_joined_uses_real_parents_not_linearization_edges() {
+    let make_chain = |start: OutPoint, fees: &[u64]| -> Vec<Transaction> {
+        let mut out = Vec::with_capacity(fees.len());
+        let mut prev = start;
+        let mut val = 1_000_000u64;
+        for &fee in fees {
+            val -= fee;
+            let tx = spend_tx(prev, val);
+            prev = OutPoint::new(tx.compute_txid(), 0);
+            out.push(tx);
+        }
+        out
+    };
+    let merge_tx = |a: OutPoint, b: OutPoint, out_val: u64| -> Transaction {
+        let mut tx = spend_tx(a, out_val);
+        tx.input.push(bitcoin::TxIn {
+            previous_output: b,
+            ..tx.input[0].clone()
+        });
+        tx
+    };
+
+    let run_case = |label: &str, p_fees: &[u64]| -> (Txid, Txid, BTreeSet<Txid>) {
+        let dir = tmp_dir();
+        let (ops, mut utxos) = chain_coins(&[1_000_000, 1_000_000]);
+        let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+        mp.set_cluster_limits(Some(5), None);
+
+        let p = make_chain(ops[0], p_fees);
+        let a_in = OutPoint::new(p.last().unwrap().compute_txid(), 0);
+        let a_in_val = p.last().unwrap().output[0].value;
+        utxos
+            .map
+            .insert(a_in, coin(p.last().unwrap().output[0].clone()));
+        let a1 = spend_tx(a_in, a_in_val.to_sat() - 10_000);
+        let a2 = spend_tx(
+            OutPoint::new(a1.compute_txid(), 0),
+            a1.output[0].value.to_sat() - 10_000,
+        );
+        // B is a CPFP chunk: low-fee b1 bumped by high-fee b2.
+        let b1 = spend_tx(ops[1], 1_000_000 - 1_000);
+        let b2 = spend_tx(
+            OutPoint::new(b1.compute_txid(), 0),
+            b1.output[0].value.to_sat() - 8_000,
+        );
+        let z_in_sum = a2.output[0].value.to_sat() + b2.output[0].value.to_sat();
+        let z = merge_tx(
+            OutPoint::new(a2.compute_txid(), 0),
+            OutPoint::new(b2.compute_txid(), 0),
+            z_in_sum - 500,
+        );
+
+        for tx in [&a1, &a2, &b1, &b2, &z] {
+            mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
+        }
+        utxos.map.remove(&a_in);
+        mp.begin_reorg();
+        for tx in &p {
+            mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
+        }
+        mp.end_reorg();
+        let dropped: BTreeSet<Txid> = mp.trim_joined_clusters().into_iter().collect();
+        let live = package_live_set(&mp);
+        assert!(
+            live.contains(&b1.compute_txid()) && live.contains(&b2.compute_txid()),
+            "{label}: B must survive, dropped={dropped:?}"
+        );
+        (a2.compute_txid(), z.compute_txid(), dropped)
+    };
+
+    // Case 1: P(4) + A(2) + B(2) + Z = 9 > 5 -> keep P(4)+a1 and B(2), drop only {a2, z}.
+    let (a2_1, z_1, dropped1) = run_case("subtree", &[20_000, 20_000, 20_000, 20_000]);
+    assert_eq!(dropped1, BTreeSet::from([a2_1, z_1]));
+
+    // Case 2: P(2) + A(2) + B(2) + Z = 7 > 5 -> keep P(2)+A(2) and B(2), drop only {z}.
+    // (Old code merged B into P+A at 5 before z, dropping b2 as well.)
+    let (_a2_2, z_2, dropped2) = run_case("merge-only", &[20_000, 20_000]);
+    assert_eq!(dropped2, BTreeSet::from([z_2]));
+
+    // Case 3: Equal-feerate tie within a pre-join cluster breaks by linearization position, not txid.
+    // Chunks {p0, h} and {s} have exact equal FeeFrac (10 sat/wu), while h pays more than s.
+    // After a returning parent `anchor` joins p0 past limit=3, anchor+p0+h must be kept and s dropped
+    // (without the `pos` tie-break, `rank` picks smaller chunk `{s}` over `{p0, h}`).
+    let mut saw_s_lower_txid = false;
+    for salt in 0..8u64 {
+        let dir = tmp_dir();
+        let (ops, mut utxos) = chain_coins(&[50_000_000]);
+        let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+        mp.set_cluster_limits(Some(3), None);
+
+        let anchor = spend_tx(ops[0], 50_000_000 - 100_000 - salt);
+        let p0_in = OutPoint::new(anchor.compute_txid(), 0);
+        let p0_in_val = anchor.output[0].value.to_sat();
+        utxos.map.insert(p0_in, coin(anchor.output[0].clone()));
+
+        let p0_fee = 500u64;
+        let half = (p0_in_val - p0_fee) / 2;
+        let mut p0 = spend_tx(p0_in, half);
+        p0.output.push(TxOut {
+            value: Amount::from_sat(p0_in_val - half - p0_fee),
+            script_pubkey: p0.output[0].script_pubkey.clone(),
+        });
+        let p0_id = p0.compute_txid();
+        let p0_w = p0.weight().to_wu();
+        let h_probe = spend_tx(OutPoint::new(p0_id, 0), 1);
+        let h_w = h_probe.weight().to_wu();
+        let h_fee = 10 * (p0_w + h_w) - p0_fee;
+        let s_fee = 10 * h_w;
+        let h = spend_tx(OutPoint::new(p0_id, 0), p0.output[0].value.to_sat() - h_fee);
+        let s = spend_tx(OutPoint::new(p0_id, 1), p0.output[1].value.to_sat() - s_fee);
+        assert_eq!(h.weight().to_wu(), h_w);
+        assert_eq!(s.weight().to_wu(), h_w);
+        if s.compute_txid() < h.compute_txid() {
+            saw_s_lower_txid = true;
+        }
+
+        for tx in [&p0, &h, &s] {
+            mp.accept_tx(tx, &utxos, TIP_OK).unwrap();
+        }
+        utxos.map.remove(&p0_in);
+        mp.begin_reorg();
+        mp.accept_tx(&anchor, &utxos, TIP_OK).unwrap();
+        mp.end_reorg();
+        let dropped: BTreeSet<Txid> = mp.trim_joined_clusters().into_iter().collect();
+        assert_eq!(
+            dropped,
+            BTreeSet::from([s.compute_txid()]),
+            "salt={salt}: equal-feerate tie must keep h over s"
+        );
+    }
+    assert!(
+        saw_s_lower_txid,
+        "at least one salt must place s.txid < h.txid so the tie-break is exercised"
+    );
+}
