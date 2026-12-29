@@ -3492,15 +3492,8 @@ impl Query {
             if !filter.after_absent_keeps_older {
                 return Ok((Vec::new(), true));
             }
-            let older = self.rows_older_than(pending, cursor_h, cursor)?;
-            let fks = if older.is_empty() {
-                self.seek_rows_older_than(walk, filter.order, cursor_h, cursor, limit)?
-            } else {
-                match filter.order {
-                    HistoryOrder::NewestFirst => self.newest_with_pending(walk, limit, &older)?,
-                    HistoryOrder::HeightAsc => self.oldest_with_pending(walk, limit, &older)?,
-                }
-            };
+            let fks =
+                self.older_with_pending(walk, filter.order, cursor_h, cursor, limit, pending)?;
             return Ok((fks, true));
         }
         let (page, exact) = self.seek_cursor_page(walk, cursor)?;
@@ -3519,8 +3512,32 @@ impl Query {
         if !filter.after_absent_keeps_older {
             return Ok((Vec::new(), true));
         }
-        let fks = self.seek_rows_older_than(walk, filter.order, cursor_h, cursor, limit)?;
+        // The cursor fk can sit inside the durable range while a queued
+        // suffix is still older in chain order. Dropping `pending` here
+        // skips that row.
+        let fks = self.older_with_pending(walk, filter.order, cursor_h, cursor, limit, pending)?;
         Ok((fks, true))
+    }
+
+    /// Pending is a chain-order suffix. Keep the part that is still older
+    /// than a cursor from another script, then fill from the durable list.
+    fn older_with_pending(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        order: HistoryOrder,
+        cursor_h: u32,
+        cursor: Fk,
+        limit: usize,
+        pending: &[Fk],
+    ) -> Result<Vec<Fk>, QueryError> {
+        let older = self.rows_older_than(pending, cursor_h, cursor)?;
+        if older.is_empty() {
+            return self.seek_rows_older_than(walk, order, cursor_h, cursor, limit);
+        }
+        match order {
+            HistoryOrder::NewestFirst => self.newest_with_pending(walk, limit, &older),
+            HistoryOrder::HeightAsc => self.oldest_with_pending(walk, limit, &older),
+        }
     }
 
     /// Rows of an ordered list that are strictly before `(cursor_h, cursor)`
