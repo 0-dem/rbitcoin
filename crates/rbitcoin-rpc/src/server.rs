@@ -1990,6 +1990,24 @@ pub fn params_for_log(req: &serde_json::Value) -> String {
         .to_string()
 }
 
+/// Write a finished call to the API log. When the answer is "method not found"
+/// its params stay out: a call meant for a wallet can carry a key or a
+/// passphrase.
+fn log_call(
+    peer: &str,
+    method: &str,
+    params: &str,
+    t0: Instant,
+    dispatched: &Result<serde_json::Value, serde_json::Value>,
+) {
+    let wall_ms = t0.elapsed().as_millis() as u64;
+    let err = dispatched.as_ref().err();
+    let unserved = err.is_some_and(|e| e["code"] == crate::methods::ERR_METHOD_NOT_FOUND);
+    let params = if unserved { "<redacted>" } else { params };
+    let err_s = err.and_then(|e| e["message"].as_str());
+    rbitcoin_log::api_call("rpc", peer, method, params, wall_ms, err_s);
+}
+
 async fn exec_one_async(
     state: &AppState,
     req: &serde_json::Value,
@@ -2029,12 +2047,7 @@ async fn exec_one_async(
         Err(e) => Err(serde_json::json!({ "code": -1, "message": format!("rpc join: {e}") })),
     };
     if let Some(params_s) = params_s {
-        let wall_ms = t0.elapsed().as_millis() as u64;
-        let err_s = dispatched
-            .as_ref()
-            .err()
-            .and_then(|e| e.get("message").and_then(|m| m.as_str()));
-        rbitcoin_log::api_call("rpc", peer, method, &params_s, wall_ms, err_s);
+        log_call(peer, method, &params_s, t0, &dispatched);
     }
     dispatch_reply(&env, dispatched)
 }
@@ -2154,12 +2167,7 @@ pub fn exec_one(ctx: &RpcContext, req: &serde_json::Value, peer: &str) -> OneOut
     let t0 = Instant::now();
     let dispatched = handle_request_dispatch(ctx, method, params);
     if let Some(params_s) = params_s {
-        let wall_ms = t0.elapsed().as_millis() as u64;
-        let err_s = dispatched
-            .as_ref()
-            .err()
-            .and_then(|e| e.get("message").and_then(|m| m.as_str()));
-        rbitcoin_log::api_call("rpc", peer, method, &params_s, wall_ms, err_s);
+        log_call(peer, method, &params_s, t0, &dispatched);
     }
     dispatch_reply(&env, dispatched)
 }

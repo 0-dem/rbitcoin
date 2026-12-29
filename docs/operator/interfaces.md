@@ -54,7 +54,7 @@ TLS is **not** built into the node. Terminate TLS at nginx, Caddy, HAProxy, etc.
 
 `tail -f` that file. The same line is also emitted as `api: …` (on by default at `--log-level trace`, off at `--log-level debug` so DEBUG stays usable during a wallet/bench query storm, and toggleable at any level with `logging '["api"]'`).
 
-Params, method (including Esplora paths and query strings), and error text are truncated (~384 bytes) and redacted for extended private keys (and silent-payment scan secrets on silent-payment methods) so broadcast hex and secrets do not fill the disk or leak. The node creates the file mode 0600, refuses to open a path that is a symlink, and records the client TCP address (or `unix` on the unix socket).
+Params, method (including Esplora paths and query strings), and error text are truncated (~384 bytes) and redacted for extended private keys (and silent-payment scan secrets on silent-payment methods) so broadcast hex and secrets do not fill the disk or leak. An RPC method the node does not serve, such as a wallet call, is logged with `<redacted>` for its params. The node creates the file mode 0600, refuses to open a path that is a symlink, and records the client TCP address (or `unix` on the unix socket).
 
 Use this to see whether a client is hitting tweaks vs only scripthash history, and which calls take seconds.
 

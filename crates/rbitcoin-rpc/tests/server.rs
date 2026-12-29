@@ -5516,7 +5516,7 @@ async fn rest_entry_holds_queue_on_drop_and_reserves_budget_before_build() {
 }
 
 #[tokio::test]
-async fn rpc_api_log_records_tcp_and_unix_peer() {
+async fn rpc_api_log_records_peers_and_hides_wallet_params() {
     let _api_g = api_log_lock().lock().await;
     let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-api-peer").unwrap();
     let query = Query::open_or_create_tiny(dir.path()).unwrap();
@@ -5564,6 +5564,27 @@ async fn rpc_api_log_records_tcp_and_unix_peer() {
         unix.read_to_end(&mut resp).await.unwrap();
     }
 
+    // Calls meant for a wallet, one that runs on the request task, then one
+    // this node serves and one it refuses.
+    let batch = serde_json::json!([
+        { "id": 1, "method": "walletpassphrase", "params": ["made-up phrase", 60] },
+        { "id": 2, "method": "signrawtransactionwithkey", "params": ["00", ["made-up phrase"]] },
+        { "id": 3, "method": "importprivkey", "params": { "privkey": "made-up phrase" } },
+        { "id": 4, "method": "generate", "params": { "maxtries": 7 } },
+        { "id": 5, "method": "getblockhash", "params": [0] },
+        { "id": 6, "method": "getblockhash", "params": [4242] },
+    ])
+    .to_string();
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let batch_local = tcp.local_addr().unwrap().to_string();
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{batch}",
+        batch.len()
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    tcp.read_to_end(&mut resp).await.unwrap();
+
     rbitcoin_log::close_api_log();
     handle.shutdown().await;
 
@@ -5577,4 +5598,25 @@ async fn rpc_api_log_records_tcp_and_unix_peer() {
         logged.contains("\"peer\":\"unix\""),
         "expected unix peer in api log: {logged}"
     );
+
+    // Tests in this process share the file, so read only the batch's lines.
+    let calls: Vec<(String, String)> = logged
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|call| call["peer"] == batch_local)
+        .map(|call| {
+            let text = |key: &str| call[key].as_str().unwrap().to_string();
+            (text("method"), text("params"))
+        })
+        .collect();
+    let want = [
+        ("walletpassphrase", "<redacted>"),
+        ("signrawtransactionwithkey", "<redacted>"),
+        ("importprivkey", "<redacted>"),
+        ("generate", "<redacted>"),
+        ("getblockhash", "[0]"),
+        ("getblockhash", "[4242]"),
+    ]
+    .map(|(method, params)| (method.to_string(), params.to_string()));
+    assert_eq!(calls, want, "only served calls keep their params");
 }
