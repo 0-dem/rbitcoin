@@ -180,6 +180,46 @@ fn failed_utxo_stamp_marks_the_index_degraded() {
     assert_eq!(q.store.scripthash.utxo_ckpt_height(&sh).unwrap(), u32::MAX);
 }
 
+/// A stamp that fails after the header names the pack must not free that
+/// slab. The index is degraded, and the next reserve gets a different block.
+#[test]
+fn failed_utxo_stamp_clear_does_not_free_the_named_pack() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-stamp-clear");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x57];
+    let sh = script_hash(&script);
+    connect_heights(&q, 8, |_| (script.clone(), 1));
+    let live = [fk_of(&q, 0), fk_of(&q, 1)];
+    install_padded(&q, &sh, &live, 2);
+    q.scripthash_listunspent(&sh).unwrap();
+    assert!(q.utxo_reseed_queued(&sh));
+    rbitcoin_store::scripthash::fail_next_utxo_stamp_clear();
+    let err = q.run_utxo_ckpt_once().unwrap_err();
+    assert!(
+        matches!(err, rbitcoin_store::StoreError::Corrupt(_)),
+        "the armed stamp clear fails: {err}"
+    );
+    assert!(
+        q.sh_degraded(),
+        "a stamp that fails after naming the pack marks the index degraded"
+    );
+    assert!(q.sh_degraded_marker_present());
+    let packed = q.store.scripthash.read_utxo_checkpoint(&sh).unwrap();
+    assert_eq!(packed.ckpt_len, 2);
+    let fks: Vec<u64> = packed.fks.iter().map(|fk| fk.0).collect();
+    let again = q
+        .store
+        .scripthash
+        .reserve_utxo_pack(&sh, &fks)
+        .unwrap()
+        .expect("a second pack of the same length");
+    assert_ne!(
+        again.off, packed.off,
+        "the live header still names this slab"
+    );
+}
+
 /// The checkpoint worker's reclaim failure marks the index degraded. A logged
 /// error alone leaves the dirty file and no rebuild marker.
 #[test]

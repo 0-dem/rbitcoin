@@ -166,12 +166,11 @@ impl Query {
             UtxoCkptOp::Repack => self.repack_utxo_key(&key),
         };
         drop(_reader);
-        let finished = self.finish_utxo_slab_retirement();
-        if let Err(e) = &result {
+        if let Err(e) = result {
             rbitcoin_log::warn!("scripthash utxo checkpoint: {e}");
+            return Err(e);
         }
-        result?;
-        finished?;
+        self.finish_utxo_slab_retirement()?;
         Ok(true)
     }
 
@@ -304,11 +303,9 @@ impl Query {
             } else if let Err(e) =
                 self.stamp_reserved_utxo(key, &fks, ckpt_fk, pin, rows, slot.as_ref())
             {
-                self.degrade_reserved_utxo(
-                    key,
-                    slot.as_ref(),
-                    &format!("scripthash utxo stamp: {e}"),
-                )?;
+                // The header may already name this pack. Retiring it would
+                // put that slab on the freelist.
+                self.mark_sh_degraded(&format!("scripthash utxo stamp: {e}"));
                 return Err(e);
             }
         }
@@ -569,11 +566,9 @@ impl Query {
             } else if let Err(e) =
                 self.stamp_reserved_utxo(key, &fks, ckpt_fk, pin, rows, slot.as_ref())
             {
-                self.degrade_reserved_utxo(
-                    key,
-                    slot.as_ref(),
-                    &format!("scripthash utxo stamp: {e}"),
-                )?;
+                // The header may already name this pack. Retiring it would
+                // put that slab on the freelist.
+                self.mark_sh_degraded(&format!("scripthash utxo stamp: {e}"));
                 return Err(e);
             }
         }

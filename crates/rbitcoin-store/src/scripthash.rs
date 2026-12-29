@@ -200,6 +200,7 @@ thread_local! {
     static FAIL_NEXT_UTXO_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_NEXT_HISTORY_INSTALL_CLEAR: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    static FAIL_NEXT_UTXO_STAMP_CLEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(debug_assertions)]
@@ -265,6 +266,30 @@ fn history_install_clear_fault() -> bool {
     #[cfg(debug_assertions)]
     {
         take_fail_history_install_clear()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// The next checkpoint stamp fails once, after the header names the pack and
+/// before its dirty generation is cleared.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn fail_next_utxo_stamp_clear() {
+    FAIL_NEXT_UTXO_STAMP_CLEAR.with(|c| c.set(true));
+}
+
+#[cfg(debug_assertions)]
+fn take_fail_utxo_stamp_clear() -> bool {
+    FAIL_NEXT_UTXO_STAMP_CLEAR.with(|c| c.replace(false))
+}
+
+fn utxo_stamp_clear_fault() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        take_fail_utxo_stamp_clear()
     }
     #[cfg(not(debug_assertions))]
     {
@@ -5600,6 +5625,10 @@ impl ScriptHashTable {
             })
         };
         res?;
+        if utxo_stamp_clear_fault() {
+            let _ = self.hold_dirty();
+            return Err(StoreError::Corrupt("injected utxo stamp clear"));
+        }
         self.clear_published(gen)
     }
 
