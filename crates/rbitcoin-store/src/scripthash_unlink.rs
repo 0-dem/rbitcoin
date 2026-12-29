@@ -248,27 +248,21 @@ impl ScriptHashTable {
         Ok(sh_page_history_stats(sh_page_as_array(&page)?).is_some())
     }
 
-    fn unlink_history_extent(
+    fn history_suffix_plan(
         &self,
-        mark: &ShMarked<'_>,
         scripthash: &[u8; 32],
         home: LocatedHome,
         val: &ShHeadValue,
         remove: &BTreeSet<u64>,
         adjust: &HistoryAdjust,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<SuffixPlan, StoreError> {
         let ShHeadValue::Extent { last_page } = val else {
             return Err(StoreError::Corrupt(
                 "scripthash history unlink on a key with no extent",
             ));
         };
         let body = self.body_for(scripthash, super::KeyHome::from(home));
-        // A full drop stays queued. Disconnect publishes it after the tip shrink.
-        match plan_history_suffix(body, *last_page, remove, Some(adjust))? {
-            SuffixPlan::Absent => Ok(false),
-            SuffixPlan::NotSuffix => Err(StoreError::Corrupt(SH_HISTORY_UNLINK_NOT_SUFFIX)),
-            plan => self.apply_suffix_plan(mark, scripthash, home, val, plan),
-        }
+        plan_history_suffix(body, *last_page, remove, Some(adjust))
     }
 
     /// Remove a suffix of a history key and apply `delta` to its output totals.
@@ -303,13 +297,7 @@ impl ScriptHashTable {
             if val.is_empty() {
                 return Ok(false);
             }
-            let ShHeadValue::Extent { last_page } = val else {
-                return Err(StoreError::Corrupt(
-                    "scripthash history unlink on a key with no extent",
-                ));
-            };
-            let body = self.body_for(scripthash, super::KeyHome::from(home));
-            match plan_history_suffix(body, last_page, &remove, Some(&adjust))? {
+            match self.history_suffix_plan(scripthash, home, &val, &remove, &adjust)? {
                 SuffixPlan::Absent => Ok(false),
                 SuffixPlan::NotSuffix => Err(StoreError::Corrupt(SH_HISTORY_UNLINK_NOT_SUFFIX)),
                 // No tip shrink follows this call, so the empty head publishes now.
@@ -318,7 +306,13 @@ impl ScriptHashTable {
                     self.commit_deferred_for(scripthash)?;
                     Ok(removed > 0)
                 }
-                plan => self.apply_suffix_plan(mark, scripthash, home, &val, plan),
+                plan => {
+                    let mut batch = UnlinkBatch::default();
+                    let changed =
+                        self.apply_suffix_plan(mark, scripthash, home, &val, plan, &mut batch)?;
+                    self.finish_unlink_batch(mark, batch)?;
+                    Ok(changed)
+                }
             }
         })
     }
@@ -355,7 +349,12 @@ impl ScriptHashTable {
             let Some(adjust) = adjust else {
                 return Err(StoreError::Corrupt(SH_HISTORY_REPACK_NEEDS_DELTA));
             };
-            return self.unlink_history_extent(mark, scripthash, home, &val, &remove, adjust);
+            // A full drop stays queued. Disconnect publishes it after the tip shrink.
+            return match self.history_suffix_plan(scripthash, home, &val, &remove, adjust)? {
+                SuffixPlan::Absent => Ok(false),
+                SuffixPlan::NotSuffix => Err(StoreError::Corrupt(SH_HISTORY_UNLINK_NOT_SUFFIX)),
+                plan => self.apply_suffix_plan(mark, scripthash, home, &val, plan, batch),
+            };
         }
         match plan_extent_suffix(body, last_page, &remove)? {
             SuffixPlan::Absent => Ok(false),
