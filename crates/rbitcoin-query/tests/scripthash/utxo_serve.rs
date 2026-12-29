@@ -99,7 +99,7 @@ fn install_padded(q: &rbitcoin_query::Query, sh: &[u8; 32], live: &[Fk], funded:
     };
     q.store
         .scripthash
-        .install_history(sh, &rows, live.len() as u32, &stats)
+        .install_history(sh, &rows, live.len() as u32, &stats, None)
         .unwrap();
 }
 
@@ -336,7 +336,7 @@ fn compact_advances_the_checkpoint_off_the_appender() {
     };
     q.store
         .scripthash
-        .install_history(&sh, &rows, 2, &stats)
+        .install_history(&sh, &rows, 2, &stats, None)
         .unwrap();
     assert_eq!(q.scripthash_listunspent(&sh).unwrap().len(), 2);
     assert!(q.run_utxo_ckpt_once().unwrap());
@@ -478,7 +478,7 @@ fn checkpoint_listunspent_includes_a_create_above_the_watermark() {
     };
     q.store
         .scripthash
-        .install_history(&sh, &rows, 2, &stats)
+        .install_history(&sh, &rows, 2, &stats, None)
         .unwrap();
     let ckpt_fk = rows[1].0;
     q.store

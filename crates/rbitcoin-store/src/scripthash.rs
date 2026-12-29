@@ -951,8 +951,103 @@ pub struct UtxoSidePack {
     pub pack8: u64,
 }
 
-/// The checkpoint stamped on a history key, with its fks loaded.
+/// Checkpoint words a promotion already reserved. `install_history` stamps
+/// them onto the new last page. `ckpt_page` is filled from that page chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UtxoInstallCkpt {
+    pub pack8: u64,
+    pub ckpt_fk: u64,
+    pub ckpt_height: u32,
+    pub ckpt_rows: u32,
+    pub ckpt_len: u32,
+}
+
+/// Pack word for a checkpoint promotion will stamp. `slot` is required above
+/// one fk. Empty and one-fk packs have no slab.
 #[doc(hidden)]
+pub fn utxo_install_ckpt(
+    slot: Option<&ReservedUtxo>,
+    fks: &[u64],
+    ckpt_fk: u64,
+    ckpt_height: u32,
+    ckpt_rows: u32,
+) -> Result<UtxoInstallCkpt, StoreError> {
+    let ckpt_len = u32::try_from(fks.len())
+        .map_err(|_| StoreError::Corrupt("scripthash utxo pack exceeds class 24"))?;
+    let pack_word = if let Some(slot) = slot {
+        if slot.ckpt_len != ckpt_len {
+            return Err(StoreError::Corrupt("scripthash utxo reserve length"));
+        }
+        slot.pack8
+    } else if fks.is_empty() {
+        0
+    } else if fks.len() == 1 {
+        if fks[0] == 0 || fks[0] & SH_FLAG_BIT != 0 {
+            return Err(StoreError::Corrupt("scripthash fk stream null first fk"));
+        }
+        pack8(&ShHeadValue::inline_one(Fk(fks[0])))?
+    } else {
+        return Err(StoreError::Corrupt("scripthash utxo publish has no slot"));
+    };
+    Ok(UtxoInstallCkpt {
+        pack8: pack_word,
+        ckpt_fk,
+        ckpt_height,
+        ckpt_rows,
+        ckpt_len,
+    })
+}
+
+fn stamp_staged_checkpoint(
+    slabs: &mut StagedSlabs,
+    fks: &[Fk],
+    last: u64,
+    ckpt: &UtxoInstallCkpt,
+) -> Result<(), StoreError> {
+    let Some(mut page) = slabs.staged_page(last) else {
+        return Err(StoreError::Corrupt(
+            "scripthash history checkpoint has no last page",
+        ));
+    };
+    let page_off = ckpt_page_on_new_chain(fks, ckpt.ckpt_fk, last)?;
+    sh_page_put_checkpoint(
+        &mut page,
+        ckpt.pack8,
+        ckpt.ckpt_fk,
+        ckpt.ckpt_height,
+        ckpt.ckpt_rows,
+        ckpt.ckpt_len,
+        page_off,
+    );
+    slabs.write(last, &page);
+    Ok(())
+}
+
+fn ckpt_page_on_new_chain(fks: &[Fk], ckpt_fk: u64, last: u64) -> Result<u64, StoreError> {
+    if ckpt_fk == 0 || fks.is_empty() {
+        return Ok(0);
+    }
+    let chunks = sh_page_chunk_ranges_history(fks)?;
+    if chunks.is_empty() {
+        return Ok(0);
+    }
+    let n = chunks.len() as u64;
+    let base = last.saturating_sub((n - 1).saturating_mul(SH_PAGE_SIZE as u64));
+    for (pi, &(start, end)) in chunks.iter().enumerate() {
+        let Some(first) = fks.get(start) else {
+            continue;
+        };
+        let Some(end_fk) = fks.get(end.saturating_sub(1)) else {
+            continue;
+        };
+        if first.0 <= ckpt_fk && ckpt_fk <= end_fk.0 {
+            let off = base.saturating_add((pi as u64).saturating_mul(SH_PAGE_SIZE as u64));
+            return Ok(if off == last { 0 } else { off });
+        }
+    }
+    Ok(0)
+}
+
 /// Last-page checkpoint words. `height == u32::MAX` is `NONE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UtxoCkptStamp {
@@ -4168,6 +4263,7 @@ impl ScriptHashTable {
         fks: &[Fk],
         creates: u32,
         stats: &ShHistoryStats,
+        ckpt: Option<&UtxoInstallCkpt>,
     ) -> Result<(), StoreError> {
         check_history_rows(fks, stats, creates)?;
         // The floor is who gets a history list. A key that already has one
@@ -4223,6 +4319,12 @@ impl ScriptHashTable {
                 return Err(e);
             }
         };
+        if let Some(ckpt) = ckpt {
+            if let Err(e) = stamp_staged_checkpoint(&mut stage.slabs, fks, last, ckpt) {
+                *alloc = saved;
+                return Err(e);
+            }
+        }
         let old_slabs = match Self::collect_old_slabs(body, &cur) {
             Ok(slabs) => slabs,
             Err(e) => {
@@ -4773,6 +4875,37 @@ impl ScriptHashTable {
         reserved
     }
 
+    /// Reserve a pack before the key's page is ver=3. `None` is an empty or
+    /// one-fk pack. The payload write stays outside the appender.
+    #[doc(hidden)]
+    pub fn reserve_promoted_pack(
+        &self,
+        key: &[u8; 32],
+        fks: &[u64],
+    ) -> Result<Option<ReservedUtxo>, StoreError> {
+        if fks.len() <= 1 {
+            return Ok(None);
+        }
+        let Some((_, home)) = self.locate_head(key)? else {
+            return Err(StoreError::Corrupt(
+                "scripthash utxo checkpoint on a missing key",
+            ));
+        };
+        let kh = KeyHome::from(home);
+        let ckpt_len = u32::try_from(fks.len())
+            .map_err(|_| StoreError::Corrupt("scripthash utxo pack exceeds class 24"))?;
+        let gen = self.mark_dirty_gen()?;
+        let reserved = if utxo_pack_goes_side(&ShHeadValue::Empty, fks.len()) {
+            self.reserve_side_slot(fks, ckpt_len, gen)
+        } else {
+            self.reserve_body_slot(key, kh, fks, ckpt_len, gen)
+        };
+        if reserved.is_err() {
+            self.dirty.hold();
+        }
+        reserved
+    }
+
     /// Write the payload into a slot [`Self::reserve_utxo_pack`] already
     /// synced. Does not take the scripthash appender and does not hold the
     /// dirty scope.
@@ -4786,8 +4919,6 @@ impl ScriptHashTable {
         if u32::try_from(fks.len()).ok() != Some(slot.ckpt_len) {
             return Err(StoreError::Corrupt("scripthash utxo reserve length"));
         }
-        let (_, home, _) = self.utxo_checkpoint_home(key)?;
-        let kh = KeyHome::from(home);
         if slot.side_file {
             let mut scratch = vec![0u8; fks.len().saturating_mul(10).max(1)];
             let packed_len = encode_fk_delta_stream_into(&mut scratch, fks)?;
@@ -4804,7 +4935,12 @@ impl ScriptHashTable {
         }
         let mut payload = [0u8; 2048];
         let packed_len = encode_slab_payload_into(&mut payload, fks)?;
-        let body = self.body_for(key, kh);
+        let Some((_, home)) = self.locate_head(key)? else {
+            return Err(StoreError::Corrupt(
+                "scripthash utxo checkpoint on a missing key",
+            ));
+        };
+        let body = self.body_for(key, KeyHome::from(home));
         let need = slab_bytes(slot.class) as usize;
         let mut buf = vec![0u8; need];
         buf[..packed_len].copy_from_slice(&payload[..packed_len]);
@@ -4823,7 +4959,11 @@ impl ScriptHashTable {
         key: &[u8; 32],
         slot: &ReservedUtxo,
     ) -> Result<(), StoreError> {
-        let (_, home, _) = self.utxo_checkpoint_home(key)?;
+        let Some((_, home)) = self.locate_head(key)? else {
+            return Err(StoreError::Corrupt(
+                "scripthash utxo checkpoint on a missing key",
+            ));
+        };
         let body = std::ptr::from_ref(self.body_for(key, KeyHome::from(home))) as usize;
         self.retired_utxo.lock().unwrap().push(RetiredUtxoSlab {
             class: slot.class,
@@ -4948,16 +5088,14 @@ impl ScriptHashTable {
         } else {
             self.utxo_page_word_for_fk(key, ckpt_fk)?.unwrap_or(0)
         };
-        self.stamp_utxo_checkpoint(
-            body,
-            last_page,
-            pack_word,
+        let ckpt = UtxoInstallCkpt {
+            pack8: pack_word,
             ckpt_fk,
             ckpt_height,
             ckpt_rows,
             ckpt_len,
-            page_off,
-        )?;
+        };
+        self.stamp_utxo_checkpoint(body, last_page, &ckpt, page_off)?;
         if let Some(slab) = retired {
             self.retired_utxo.lock().unwrap().push(slab);
         }
@@ -5190,11 +5328,7 @@ impl ScriptHashTable {
         &self,
         body: &TableFile,
         last_page: u64,
-        pack_word: u64,
-        ckpt_fk: u64,
-        ckpt_height: u32,
-        ckpt_rows: u32,
-        ckpt_len: u32,
+        ckpt: &UtxoInstallCkpt,
         ckpt_page: u64,
     ) -> Result<(), StoreError> {
         let mut page = [0u8; SH_PAGE_SIZE];
@@ -5202,11 +5336,11 @@ impl ScriptHashTable {
         let page = sh_page_as_array_mut(&mut page)?;
         sh_page_put_checkpoint(
             page,
-            pack_word,
-            ckpt_fk,
-            ckpt_height,
-            ckpt_rows,
-            ckpt_len,
+            ckpt.pack8,
+            ckpt.ckpt_fk,
+            ckpt.ckpt_height,
+            ckpt.ckpt_rows,
+            ckpt.ckpt_len,
             ckpt_page,
         );
         let bytes = page[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_HISTORY_HEADER_LEN].to_vec();

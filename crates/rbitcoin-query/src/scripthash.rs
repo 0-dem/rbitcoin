@@ -3049,7 +3049,7 @@ impl Query {
                 | "scripthash utxo checkpoint on a key with no extent"
                 | "scripthash utxo checkpoint on a non-history page",
             )) => false,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         };
         if !packed {
             return Ok(creates);

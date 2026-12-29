@@ -147,7 +147,7 @@ fn install_pair(
     };
     q.store
         .scripthash
-        .install_history(sh_a, &rows, rows.len() as u32, &stats)
+        .install_history(sh_a, &rows, rows.len() as u32, &stats, None)
         .unwrap();
     let got = q.scripthash_chain_stats(sh_a).unwrap();
     assert_eq!(got.tx_count, stats.tx_count);
@@ -378,6 +378,7 @@ fn history_list_nets_a_spend_and_streams_the_list() {
                 spent_txo_count: 1,
                 spent_txo_sum: coin,
             },
+            None,
         )
         .unwrap();
     assert!(
@@ -483,6 +484,7 @@ fn install_long(q: &rbitcoin_query::Query, sh: &[u8; 32], txids: &[[u8; 32]]) ->
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .unwrap();
     rows
@@ -658,6 +660,7 @@ fn history_walk_of_an_empty_list_reports_a_moved_view() {
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .unwrap();
     let view = q.pin_sh_chain_view().unwrap().expect("view");

@@ -396,6 +396,7 @@ fn history_upgrade_publishes_when_no_candidate_is_installed() {
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .expect("a finished key is already ver=3");
     assert_eq!(meta_ver(&q), 31, "install does not publish the schema");
@@ -427,6 +428,7 @@ fn install_floor_history(q: &rbitcoin_query::Query, built: &Built) {
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .expect("history page without a schema publish");
 }
@@ -574,6 +576,7 @@ fn history_publish_keeps_a_packed_spend_only_tail() {
                 spent_txo_count: 1,
                 spent_txo_sum: coin,
             },
+            None,
         )
         .expect("history page ending in a spend");
     assert_eq!(meta_ver(&q), 31, "install does not publish the schema");
@@ -807,6 +810,7 @@ fn history_page_without_the_schema_refuses_the_disconnect() {
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .expect("history page without a schema publish");
     q.store.scripthash.forget_history_live();
@@ -852,6 +856,7 @@ fn history_page_without_the_schema_refuses_a_spend_only_block() {
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .expect("history page without a schema publish");
     assert!(
@@ -861,9 +866,13 @@ fn history_page_without_the_schema_refuses_a_spend_only_block() {
     let utxo = q.store.path().join("scripthash.utxo");
     assert!(
         utxo.is_file(),
-        "the empty utxo side file exists once history is marked"
+        "the utxo side file exists once history is marked"
     );
-    assert_eq!(std::fs::metadata(&utxo).unwrap().len(), 0);
+    let len = std::fs::metadata(&utxo).unwrap().len();
+    assert!(
+        len >= rbitcoin_store::scripthash_layout::SH_PREFIX_PAGE as u64,
+        "the history mark is preceded by a SHAL scripthash.utxo, len {len}"
+    );
     q.store.scripthash.forget_history_live();
     let spend = tx_at(
         9,
@@ -933,6 +942,7 @@ fn history_install_rewrites_a_promoted_key_below_the_floor() {
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .expect("promoted list");
     let one = vec![fks[0]];
@@ -949,6 +959,7 @@ fn history_install_rewrites_a_promoted_key_below_the_floor() {
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .expect("a promoted key may shrink under the floor");
     let stats = q
@@ -973,6 +984,7 @@ fn history_install_rewrites_a_promoted_key_below_the_floor() {
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .expect_err("a new key stays at the floor");
     let msg = err.to_string();
@@ -1014,6 +1026,7 @@ fn history_page_without_the_schema_refuses_the_next_block() {
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .expect("history page without a schema publish");
     assert_eq!(meta_ver(&q), 31);
@@ -1440,6 +1453,7 @@ fn history_mark_without_the_utxo_file_degrades() {
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .expect("history mark");
     assert!(q.store.scripthash.history_marked());
@@ -1489,4 +1503,269 @@ fn history_mark_without_the_utxo_file_degrades() {
         "the stamped checkpoint is NONE; the query must not serve it"
     );
     let _keep = dir;
+}
+
+/// Height 1 funds a faucet. Height 2 pays `script` from 257 txs. Height 3
+/// spends `spent` of those. Heights 4..=9 keep the pin on height 3.
+fn connect_pinned_megakey(q: &rbitcoin_query::Query, spent: u32) -> ([u8; 32], Vec<Fk>, Fk) {
+    let script = vec![0x51];
+    let faucet = vec![0x53];
+    let other = vec![0x61];
+    let payers = SH_MEGAKEY_MIN_FKS;
+    let header0 = header_at(0, Fk::NULL, None);
+    let genesis = tx_at(
+        0,
+        0xcb,
+        vec![coinbase_in(0)],
+        vec![OutputRecord::unspent(COIN, other.clone())],
+    );
+    q.set_genesis_coinbase_txid(genesis.tx.txid);
+    let prev0 = q
+        .connect_block(Height(0), &header0, &[genesis])
+        .expect("genesis");
+    let mut fund_outs = Vec::with_capacity(payers as usize);
+    for _ in 0..payers {
+        fund_outs.push(OutputRecord::unspent(COIN, faucet.clone()));
+    }
+    let fund = tx_at(0, 0xcc, vec![coinbase_in(1)], fund_outs);
+    let fund_txid = fund.tx.txid;
+    let header1 = header_at(1, prev0, Some(header0.hash));
+    let prev1 = q.connect_block(Height(1), &header1, &[fund]).expect("fund");
+    let fund_fk = fk_of(q, &fund_txid);
+    let mut payer_ids = Vec::with_capacity(payers as usize);
+    let mut txs = vec![tx_at(
+        0,
+        0xcd,
+        vec![coinbase_in(2)],
+        vec![OutputRecord::unspent(COIN, other.clone())],
+    )];
+    for i in 1..=payers {
+        let payer = tx_at(
+            i,
+            0xcd,
+            vec![InputRecord {
+                prev_txid: fund_txid,
+                parent: rbitcoin_store::InputParent::Prevout {
+                    create_fk: fund_fk,
+                    vout: i - 1,
+                },
+                sequence: u32::MAX,
+                script_sig: vec![i as u8],
+                witness: vec![],
+            }],
+            vec![OutputRecord::unspent(COIN, script.clone())],
+        );
+        payer_ids.push(payer.tx.txid);
+        txs.push(payer);
+    }
+    let header2 = header_at(2, prev1, Some(header1.hash));
+    let prev2 = q.connect_block(Height(2), &header2, &txs).expect("payers");
+    let payer_fks: Vec<Fk> = payer_ids.iter().map(|id| fk_of(q, id)).collect();
+    let mut inputs = Vec::with_capacity(spent as usize);
+    for i in 0..spent {
+        inputs.push(InputRecord {
+            prev_txid: payer_ids[i as usize],
+            parent: rbitcoin_store::InputParent::Prevout {
+                create_fk: payer_fks[i as usize],
+                vout: 0,
+            },
+            sequence: u32::MAX,
+            script_sig: vec![0xee],
+            witness: vec![],
+        });
+    }
+    let header3 = header_at(3, prev2, Some(header2.hash));
+    let mut prev = q
+        .connect_block(
+            Height(3),
+            &header3,
+            &[
+                tx_at(
+                    0,
+                    0xee,
+                    vec![coinbase_in(3)],
+                    vec![OutputRecord::unspent(COIN, other.clone())],
+                ),
+                tx_at(
+                    1,
+                    0xee,
+                    inputs,
+                    vec![OutputRecord::unspent(
+                        COIN * u64::from(spent),
+                        other.clone(),
+                    )],
+                ),
+            ],
+        )
+        .expect("spend");
+    let mut prev_hash = header3.hash;
+    for h in 4..=9 {
+        let header = header_at(h, prev, Some(prev_hash));
+        prev = q
+            .connect_block(
+                Height(h),
+                &header,
+                &[tx_at(
+                    0,
+                    0x70 + h as u8,
+                    vec![coinbase_in(h)],
+                    vec![OutputRecord::unspent(COIN, other.clone())],
+                )],
+            )
+            .expect("lag block");
+        prev_hash = header.hash;
+    }
+    let first_live = payer_fks[spent as usize];
+    (script_hash(&script), payer_fks, first_live)
+}
+
+/// An in-band key flips to ver=3 with the pack already on the page. The
+/// install does not freeze readers.
+#[test]
+fn promotion_pack_stamps_in_band_on_the_flip() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-promote-pack");
+    let _keep = dir;
+    let _clear = ClearInstallHook;
+    let spent = 200;
+    let (sh, payer_fks, _first_live) = connect_pinned_megakey(&q, spent);
+    let live: Vec<u64> = payer_fks[spent as usize..].iter().map(|fk| fk.0).collect();
+    let saw = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_hook = std::sync::Arc::clone(&saw);
+    let q_ptr = &q as *const rbitcoin_query::Query;
+    rbitcoin_query::sh_promote::set_history_row_hook(Some(Box::new(move || {
+        // SAFETY: `q` outlives the hook. The hook runs on this thread, only
+        // during `index_sh_spends`, and `ClearInstallHook` clears it first.
+        let q = unsafe { &*q_ptr };
+        assert!(
+            q.sh_read_enter().is_some(),
+            "promotion installs without freezing readers"
+        );
+        saw_hook.store(true, std::sync::atomic::Ordering::Relaxed);
+    })));
+    q.index_sh_spends().expect("promotion");
+    assert!(
+        saw.load(std::sync::atomic::Ordering::Relaxed),
+        "the install hook ran"
+    );
+    assert!(q.store.scripthash.history_stats(&sh).unwrap().is_some());
+    let stamp = q.store.scripthash.utxo_ckpt_stamp(&sh).unwrap();
+    assert_eq!(stamp.height, 3, "the pin is the spend height");
+    assert_eq!(stamp.len as usize, live.len());
+    let packed = q.store.scripthash.read_utxo_checkpoint(&sh).unwrap();
+    let got: Vec<u64> = packed.fks.iter().map(|fk| fk.0).collect();
+    assert_eq!(got, live);
+}
+
+/// `U` above `--utxo-track-max` still promotes, and the page stays `NONE`.
+#[test]
+fn promotion_pack_stays_none_above_the_track_ceiling() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-promote-none");
+    let _keep = dir;
+    let (sh, _payers, _live) = connect_pinned_megakey(&q, 200);
+    q.set_utxo_track_max(1);
+    q.index_sh_spends().expect("promotion");
+    assert!(q.store.scripthash.history_stats(&sh).unwrap().is_some());
+    assert_eq!(q.store.scripthash.utxo_ckpt_height(&sh).unwrap(), u32::MAX);
+}
+
+/// A later confirmed height whose tx fk sits below an earlier create stays
+/// ver=2. The sorted row map would hide that inversion.
+#[test]
+fn promotion_pack_refuses_a_disordered_scan() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-promote-disorder");
+    let _keep = dir;
+    let script = vec![0x51];
+    let faucet = vec![0x53];
+    let other = vec![0x61];
+    let early_header = header_at(90, Fk::NULL, None);
+    let early = tx_at(
+        1,
+        0x51,
+        vec![coinbase_in(90)],
+        vec![OutputRecord::unspent(COIN, script.clone())],
+    );
+    let early_hfk = q
+        .commit_class_a_only(&early_header, &[early])
+        .expect("archive the low fk");
+    let (early_fk, n) = q
+        .store
+        .header_txs
+        .get_range(early_hfk)
+        .unwrap()
+        .expect("early range");
+    assert_eq!(n, 1);
+    let header0 = header_at(0, Fk::NULL, None);
+    let genesis = tx_at(
+        0,
+        0xcb,
+        vec![coinbase_in(0)],
+        vec![OutputRecord::unspent(COIN, other.clone())],
+    );
+    q.set_genesis_coinbase_txid(genesis.tx.txid);
+    let prev0 = q
+        .connect_block(Height(0), &header0, &[genesis])
+        .expect("genesis");
+    let payers = SH_MEGAKEY_MIN_FKS;
+    let mut fund_outs = Vec::with_capacity(payers as usize);
+    for _ in 0..payers {
+        fund_outs.push(OutputRecord::unspent(COIN, faucet.clone()));
+    }
+    let fund = tx_at(0, 0xcc, vec![coinbase_in(1)], fund_outs);
+    let fund_txid = fund.tx.txid;
+    let header1 = header_at(1, prev0, Some(header0.hash));
+    let prev1 = q.connect_block(Height(1), &header1, &[fund]).expect("fund");
+    let fund_fk = fk_of(&q, &fund_txid);
+    let mut txs = vec![tx_at(
+        0,
+        0xcd,
+        vec![coinbase_in(2)],
+        vec![OutputRecord::unspent(COIN, other.clone())],
+    )];
+    for i in 1..=payers {
+        txs.push(tx_at(
+            i,
+            0xcd,
+            vec![InputRecord {
+                prev_txid: fund_txid,
+                parent: rbitcoin_store::InputParent::Prevout {
+                    create_fk: fund_fk,
+                    vout: i - 1,
+                },
+                sequence: u32::MAX,
+                script_sig: vec![i as u8],
+                witness: vec![],
+            }],
+            vec![OutputRecord::unspent(COIN, script.clone())],
+        ));
+    }
+    let header2 = header_at(2, prev1, Some(header1.hash));
+    let prev2 = q.connect_block(Height(2), &header2, &txs).expect("payers");
+    let header3 = header_at(3, prev2, Some(header2.hash));
+    let h3 = q
+        .connect_block(
+            Height(3),
+            &header3,
+            &[tx_at(
+                0,
+                0xee,
+                vec![coinbase_in(3)],
+                vec![OutputRecord::unspent(COIN, other)],
+            )],
+        )
+        .expect("tail");
+    let payer_fk = fk_of(&q, &txs[1].tx.txid);
+    assert!(
+        early_fk.0 < payer_fk.0,
+        "the archived tx sits below the payer"
+    );
+    q.store
+        .header_txs
+        .put_range(&rbitcoin_store::ClassCWrite::new(), h3, early_fk, 1)
+        .expect("point height 3 at the low fk");
+    let sh = script_hash(&script);
+    q.index_sh_spends().expect("promotion");
+    assert!(
+        q.store.scripthash.history_stats(&sh).unwrap().is_none(),
+        "a decreasing confirmed fk stays ver=2"
+    );
 }

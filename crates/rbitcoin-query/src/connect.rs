@@ -1803,7 +1803,7 @@ impl Query {
             .unwrap_or(0);
         let mut min_fk = u64::MAX;
         let mut max_fk = 0u64;
-        for (fk, _) in &row.rows {
+        for fk in row.rows.keys() {
             min_fk = min_fk.min(*fk);
             max_fk = max_fk.max(*fk);
         }

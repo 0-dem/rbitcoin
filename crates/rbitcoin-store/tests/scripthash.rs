@@ -5181,7 +5181,8 @@ fn history_install_append_and_suffix_unlink_keep_stats() {
         spent_txo_count: 1,
         spent_txo_sum: 5,
     };
-    t.install_history(&sh, &rows, n as u32, &stats).unwrap();
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
     assert_eq!(t.create_fks(&sh).unwrap(), rows);
     let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
         panic!("history install stays an extent");
@@ -5194,7 +5195,14 @@ fn history_install_append_and_suffix_unlink_keep_stats() {
     assert_eq!(sh_page_extent_creates(&page), n as u32);
     let mut freed = [0u8; SH_PAGE_SIZE];
     t.ovf_file().read_at(old_page, &mut freed).unwrap();
-    assert_ne!(freed[SH_PAGE_OFF_VER], SH_PAGE_EXTENT_VER);
+    assert_eq!(
+        freed[SH_PAGE_OFF_VER], SH_PAGE_EXTENT_VER,
+        "the replaced page stays readable until its reader epoch is empty"
+    );
+    assert!(
+        t.tag_retired_utxo(1) > 0,
+        "the replaced page is on the retirement list"
+    );
 
     let spend = ShStatDelta {
         spent_txo_count: 1,
@@ -5234,8 +5242,14 @@ fn history_install_append_and_suffix_unlink_keep_stats() {
 
     let bad = stats;
     expect_corrupt(
-        t.install_history(&sh, &rows, n as u32, &ShHistoryStats { tx_count: 1, ..bad })
-            .expect_err("tx_count must match"),
+        t.install_history(
+            &sh,
+            &rows,
+            n as u32,
+            &ShHistoryStats { tx_count: 1, ..bad },
+            None,
+        )
+        .expect_err("tx_count must match"),
         "scripthash history tx_count does not match the row list",
     );
     let mut flagged = rows.clone();
@@ -5249,6 +5263,7 @@ fn history_install_append_and_suffix_unlink_keep_stats() {
                 tx_count: flagged.len() as u32,
                 ..bad
             },
+            None,
         )
         .expect_err("bit 63 stays clear"),
         "scripthash history row has bit 63 set",
@@ -5303,7 +5318,8 @@ fn install_one_history(
         spent_txo_count: 1,
         spent_txo_sum: 5,
     };
-    t.install_history(&sh, &rows, n as u32, &stats).unwrap();
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
     (dir, t, sh, rows, stats)
 }
 
@@ -5384,7 +5400,8 @@ fn history_install_seals_a_full_ingest_before_it_names_the_home() {
         spent_txo_count: 0,
         spent_txo_sum: 0,
     };
-    t.install_history(&sh, &rows, n as u32, &stats).unwrap();
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
     assert_eq!(t.create_fks(&sh).unwrap(), rows);
 
     let sealed = SortedHead::open(sealed_ovf_path(&dir, 0)).unwrap();

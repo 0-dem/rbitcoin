@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rbitcoin_primitives::{Fk, Height};
-use rbitcoin_store::scripthash::PackedExtent;
+use rbitcoin_store::scripthash::{
+    utxo_install_ckpt, utxo_track_keeps_pack, PackedExtent, ReservedUtxo, SH_UTXO_REORG_LAG,
+};
 use rbitcoin_store::scripthash_pages::ShHistoryStats;
 use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
 use rbitcoin_store::{script_hash, Store, StoreError};
@@ -113,6 +115,16 @@ use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 struct Acc {
     /// Paying transactions are `true`. A spend-only row is `false`.
     rows: BTreeMap<u64, bool>,
+    /// Height, funded outputs, and spent outputs of each row.
+    meta: BTreeMap<u64, (u32, u32, u32)>,
+    /// A later confirmed fk fell below an earlier one. The row map is sorted,
+    /// so this is the only record of that inversion.
+    disordered: bool,
+    /// Highest fk noted for this key. `0` means none yet.
+    chain_max: u64,
+    /// Full script hash from an output. The head key is 16 bytes, so Class A
+    /// cannot match `script_hash` against that padded key.
+    script: Option<[u8; 32]>,
     funded_n: u32,
     funded_sum: i64,
     spent_n: u32,
@@ -120,8 +132,37 @@ struct Acc {
 }
 
 impl Acc {
-    fn note_fund(&mut self, fk: Fk, value: u64) -> Result<(), StoreError> {
+    fn note_order(&mut self, fk: Fk) {
+        if self.chain_max != 0 && fk.0 < self.chain_max {
+            self.disordered = true;
+        }
+        if fk.0 > self.chain_max {
+            self.chain_max = fk.0;
+        }
+    }
+
+    fn remember_script(&mut self, hash: &[u8; 32]) {
+        if self.script.is_none() {
+            self.script = Some(*hash);
+        }
+    }
+
+    fn note_fund(
+        &mut self,
+        fk: Fk,
+        value: u64,
+        height: u32,
+        script: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        self.remember_script(script);
+        self.note_order(fk);
         self.rows.insert(fk.0, true);
+        let entry = self.meta.entry(fk.0).or_insert((height, 0, 0));
+        entry.0 = height;
+        entry.1 = entry
+            .1
+            .checked_add(1)
+            .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
         self.funded_n = self
             .funded_n
             .checked_add(1)
@@ -135,8 +176,22 @@ impl Acc {
         Ok(())
     }
 
-    fn note_spend(&mut self, fk: Fk, value: u64) -> Result<(), StoreError> {
+    fn note_spend(
+        &mut self,
+        fk: Fk,
+        value: u64,
+        height: u32,
+        script: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        self.remember_script(script);
+        self.note_order(fk);
         self.rows.entry(fk.0).or_insert(false);
+        let entry = self.meta.entry(fk.0).or_insert((height, 0, 0));
+        entry.0 = height;
+        entry.2 = entry
+            .2
+            .checked_add(1)
+            .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
         self.spent_n = self
             .spent_n
             .checked_add(1)
@@ -149,6 +204,27 @@ impl Acc {
             .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
         Ok(())
     }
+
+    /// Live outputs, history rows, and the highest fk at or below `pin`.
+    fn at_pin(&self, pin: u32) -> (u32, u32, u64) {
+        let mut funded = 0u32;
+        let mut spent = 0u32;
+        let mut rows = 0u32;
+        let mut ckpt_fk = 0u64;
+        for fk in self.rows.keys() {
+            let Some(&(height, fund_n, spend_n)) = self.meta.get(fk) else {
+                continue;
+            };
+            if height > pin {
+                continue;
+            }
+            rows = rows.saturating_add(1);
+            funded = funded.saturating_add(fund_n);
+            spent = spent.saturating_add(spend_n);
+            ckpt_fk = *fk;
+        }
+        (funded.saturating_sub(spent), rows, ckpt_fk)
+    }
 }
 
 impl Query {
@@ -159,9 +235,9 @@ impl Query {
     /// and the header. The first history page advances store meta to
     /// [`rbitcoin_primitives::SCHEMA_SH_HISTORY`].
     ///
-    /// The chain scan does not hold the scripthash appender. The lock is taken
-    /// again to catch up a block that landed during the scan and to install.
-    /// A deep reorg of the pinned block rescans under that lock.
+    /// The chain scan does not hold the scripthash appender. Each key takes
+    /// the build owner, drops the appender for Class A and the pack payload,
+    /// and publishes before the next key. A deep reorg rescans.
     pub fn index_sh_spends(&self) -> Result<(), QueryError> {
         self.index_sh_spends_until(&AtomicBool::new(false))
     }
@@ -272,108 +348,321 @@ impl Query {
         if candidates.is_empty() {
             return Ok(());
         }
+        self.promote_candidates(&candidates, stop)
+    }
+
+    /// Scan through the watermark, then publish one key at a time.
+    ///
+    /// No watermark yet: the next start promotes. Scanning after it appears
+    /// would hold the appender across the whole chain.
+    fn promote_candidates(
+        &self,
+        candidates: &HashMap<[u8; 16], [u8; 32]>,
+        stop: &AtomicBool,
+    ) -> Result<(), QueryError> {
         let mut accs: HashMap<[u8; 16], Acc> = HashMap::new();
-        // Pin the indexed chain, scan it without the appender, then catch up
-        // under the lock. A candidate that write-behind plain-appended during
-        // the scan is replaced by this install, so the suffix has to include
-        // those blocks. A reorg of the pinned block discards the scan.
-        // No watermark yet: tip entry has not indexed a height. Scanning
-        // after it appears would hold the appender across the whole chain.
-        // The next start promotes.
-        let pin = match self.history_anchor(stop) {
-            Ok(Some(pin)) => pin,
-            Ok(None) => return Ok(()),
-            Err(StoreError::Cancelled(_)) => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let pin_h = pin.height;
-        let mut redo = false;
         let mut seen = Vec::new();
-        match self.scan_history_accs(&candidates, &mut accs, 1, pin_h, stop, &mut seen) {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(StoreError::Stale(_)) => redo = true,
-            Err(e) => return Err(e),
-        }
-        // Rebuild takes this owner before the appender. Taking it first keeps
-        // the install off a wipe.
-        let Some(_write) = self.begin_history_write(stop)? else {
-            return Ok(());
-        };
-        let now = match self.history_anchor(stop) {
-            Ok(pin) => pin,
-            Err(StoreError::Cancelled(_)) => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let now_h = now.as_ref().map(|pin| pin.height).unwrap_or(0);
-        // The pin header can be restored while a middle height was read from
-        // the other fork. Those rows are already in `accs`. The headers the
-        // scan actually read have to still be the confirmed ones.
-        let moved = history_scan_moved(&self.store, &seen)?;
-        if redo || moved || !history_anchor_holds(&self.store, Some(&pin), now.as_ref())? {
-            accs.clear();
-            match self.scan_history_accs(&candidates, &mut accs, 1, now_h, stop, &mut Vec::new()) {
-                Ok(true) => {}
-                Ok(false) => return Ok(()),
-                Err(StoreError::Stale(_)) => return Ok(()),
-                Err(e) => return Err(e),
+        let mut rescan = true;
+        let mut published = false;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
             }
-        } else if now_h > pin_h {
-            match self.scan_history_accs(
-                &candidates,
-                &mut accs,
-                pin_h.saturating_add(1),
-                now_h,
-                stop,
-                &mut Vec::new(),
-            ) {
-                Ok(true) => {}
-                Ok(false) => return Ok(()),
-                Err(StoreError::Stale(_)) => return Ok(()),
+            let anchor = match self.history_anchor(stop) {
+                Ok(Some(pin)) => pin,
+                Ok(None) => return Ok(()),
+                Err(StoreError::Cancelled(_)) => return Ok(()),
                 Err(e) => return Err(e),
+            };
+            if rescan {
+                accs.clear();
+                seen.clear();
+                match self.scan_history_accs(
+                    candidates,
+                    &mut accs,
+                    1,
+                    anchor.height,
+                    stop,
+                    &mut seen,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    Err(StoreError::Stale(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+                rescan = false;
             }
-        }
-        let freeze = self.freeze_sh_readers();
-        let installed = (|| -> Result<(), QueryError> {
-            let mut published = false;
-            for (prefix, acc) in &accs {
+            let Some(wm) = self.sh_indexed_through_height() else {
+                return Ok(());
+            };
+            let last = seen.last().map(|(height, _)| *height).unwrap_or(0);
+            if last > wm {
+                if history_scan_moved(&self.store, &seen)? {
+                    rescan = true;
+                    continue;
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                continue;
+            }
+            let tip = self.tip_height().map(|height| height.0).unwrap_or(0);
+            let pin = tip.saturating_sub(SH_UTXO_REORG_LAG).min(wm).min(last);
+            let gen = self.disconnect_gen.load(Ordering::Acquire);
+            let keys: Vec<([u8; 16], [u8; 32])> = candidates
+                .iter()
+                .map(|(prefix, key)| (*prefix, *key))
+                .collect();
+            let mut step = PromoStep::Next;
+            for (prefix, key) in keys {
                 #[cfg(all(debug_assertions, feature = "testutil"))]
                 run_history_row_hook();
-                // Shutdown joins this pass. A key already installed stays;
-                // the next start skips it.
                 if stop.load(Ordering::Relaxed) {
-                    break;
+                    return Ok(());
                 }
-                if acc.rows.len() < SH_MEGAKEY_MIN_FKS as usize {
-                    continue;
-                }
-                let Some(key) = candidates.get(prefix) else {
-                    continue;
-                };
-                let fks: Vec<Fk> = acc.rows.keys().copied().map(Fk).collect();
-                let creates = acc.rows.values().filter(|pays| **pays).count() as u32;
-                let stats = ShHistoryStats {
-                    tx_count: fks.len() as u32,
-                    funded_txo_count: acc.funded_n,
-                    funded_txo_sum: acc.funded_sum,
-                    spent_txo_count: acc.spent_n,
-                    spent_txo_sum: acc.spent_sum,
-                };
-                self.store
-                    .scripthash
-                    .install_history(key, &fks, creates, &stats)?;
-                if !published {
-                    self.store.publish_sh_history_schema()?;
-                    published = true;
+                match self.promote_one_key(
+                    candidates,
+                    &mut accs,
+                    prefix,
+                    key,
+                    &mut seen,
+                    pin,
+                    gen,
+                    stop,
+                    &mut published,
+                ) {
+                    Ok(PromoStep::Next) => {}
+                    Ok(other) => {
+                        step = other;
+                        break;
+                    }
+                    Err(e) => {
+                        self.mark_sh_degraded(&format!("scripthash history install: {e}"));
+                        return Err(e);
+                    }
                 }
             }
-            Ok(())
-        })();
-        freeze.release();
-        if let Err(e) = &installed {
-            self.mark_sh_degraded(&format!("scripthash history install: {e}"));
+            match step {
+                PromoStep::Next | PromoStep::Stop => return Ok(()),
+                PromoStep::RestartScan => rescan = true,
+                PromoStep::RestartPin => {}
+            }
         }
-        installed
+    }
+
+    /// Owner is held for this key only. The appender covers the catch-up and
+    /// the publish, not Class A and not the payload write.
+    #[allow(clippy::too_many_arguments)] // scan cursor, pin, generation, stop, and the publish bit
+    fn promote_one_key(
+        &self,
+        candidates: &HashMap<[u8; 16], [u8; 32]>,
+        accs: &mut HashMap<[u8; 16], Acc>,
+        prefix: [u8; 16],
+        key: [u8; 32],
+        seen: &mut Vec<(u32, Fk)>,
+        pin: u32,
+        gen: u64,
+        stop: &AtomicBool,
+        published: &mut bool,
+    ) -> Result<PromoStep, QueryError> {
+        let Some(_owner) = self.history_write_owner(stop)? else {
+            return Ok(PromoStep::Stop);
+        };
+        match self.catch_up_under_appender(candidates, accs, seen, gen, stop)? {
+            Catch::Stop => return Ok(PromoStep::Stop),
+            Catch::Mismatch => return Ok(PromoStep::RestartScan),
+            Catch::Restart => return Ok(PromoStep::RestartPin),
+            Catch::Ready => {}
+        }
+        let Some(acc) = accs.get(&prefix) else {
+            return Ok(PromoStep::Next);
+        };
+        let Some(script) = acc.script else {
+            return Ok(PromoStep::Next);
+        };
+        if acc.disordered
+            || acc.rows.len() < SH_MEGAKEY_MIN_FKS as usize
+            || self.store.scripthash.history_stats(&key)?.is_some()
+        {
+            return Ok(PromoStep::Next);
+        }
+        let (live, ckpt_rows, ckpt_fk) = acc.at_pin(pin);
+        let in_band =
+            ckpt_rows > 0 && utxo_track_keeps_pack(false, live, ckpt_rows, self.utxo_track_max());
+        let creates_at_pin: Vec<u64> = if in_band {
+            acc.rows
+                .iter()
+                .filter_map(|(fk, pays)| {
+                    if !pays {
+                        return None;
+                    }
+                    let height = acc.meta.get(fk).map(|row| row.0).unwrap_or(u32::MAX);
+                    (height <= pin).then_some(*fk)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut pack_fks = Vec::new();
+        if in_band {
+            for fk in &creates_at_pin {
+                if self.output_unspent_for_key(&script, Fk(*fk), pin)? {
+                    pack_fks.push(*fk);
+                }
+            }
+        }
+        let slot = if in_band {
+            let _appender = self.sh.appender.lock().unwrap();
+            if self.sh_degraded() || stop.load(Ordering::Relaxed) {
+                return Ok(PromoStep::Stop);
+            }
+            self.store
+                .scripthash
+                .reserve_promoted_pack(&key, &pack_fks)?
+        } else {
+            None
+        };
+        if let Some(slot) = &slot {
+            if let Err(e) = self
+                .store
+                .scripthash
+                .write_reserved_utxo(&key, slot, &pack_fks)
+            {
+                let _appender = self.sh.appender.lock().unwrap();
+                self.abandon_promoted(&key, Some(slot))?;
+                return Err(e);
+            }
+        }
+        let _appender = self.sh.appender.lock().unwrap();
+        if self.sh_degraded() || stop.load(Ordering::Relaxed) {
+            self.abandon_promoted(&key, slot.as_ref())?;
+            return Ok(PromoStep::Stop);
+        }
+        if history_scan_moved(&self.store, seen)? {
+            self.abandon_promoted(&key, slot.as_ref())?;
+            return Ok(PromoStep::RestartScan);
+        }
+        if self.disconnect_gen.load(Ordering::Acquire) != gen {
+            self.abandon_promoted(&key, slot.as_ref())?;
+            return Ok(PromoStep::RestartPin);
+        }
+        let Some(wm) = self.sh_indexed_through_height() else {
+            self.abandon_promoted(&key, slot.as_ref())?;
+            return Ok(PromoStep::Stop);
+        };
+        let last = seen.last().map(|(height, _)| *height).unwrap_or(0);
+        if last > wm {
+            self.abandon_promoted(&key, slot.as_ref())?;
+            return Ok(PromoStep::RestartPin);
+        }
+        if wm > last {
+            match self.scan_history_accs(candidates, accs, last.saturating_add(1), wm, stop, seen) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.abandon_promoted(&key, slot.as_ref())?;
+                    return Ok(PromoStep::Stop);
+                }
+                Err(StoreError::Stale(_)) => {
+                    self.abandon_promoted(&key, slot.as_ref())?;
+                    return Ok(PromoStep::RestartScan);
+                }
+                Err(e) => {
+                    self.abandon_promoted(&key, slot.as_ref())?;
+                    return Err(e);
+                }
+            }
+        }
+        let Some(acc) = accs.get(&prefix) else {
+            self.abandon_promoted(&key, slot.as_ref())?;
+            return Ok(PromoStep::Next);
+        };
+        if acc.disordered || acc.rows.len() < SH_MEGAKEY_MIN_FKS as usize {
+            self.abandon_promoted(&key, slot.as_ref())?;
+            return Ok(PromoStep::Next);
+        }
+        let fks: Vec<Fk> = acc.rows.keys().copied().map(Fk).collect();
+        let creates = acc.rows.values().filter(|pays| **pays).count() as u32;
+        let stats = ShHistoryStats {
+            tx_count: fks.len() as u32,
+            funded_txo_count: acc.funded_n,
+            funded_txo_sum: acc.funded_sum,
+            spent_txo_count: acc.spent_n,
+            spent_txo_sum: acc.spent_sum,
+        };
+        let ckpt = if in_band {
+            Some(utxo_install_ckpt(
+                slot.as_ref(),
+                &pack_fks,
+                ckpt_fk,
+                pin,
+                ckpt_rows,
+            )?)
+        } else {
+            None
+        };
+        if let Err(e) =
+            self.store
+                .scripthash
+                .install_history(&key, &fks, creates, &stats, ckpt.as_ref())
+        {
+            self.abandon_promoted(&key, slot.as_ref())?;
+            return Err(e);
+        }
+        if !*published {
+            self.store.publish_sh_history_schema()?;
+            *published = true;
+        }
+        Ok(PromoStep::Next)
+    }
+
+    fn abandon_promoted(
+        &self,
+        key: &[u8; 32],
+        slot: Option<&ReservedUtxo>,
+    ) -> Result<(), QueryError> {
+        if let Some(slot) = slot {
+            self.store.scripthash.abandon_reserved_utxo(key, slot)?;
+        }
+        Ok(())
+    }
+
+    /// Catch-up through the watermark. The caller holds the build owner.
+    /// This holds the appender and drops it before returning.
+    fn catch_up_under_appender(
+        &self,
+        candidates: &HashMap<[u8; 16], [u8; 32]>,
+        accs: &mut HashMap<[u8; 16], Acc>,
+        seen: &mut Vec<(u32, Fk)>,
+        gen: u64,
+        stop: &AtomicBool,
+    ) -> Result<Catch, QueryError> {
+        let _appender = self.sh.appender.lock().unwrap();
+        if self.sh_degraded() || stop.load(Ordering::Relaxed) {
+            return Ok(Catch::Stop);
+        }
+        if self.disconnect_gen.load(Ordering::Acquire) != gen {
+            return Ok(Catch::Restart);
+        }
+        if history_scan_moved(&self.store, seen)? {
+            return Ok(Catch::Mismatch);
+        }
+        let Some(wm) = self.sh_indexed_through_height() else {
+            return Ok(Catch::Stop);
+        };
+        let last = seen.last().map(|(height, _)| *height).unwrap_or(0);
+        if last > wm {
+            return Ok(Catch::Restart);
+        }
+        if wm > last {
+            match self.scan_history_accs(candidates, accs, last.saturating_add(1), wm, stop, seen) {
+                Ok(true) => {}
+                Ok(false) => return Ok(Catch::Stop),
+                Err(StoreError::Stale(_)) => return Ok(Catch::Mismatch),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Catch::Ready)
     }
 
     /// Build owner plus the appender. `None` when this pass must not write.
@@ -498,7 +787,7 @@ impl Query {
             if n == 0 {
                 return Ok(None);
             }
-            return Ok(Some(HistoryAnchor { height, header_fk }));
+            return Ok(Some(HistoryAnchor { height }));
         }
     }
 
@@ -543,7 +832,7 @@ impl Query {
             };
             for i in 0..n {
                 let fk = Fk(first.0.saturating_add(u64::from(i)));
-                self.scan_history_tx(candidates, accs, fk, genesis)?;
+                self.scan_history_tx(candidates, accs, fk, genesis, h)?;
             }
         }
         Ok(true)
@@ -555,6 +844,7 @@ impl Query {
         accs: &mut HashMap<[u8; 16], Acc>,
         fk: Fk,
         genesis: Option<Fk>,
+        height: u32,
     ) -> Result<(), QueryError> {
         let (_tx, outs) = self.store.get_tx_meta_and_outputs(fk)?;
         let is_genesis = Some(fk) == genesis;
@@ -569,7 +859,9 @@ impl Query {
                 continue;
             }
             if !is_genesis {
-                accs.entry(prefix).or_default().note_fund(fk, out.value)?;
+                accs.entry(prefix)
+                    .or_default()
+                    .note_fund(fk, out.value, height, &hash)?;
             }
         }
         if is_genesis {
@@ -593,7 +885,9 @@ impl Query {
             if !candidates.contains_key(&prefix) {
                 continue;
             }
-            accs.entry(prefix).or_default().note_spend(fk, out.value)?;
+            accs.entry(prefix)
+                .or_default()
+                .note_spend(fk, out.value, height, &hash)?;
         }
         Ok(())
     }
@@ -601,27 +895,20 @@ impl Query {
 
 struct HistoryAnchor {
     height: u32,
-    header_fk: Fk,
 }
 
-/// The unlocked scan is still the indexed chain when `pinned` is absent, or
-/// when that height is still confirmed under the same header and the chain
-/// has not rewound past it.
-fn history_anchor_holds(
-    store: &Store,
-    pinned: Option<&HistoryAnchor>,
-    now: Option<&HistoryAnchor>,
-) -> Result<bool, StoreError> {
-    let Some(pinned) = pinned else {
-        return Ok(true);
-    };
-    let Some(now) = now else {
-        return Ok(false);
-    };
-    if now.height < pinned.height {
-        return Ok(false);
-    }
-    Ok(store.confirmed.get(Height(pinned.height))? == Some(pinned.header_fk))
+enum PromoStep {
+    Next,
+    RestartScan,
+    RestartPin,
+    Stop,
+}
+
+enum Catch {
+    Ready,
+    Stop,
+    Mismatch,
+    Restart,
 }
 
 /// A scanned height now confirms a different header. The unlocked pass mixed

@@ -201,7 +201,12 @@ impl Query {
         Ok((kept, ckpt_fk, rows))
     }
 
-    fn output_unspent_for_key(&self, key: &[u8; 32], fk: Fk, pin: u32) -> Result<bool, QueryError> {
+    pub(crate) fn output_unspent_for_key(
+        &self,
+        key: &[u8; 32],
+        fk: Fk,
+        pin: u32,
+    ) -> Result<bool, QueryError> {
         let (_tx, outputs) = self.store.get_tx_meta_and_outputs(fk)?;
         for (vout, output) in outputs.iter().enumerate() {
             if rbitcoin_store::script_hash(&output.script) != *key
@@ -242,7 +247,6 @@ impl Query {
             this.store
                 .scripthash
                 .utxo_reseed_ready(key, this.utxo_track_max())
-                .map_err(QueryError::from)
         };
         let slot = {
             let _appender = self.sh.appender.lock().unwrap();

@@ -277,6 +277,7 @@ fn popped_free_link_out_of_range_is_corrupt() {
 /// A side-file pack is a raw delta stream. The body `u16` prefix cannot name
 /// this many fks, so the count lives beside the slab.
 #[test]
+#[allow(clippy::cognitive_complexity)] // one side-file round trip past the u16 prefix
 fn utxo_side_file_roundtrips_past_65535_fks() {
     use rbitcoin_store::scripthash::{ScriptHashTable, SH_UTXO_FILE};
     use rbitcoin_store::scripthash_layout::{unpack8, ShHeadValue, SH_PREFIX_PAGE};
@@ -393,7 +394,7 @@ fn rebuild_drops_the_utxo_side_file_and_the_history_mark() {
     };
     store
         .scripthash
-        .install_history(&[0x41; 32], &rows, n, &stats)
+        .install_history(&[0x41; 32], &rows, n, &stats, None)
         .unwrap();
     let band: Vec<u64> = (1..=200).collect();
     store.scripthash.write_utxo_side_pack(&band).unwrap();
@@ -411,14 +412,14 @@ fn rebuild_drops_the_utxo_side_file_and_the_history_mark() {
 
     store
         .scripthash
-        .install_history(&[0x42; 32], &rows, n, &stats)
+        .install_history(&[0x42; 32], &rows, n, &stats, None)
         .unwrap();
     assert!(store.scripthash.history_marked());
     assert_synced_utxo_side(&dir);
     assert!(dir.join(SH_HISTORY_MARK).is_file());
     drop(store);
 
-    let store = rbitcoin_store::Store::create_tiny(&dir.join("rebuild")).unwrap();
+    let store = rbitcoin_store::Store::create_tiny(dir.join("rebuild")).unwrap();
     let rebuild = dir.join("rebuild");
     std::fs::File::create(rebuild.join(SH_UTXO_FILE)).unwrap();
     std::fs::File::create(rebuild.join(SH_HISTORY_MARK)).unwrap();
@@ -465,7 +466,7 @@ fn history_mark_persists_the_utxo_side_allocator() {
     };
     store
         .scripthash
-        .install_history(&[0x61; 32], &rows, n, &stats)
+        .install_history(&[0x61; 32], &rows, n, &stats, None)
         .unwrap();
     assert_synced_utxo_side(&dir);
     let band: Vec<u64> = (1..=200).collect();
@@ -495,6 +496,7 @@ fn history_mark_persists_the_utxo_side_allocator() {
 /// 256 create fks stay in a body slab. 257 spills to the side file and stays
 /// there through 200. 128 returns to a body slab.
 #[test]
+#[allow(clippy::cognitive_complexity)] // spill at 257, stay through 200, return at 128
 fn utxo_storage_band_spills_at_257_and_returns_at_128() {
     use rbitcoin_primitives::Fk;
     use rbitcoin_store::scripthash::SH_UTXO_FILE;
@@ -516,7 +518,7 @@ fn utxo_storage_band_spills_at_257_and_returns_at_128() {
     let key = [0x51; 32];
     store
         .scripthash
-        .install_history(&key, &rows, n, &stats)
+        .install_history(&key, &rows, n, &stats, None)
         .unwrap();
     let creates = store.scripthash.entry_count();
     let body_at_history = store.scripthash.ovf_file().logical_len();
@@ -673,6 +675,7 @@ fn utxo_track_band_hysteresis() {
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .unwrap();
     store
@@ -688,6 +691,7 @@ fn utxo_track_band_hysteresis() {
                 spent_txo_count: 0,
                 spent_txo_sum: 0,
             },
+            None,
         )
         .unwrap();
     for key in [keep, drop] {
@@ -745,7 +749,7 @@ fn stamp_records_the_page_that_holds_ckpt_fk() {
     let key = [0x61; 32];
     store
         .scripthash
-        .install_history(&key, &rows, n, &stats)
+        .install_history(&key, &rows, n, &stats, None)
         .unwrap();
     store
         .scripthash
@@ -777,7 +781,7 @@ fn install_numbered(store: &rbitcoin_store::Store, key: &[u8; 32], n: u32) {
     let rows: Vec<Fk> = (1..=u64::from(n)).map(Fk).collect();
     store
         .scripthash
-        .install_history(key, &rows, n, &history_of(n))
+        .install_history(key, &rows, n, &history_of(n), None)
         .expect("history install");
 }
 
@@ -850,7 +854,7 @@ fn install_history_retires_the_replaced_page() {
     let again: Vec<Fk> = (10_000..10_000 + u64::from(n)).map(Fk).collect();
     store
         .scripthash
-        .install_history(&key, &again, n, &history_of(n))
+        .install_history(&key, &again, n, &history_of(n), None)
         .unwrap();
     assert_ne!(
         free_head_at(&store, &key, SH_PAGE_SLAB_CLASS),
