@@ -318,6 +318,20 @@ async fn unix_bind_replaces_only_a_stale_socket() {
     let err = start().await.err().expect("a symlinked lock is refused");
     assert!(err.contains("s.sock.lock"), "{err}");
     assert!(!elsewhere.exists(), "the open created the link's target");
+
+    // A pipe without a reader is refused, not waited for.
+    std::fs::remove_file(&lock_path).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&lock_path)
+        .status();
+    assert!(made.unwrap().success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = sock.clone();
+    std::thread::spawn(move || {
+        tx.send(rbitcoin_rpc::server::bind_unix_mode(&path, 0o600).is_err())
+    });
+    let refused = rx.recv_timeout(Duration::from_secs(10));
+    assert_eq!(refused, Ok(true), "the open waited for a reader");
 }
 
 /// Smoke-tests TCP RPC (`getblockcount`, `help`, `getmempoolinfo`,

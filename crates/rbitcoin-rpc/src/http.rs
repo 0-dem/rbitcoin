@@ -71,7 +71,8 @@ fn lock_socket_path(path: &std::path::Path) -> std::io::Result<std::fs::File> {
         .truncate(false)
         .write(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        // The open must not wait for the reader of a pipe someone put there.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&name)
         .map_err(named)?;
     match file.try_lock() {
