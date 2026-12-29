@@ -4,7 +4,7 @@
 
 use rbitcoin_primitives::{Fk, Height};
 use rbitcoin_query::testutil::FixtureChain;
-use rbitcoin_query::TxApply;
+use rbitcoin_query::{ChainView, TxApply};
 use rbitcoin_store::scripthash_pages::ShHistoryStats;
 use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
 use rbitcoin_store::{script_hash, HeaderRecord, InputRecord, OutputRecord, TxRecord};
@@ -388,4 +388,103 @@ fn repack_repairs_a_stale_page_word_without_rewriting_the_pack() {
         0,
         "ckpt_fk is on the last page, so the page word is 0"
     );
+}
+
+fn view_at(q: &rbitcoin_query::Query, h: u32) -> ChainView {
+    let header_fk = q.store.confirmed.get(Height(h)).unwrap().expect("header");
+    let header = q.store.get_header(header_fk).unwrap();
+    ChainView {
+        height: Height(h),
+        hash: header.hash,
+        header_fk,
+    }
+}
+
+/// `?asof=` between the checkpoint and the watermark still omits a coin the
+/// pack left out. The history walk would have returned it.
+#[test]
+fn checkpoint_asof_below_the_watermark_uses_the_pack() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-asof-pack");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x51];
+    let other = vec![0x52];
+    let sh = script_hash(&script);
+    connect_heights(&q, 8, |h| {
+        if h <= 1 {
+            (script.clone(), 1)
+        } else {
+            (other.clone(), 1)
+        }
+    });
+    let live = [fk_of(&q, 0), fk_of(&q, 1)];
+    install_padded(&q, &sh, &live, 2);
+    let packed = live[0].0.min(live[1].0);
+    let ckpt_fk = live[0].0.max(live[1].0);
+    q.store
+        .scripthash
+        .replace_utxo_checkpoint(&sh, &[packed], ckpt_fk, 1, 2)
+        .unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(7));
+    let coins = q.scripthash_listunspent_in(&sh, &view_at(&q, 4)).unwrap();
+    assert_eq!(coins.len(), 1, "asof above the checkpoint reads the pack");
+    assert_eq!(coins[0].create_tx_fk.0, packed);
+}
+
+/// A create confirmed above the history watermark is still unspent. The pack
+/// and the durable tail do not name it yet.
+#[test]
+fn checkpoint_listunspent_includes_a_create_above_the_watermark() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-gap-create");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x51];
+    let other = vec![0x52];
+    let sh = script_hash(&script);
+    let mut prev = Fk::NULL;
+    let mut parent = None;
+    for h in [0u32, 1] {
+        let (header, ta) = coinbase(h, prev, parent, script.clone(), 1);
+        parent = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+    let fillers = (SH_MEGAKEY_MIN_FKS - 2) as u8;
+    let txs: Vec<TxApply> = (0..fillers).map(|n| tx_at(2, n, other.clone())).collect();
+    let (header, _) = coinbase(2, prev, parent, other.clone(), 1);
+    parent = Some(header.hash);
+    prev = q.connect_block(Height(2), &header, &txs).unwrap();
+    let (header, ta) = coinbase(3, prev, parent, script.clone(), 1);
+    q.connect_block(Height(3), &header, &[ta]).unwrap();
+    q.apply_sh_pending().unwrap();
+    let mut rows = vec![fk_of(&q, 0), fk_of(&q, 1)];
+    rows.extend((0..fillers).map(|n| fk_of_n(&q, 2, n)));
+    rows.sort_by_key(|fk| fk.0);
+    let stats = ShHistoryStats {
+        tx_count: rows.len() as u32,
+        funded_txo_count: 2,
+        funded_txo_sum: 2,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    q.store
+        .scripthash
+        .install_history(&sh, &rows, 2, &stats)
+        .unwrap();
+    let ckpt_fk = rows[1].0;
+    q.store
+        .scripthash
+        .replace_utxo_checkpoint(&sh, &[fk_of(&q, 0).0, fk_of(&q, 1).0], ckpt_fk, 1, 2)
+        .unwrap();
+    q.set_sh_indexed_through_height(Some(2));
+    let gap = fk_of(&q, 3);
+    assert!(
+        !q.store.scripthash.create_fks(&sh).unwrap().contains(&gap),
+        "the gap create is not on the history list"
+    );
+    let coins = q.scripthash_listunspent_in(&sh, &view_at(&q, 3)).unwrap();
+    assert!(
+        coins.iter().any(|coin| coin.create_tx_fk == gap),
+        "listunspent folds the create confirmed above the watermark"
+    );
+    assert_eq!(coins.len(), 3);
 }

@@ -1712,10 +1712,24 @@ impl Query {
         scripthash: &[u8; 32],
         view_height: u32,
     ) -> Result<(Vec<Fk>, rbitcoin_store::scripthash_pages::ShStatDelta), QueryError> {
-        let empty = rbitcoin_store::scripthash_pages::ShStatDelta::default();
         let Some(indexed) = self.sh_indexed_through_height() else {
-            return Ok((Vec::new(), empty));
+            return Ok((
+                Vec::new(),
+                rbitcoin_store::scripthash_pages::ShStatDelta::default(),
+            ));
         };
+        self.history_gap_after(scripthash, indexed, view_height)
+    }
+
+    /// Rows in `(indexed, view_height]`. `indexed` is the watermark copied
+    /// with the history header. This does not read the live watermark.
+    pub(crate) fn history_gap_after(
+        &self,
+        scripthash: &[u8; 32],
+        indexed: u32,
+        view_height: u32,
+    ) -> Result<(Vec<Fk>, rbitcoin_store::scripthash_pages::ShStatDelta), QueryError> {
+        let empty = rbitcoin_store::scripthash_pages::ShStatDelta::default();
         if view_height <= indexed {
             return Ok((Vec::new(), empty));
         }

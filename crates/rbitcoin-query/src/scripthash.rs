@@ -3096,43 +3096,55 @@ impl Query {
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<ScriptHashChainStats, QueryError> {
-        // Header and watermark move under one publish sequence. A torn pair
-        // retries instead of adding the block twice or leaving it out.
-        self.read_stable_sh_publish(|q| q.history_totals_paired(scripthash, view))
+        // The closure copies the header, the watermark, and the last fk.
+        // Gap blocks are decoded after it, from that watermark.
+        let Some(head) =
+            self.read_stable_sh_publish(|q| q.history_totals_head(scripthash, view))?
+        else {
+            let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
+            return self.history_stats_from_rows(scripthash, view);
+        };
+        let indexed = head.watermark.unwrap_or(view.height.0);
+        let (rows, delta) = self.history_gap_after(scripthash, indexed, view.height.0)?;
+        // A lagging watermark replays blocks already on the page. A row
+        // at or below the copied tail is that replay, so recompute.
+        if rows.iter().any(|fk| fk.0 <= head.last_fk) {
+            let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
+            return self.history_stats_from_rows(scripthash, view);
+        }
+        let mut stats = rbitcoin_store::scripthash_pages::sh_history_apply(&head.stored, &delta)?;
+        let added = u32::try_from(rows.len())
+            .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
+        stats.tx_count = head
+            .stored
+            .tx_count
+            .checked_add(added)
+            .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
+        Ok(chain_stats_from_header(&stats))
     }
 
-    fn history_totals_paired(
+    fn history_totals_head(
         &self,
         scripthash: &[u8; 32],
         view: &ChainView,
-    ) -> Result<ScriptHashChainStats, QueryError> {
-        if self.history_indexed_covers(view) {
-            let stored = self
-                .history_stats_of(scripthash)?
-                .ok_or(StoreError::Corrupt("invariant: SH history header missing"))?;
-            let (rows, delta) = self.history_gap(scripthash, view.height.0)?;
-            // A lagging watermark replays blocks already on the page. A row
-            // at or below the tail is either that replay or an out-of-order
-            // fk. Either way the header-plus-gap sum is wrong, so recompute.
-            let newest = self
-                .sh_last_create_fk(scripthash)?
-                .map(|fk| fk.0)
-                .unwrap_or(0);
-            if rows.iter().any(|fk| fk.0 <= newest) {
-                let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
-                return self.history_stats_from_rows(scripthash, view);
-            }
-            let mut stats = rbitcoin_store::scripthash_pages::sh_history_apply(&stored, &delta)?;
-            let added = u32::try_from(rows.len())
-                .map_err(|_| StoreError::Corrupt("scripthash history stat overflow"))?;
-            stats.tx_count = stored
-                .tx_count
-                .checked_add(added)
-                .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
-            return Ok(chain_stats_from_header(&stats));
+    ) -> Result<Option<HistoryTotalsHead>, QueryError> {
+        if !self.history_indexed_covers(view) {
+            return Ok(None);
         }
-        let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
-        self.history_stats_from_rows(scripthash, view)
+        let stored = self
+            .history_stats_of(scripthash)?
+            .ok_or(StoreError::Corrupt("invariant: SH history header missing"))?;
+        let last_fk = self
+            .store
+            .scripthash
+            .last_create_fk(scripthash)?
+            .map(|fk| fk.0)
+            .unwrap_or(0);
+        Ok(Some(HistoryTotalsHead {
+            stored,
+            last_fk,
+            watermark: self.sh_indexed_through_height(),
+        }))
     }
 
     fn history_stats_from_rows(
@@ -3867,9 +3879,9 @@ impl Query {
             if cap > 0 && live > cap {
                 return Err(StoreError::ShCreatesCap { creates: live, cap });
             }
-            if let Some(coins) = self.history_utxos_from_checkpoint(scripthash, view)? {
-                return Ok(coins);
-            }
+        }
+        if let Some(coins) = self.history_utxos_from_checkpoint(scripthash, view)? {
+            return Ok(coins);
         }
         let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
         let items = self.history_confirmed_items(scripthash, view)?;
@@ -3883,43 +3895,103 @@ impl Query {
 
     /// Pack plus tail when `view` is at or above the checkpoint. `None` falls
     /// back to the history walk. A stale `ckpt_page` queues one repack.
+    ///
+    /// The header, the tail, the watermark, and the list's last fk are one
+    /// publish. Gap rows above that watermark are folded after the closure.
+    /// A gap fk at or below the copied last fk is a replay, and this falls
+    /// back. The pack read is outside the closure. One moved sequence retries
+    /// that copy.
     fn history_utxos_from_checkpoint(
         &self,
         scripthash: &[u8; 32],
         view: &ChainView,
     ) -> Result<Option<Vec<ScriptHashUtxo>>, QueryError> {
-        let stamp = self.store.scripthash.utxo_ckpt_stamp(scripthash)?;
-        if stamp.height == u32::MAX || view.height.0 < stamp.height {
-            return Ok(None);
+        let mut attempt = 0u8;
+        loop {
+            let snap = self.read_stable_sh_publish(|q| q.ckpt_publish_snap(scripthash))?;
+            let seq = self
+                .sh
+                .publish_seq
+                .load(std::sync::atomic::Ordering::Acquire);
+            if snap.stamp.height == u32::MAX || view.height.0 < snap.stamp.height {
+                return Ok(None);
+            }
+            let Some(tail) = snap.tail else {
+                self.utxo_ckpt
+                    .try_push(scripthash, crate::utxo_ckpt::UtxoCkptOp::Repack);
+                return Ok(None);
+            };
+            let indexed = snap.watermark.unwrap_or(view.height.0);
+            let (gap, _) = self.history_gap_after(scripthash, indexed, view.height.0)?;
+            if gap.iter().any(|fk| fk.0 <= snap.last_fk) {
+                return Ok(None);
+            }
+            let pack = self.store.scripthash.read_utxo_checkpoint(scripthash)?;
+            if self.sh_publish_unchanged(seq) || attempt == 1 {
+                return self.ckpt_utxos_from_parts(
+                    scripthash,
+                    view,
+                    snap.stamp.fk,
+                    &pack.fks,
+                    &tail,
+                    &gap,
+                );
+            }
+            attempt = 1;
         }
-        let Some(tail) = self
+    }
+
+    /// Header, tail, watermark, and last fk from one even `publish_seq`.
+    fn ckpt_publish_snap(&self, scripthash: &[u8; 32]) -> Result<CkptPublish, QueryError> {
+        let stamp = self.store.scripthash.utxo_ckpt_stamp(scripthash)?;
+        let tail = if stamp.height == u32::MAX {
+            None
+        } else {
+            self.store
+                .scripthash
+                .utxo_tail_fks(scripthash, stamp.fk, stamp.page)?
+        };
+        let last_fk = self
             .store
             .scripthash
-            .utxo_tail_fks(scripthash, stamp.fk, stamp.page)?
-        else {
-            self.utxo_ckpt
-                .try_push(scripthash, crate::utxo_ckpt::UtxoCkptOp::Repack);
-            return Ok(None);
-        };
-        let pack = self.store.scripthash.read_utxo_checkpoint(scripthash)?;
+            .last_create_fk(scripthash)?
+            .map(|fk| fk.0)
+            .unwrap_or(0);
+        Ok(CkptPublish {
+            stamp,
+            tail,
+            last_fk,
+            watermark: self.sh_indexed_through_height(),
+        })
+    }
+
+    fn ckpt_utxos_from_parts(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        ckpt_fk: u64,
+        pack: &[Fk],
+        tail: &[Fk],
+        gap: &[Fk],
+    ) -> Result<Option<Vec<ScriptHashUtxo>>, QueryError> {
         let mut out = Vec::new();
-        for fk in pack.fks {
-            if fk.0 > stamp.fk {
+        for fk in pack {
+            if fk.0 > ckpt_fk {
                 continue;
             }
-            let Some(height) = self.store.tx_height_get(fk)? else {
+            let Some(height) = self.store.tx_height_get(*fk)? else {
                 continue;
             };
-            self.push_unspent_output(scripthash, fk, i64::from(height), view.height.0, &mut out)?;
+            self.push_unspent_output(scripthash, *fk, i64::from(height), view.height.0, &mut out)?;
         }
-        for fk in tail {
-            let Some(height) = self.store.tx_height_get(fk)? else {
+        for fk in tail.iter().chain(gap.iter()) {
+            let Some(height) = self.store.tx_height_get(*fk)? else {
                 continue;
             };
             if height > view.height.0 {
                 continue;
             }
-            self.push_unspent_output(scripthash, fk, i64::from(height), view.height.0, &mut out)?;
+            self.push_unspent_output(scripthash, *fk, i64::from(height), view.height.0, &mut out)?;
         }
         out.sort_by(|a, b| a.height.cmp(&b.height).then(a.tx_pos.cmp(&b.tx_pos)));
         Ok(Some(out))
@@ -3988,6 +4060,20 @@ impl Query {
         };
         self.chain_stats_from_joined(&recs.joined)
     }
+}
+
+struct CkptPublish {
+    stamp: rbitcoin_store::scripthash::UtxoCkptStamp,
+    /// `None` when the checkpoint is `NONE` or the page word is stale.
+    tail: Option<Vec<Fk>>,
+    last_fk: u64,
+    watermark: Option<u32>,
+}
+
+struct HistoryTotalsHead {
+    stored: rbitcoin_store::scripthash_pages::ShHistoryStats,
+    last_fk: u64,
+    watermark: Option<u32>,
 }
 
 /// The confirmed history of one script as of a pinned view, handed out in
