@@ -1112,6 +1112,16 @@ fn check_sh_caps_overlay_and_read_budget() {
     assert_eq!(ready(&["--utxo-track-max", "0"]).utxo_track_max, 0);
     assert_eq!(ready(&["--utxo-track-max", "4096"]).utxo_track_max, 4096);
     assert_eq!(
+        ready(&["--utxos-limit", "5000"]).utxo_track_max,
+        5000,
+        "an omitted track ceiling follows a higher Esplora limit"
+    );
+    assert_eq!(
+        ready(&["--utxos-limit", "5000", "--utxo-track-max", "2000"]).utxo_track_max,
+        2000,
+        "an explicit track ceiling stays"
+    );
+    assert_eq!(
         NodeConfig::default().utxo_track_max,
         rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT
     );

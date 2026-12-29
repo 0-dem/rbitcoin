@@ -307,6 +307,55 @@ fn esplora_utxo_limit_is_not_the_electrum_create_cap() {
     assert!(q.utxo_serve_refusal(&sh, &view).unwrap().is_none());
 }
 
+/// A dense `ver=3` key (`U * 4 >= N`) has no pack. Esplora still returns the
+/// coins when `U` is inside `--utxos-limit`, including `0`. Electrum still
+/// stops at `--max-sh-creates` against `U`. The walk does not read
+/// `spent.body` when the header spent count is zero.
+#[test]
+fn dense_history_serves_under_the_esplora_limit() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-dense");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let n = 300u32;
+    let script = vec![0x51];
+    let sh = script_hash(&script);
+    connect_heights(&q, n, |_| (script.clone(), 1));
+    let rows: Vec<Fk> = (0..n).map(|h| fk_of(&q, h)).collect();
+    q.store
+        .scripthash
+        .install_history(
+            &sh,
+            &rows,
+            n,
+            &ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: n,
+                funded_txo_sum: i64::from(n),
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+            None,
+        )
+        .unwrap();
+    q.set_max_sh_creates(100);
+    q.set_utxos_limit(0);
+    q.set_heavy_sh_creates(50);
+    let view = q.pin_sh_chain_view().unwrap().expect("view");
+    let mut slot = None;
+    let served = q
+        .scripthash_confirmed_utxos(&sh, &mut slot, &view, false)
+        .unwrap();
+    assert_eq!(served.len(), n as usize);
+    let err = q.scripthash_listunspent(&sh).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            rbitcoin_store::StoreError::ShCreatesCap { cap: 100, .. }
+        ),
+        "Electrum still caps dense U: {err}"
+    );
+}
+
 /// A `ver=3` key with no pack is admitted on its create count. A spend-heavy
 /// `tx_count` does not refuse it.
 #[test]

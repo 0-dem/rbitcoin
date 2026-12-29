@@ -2198,6 +2198,31 @@ fn extent_with_tail_and_neighbour(
     (base, tail, neighbour, neighbour_ents, n)
 }
 
+/// A linked tail is still an index: page 0 is the extent base, and the last
+/// index is the tail page. A full-list read is not required to find the
+/// overflow fk.
+#[test]
+fn open_extent_span_indexes_a_linked_tail() {
+    let (_dir, t) = sh_tiny();
+    let mut sh = [0u8; 32];
+    sh[0] = 0x21;
+    sh[1] = 0xe1;
+    let (base, tail, _, _, n) = extent_with_tail_and_neighbour(&t, sh);
+    let span = t
+        .open_extent_span(&sh)
+        .unwrap()
+        .expect("a linked tail stays seekable");
+    assert_eq!(span.base, base);
+    assert_eq!(span.n_pages, 2, "extent_n does not swallow the tail");
+    assert!(span.page_count() > span.n_pages);
+    let last_index = span.page_count() - 1;
+    let last = t.extent_span_page(&sh, &span, last_index).unwrap();
+    assert_eq!(last, vec![Fk(n as u64 + 1)]);
+    assert_eq!(span.page_off(last_index), Some(tail));
+    let first = t.extent_span_page(&sh, &span, 0).unwrap();
+    assert_eq!(first.first().copied(), Some(Fk(1)));
+}
+
 /// The chain ends in a linked tail, and the page right after the extent is
 /// freed (a disconnect that empties the neighbour's list) and then taken by
 /// the next overflow page. That page links after the tail, so extent_n

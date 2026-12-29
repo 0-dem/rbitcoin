@@ -111,12 +111,18 @@ fn run_history_row_hook() {
 #[cfg(all(debug_assertions, feature = "testutil"))]
 use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
+struct Row {
+    pays: bool,
+    height: u32,
+    fund: u32,
+    spend: u32,
+}
+
 #[derive(Default)]
 struct Acc {
-    /// Paying transactions are `true`. A spend-only row is `false`.
-    rows: BTreeMap<u64, bool>,
-    /// Height, funded outputs, and spent outputs of each row.
-    meta: BTreeMap<u64, (u32, u32, u32)>,
+    /// One row per confirmed fk. Height and output counts live here so the
+    /// pin, chosen after the scan, does not need a second map.
+    rows: BTreeMap<u64, Row>,
     /// A later confirmed fk fell below an earlier one. The row map is sorted,
     /// so this is the only record of that inversion.
     disordered: bool,
@@ -156,11 +162,16 @@ impl Acc {
     ) -> Result<(), StoreError> {
         self.remember_script(script);
         self.note_order(fk);
-        self.rows.insert(fk.0, true);
-        let entry = self.meta.entry(fk.0).or_insert((height, 0, 0));
-        entry.0 = height;
-        entry.1 = entry
-            .1
+        let entry = self.rows.entry(fk.0).or_insert(Row {
+            pays: false,
+            height,
+            fund: 0,
+            spend: 0,
+        });
+        entry.pays = true;
+        entry.height = height;
+        entry.fund = entry
+            .fund
             .checked_add(1)
             .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
         self.funded_n = self
@@ -185,11 +196,15 @@ impl Acc {
     ) -> Result<(), StoreError> {
         self.remember_script(script);
         self.note_order(fk);
-        self.rows.entry(fk.0).or_insert(false);
-        let entry = self.meta.entry(fk.0).or_insert((height, 0, 0));
-        entry.0 = height;
-        entry.2 = entry
-            .2
+        let entry = self.rows.entry(fk.0).or_insert(Row {
+            pays: false,
+            height,
+            fund: 0,
+            spend: 0,
+        });
+        entry.height = height;
+        entry.spend = entry
+            .spend
             .checked_add(1)
             .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
         self.spent_n = self
@@ -211,16 +226,13 @@ impl Acc {
         let mut spent = 0u32;
         let mut rows = 0u32;
         let mut ckpt_fk = 0u64;
-        for fk in self.rows.keys() {
-            let Some(&(height, fund_n, spend_n)) = self.meta.get(fk) else {
-                continue;
-            };
-            if height > pin {
+        for (fk, row) in &self.rows {
+            if row.height > pin {
                 continue;
             }
             rows = rows.saturating_add(1);
-            funded = funded.saturating_add(fund_n);
-            spent = spent.saturating_add(spend_n);
+            funded = funded.saturating_add(row.fund);
+            spent = spent.saturating_add(row.spend);
             ckpt_fk = *fk;
         }
         (funded.saturating_sub(spent), rows, ckpt_fk)
@@ -445,8 +457,9 @@ impl Query {
             }
             match step {
                 PromoStep::Next | PromoStep::Stop => return Ok(()),
-                PromoStep::RestartScan => rescan = true,
-                PromoStep::RestartPin => {}
+                PromoStep::RestartScan | PromoStep::RestartPin => {
+                    rescan = matches!(step, PromoStep::RestartScan);
+                }
             }
         }
     }
@@ -493,13 +506,7 @@ impl Query {
         let creates_at_pin: Vec<u64> = if in_band {
             acc.rows
                 .iter()
-                .filter_map(|(fk, pays)| {
-                    if !pays {
-                        return None;
-                    }
-                    let height = acc.meta.get(fk).map(|row| row.0).unwrap_or(u32::MAX);
-                    (height <= pin).then_some(*fk)
-                })
+                .filter_map(|(fk, row)| (row.pays && row.height <= pin).then_some(*fk))
                 .collect()
         } else {
             Vec::new()
@@ -513,76 +520,38 @@ impl Query {
             }
         }
         let slot = if in_band {
-            let _appender = self.sh.appender.lock().unwrap();
-            if self.sh_degraded() || stop.load(Ordering::Relaxed) {
-                return Ok(PromoStep::Stop);
+            match self.reserve_promoted_pack(&key, &pack_fks, stop)? {
+                ReservedPack::Stop => return Ok(PromoStep::Stop),
+                ReservedPack::Slot(slot) => slot,
             }
-            self.store
-                .scripthash
-                .reserve_promoted_pack(&key, &pack_fks)?
         } else {
             None
         };
         if let Some(slot) = &slot {
-            if let Err(e) = self
-                .store
-                .scripthash
-                .write_reserved_utxo(&key, slot, &pack_fks)
-            {
-                let _appender = self.sh.appender.lock().unwrap();
-                self.abandon_promoted(&key, Some(slot))?;
-                return Err(e);
-            }
+            self.write_promoted_pack(&key, slot, &pack_fks)?;
         }
         let _appender = self.sh.appender.lock().unwrap();
-        if self.sh_degraded() || stop.load(Ordering::Relaxed) {
-            self.abandon_promoted(&key, slot.as_ref())?;
-            return Ok(PromoStep::Stop);
-        }
-        if history_scan_moved(&self.store, seen)? {
-            self.abandon_promoted(&key, slot.as_ref())?;
-            return Ok(PromoStep::RestartScan);
-        }
-        if self.disconnect_gen.load(Ordering::Acquire) != gen {
-            self.abandon_promoted(&key, slot.as_ref())?;
-            return Ok(PromoStep::RestartPin);
-        }
-        let Some(wm) = self.sh_indexed_through_height() else {
-            self.abandon_promoted(&key, slot.as_ref())?;
-            return Ok(PromoStep::Stop);
+        let step = {
+            let mut hold = PromoHold {
+                candidates,
+                accs,
+                prefix,
+                key: &key,
+                seen,
+                gen,
+                stop,
+                slot: slot.as_ref(),
+            };
+            self.abandon_unsettled_promotion(&mut hold)?
         };
-        let last = seen.last().map(|(height, _)| *height).unwrap_or(0);
-        if last > wm {
-            self.abandon_promoted(&key, slot.as_ref())?;
-            return Ok(PromoStep::RestartPin);
-        }
-        if wm > last {
-            match self.scan_history_accs(candidates, accs, last.saturating_add(1), wm, stop, seen) {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.abandon_promoted(&key, slot.as_ref())?;
-                    return Ok(PromoStep::Stop);
-                }
-                Err(StoreError::Stale(_)) => {
-                    self.abandon_promoted(&key, slot.as_ref())?;
-                    return Ok(PromoStep::RestartScan);
-                }
-                Err(e) => {
-                    self.abandon_promoted(&key, slot.as_ref())?;
-                    return Err(e);
-                }
-            }
+        if let Some(step) = step {
+            return Ok(step);
         }
         let Some(acc) = accs.get(&prefix) else {
-            self.abandon_promoted(&key, slot.as_ref())?;
             return Ok(PromoStep::Next);
         };
-        if acc.disordered || acc.rows.len() < SH_MEGAKEY_MIN_FKS as usize {
-            self.abandon_promoted(&key, slot.as_ref())?;
-            return Ok(PromoStep::Next);
-        }
         let fks: Vec<Fk> = acc.rows.keys().copied().map(Fk).collect();
-        let creates = acc.rows.values().filter(|pays| **pays).count() as u32;
+        let creates = acc.rows.values().filter(|row| row.pays).count() as u32;
         let stats = ShHistoryStats {
             tx_count: fks.len() as u32,
             funded_txo_count: acc.funded_n,
@@ -635,6 +604,161 @@ impl Query {
             self.store.scripthash.abandon_reserved_utxo(key, slot)?;
         }
         Ok(())
+    }
+
+    /// Reserve under the appender. `Stop` means the index is degraded or the
+    /// worker was asked to stop before a slot existed.
+    fn reserve_promoted_pack(
+        &self,
+        key: &[u8; 32],
+        fks: &[u64],
+        stop: &AtomicBool,
+    ) -> Result<ReservedPack, QueryError> {
+        let _appender = self.sh.appender.lock().unwrap();
+        if self.promotion_halted(stop) {
+            return Ok(ReservedPack::Stop);
+        }
+        Ok(ReservedPack::Slot(
+            self.store.scripthash.reserve_promoted_pack(key, fks)?,
+        ))
+    }
+
+    fn write_promoted_pack(
+        &self,
+        key: &[u8; 32],
+        slot: &ReservedUtxo,
+        fks: &[u64],
+    ) -> Result<(), QueryError> {
+        if let Err(e) = self.store.scripthash.write_reserved_utxo(key, slot, fks) {
+            let _appender = self.sh.appender.lock().unwrap();
+            self.abandon_promoted(key, Some(slot))?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn promotion_halted(&self, stop: &AtomicBool) -> bool {
+        self.sh_degraded() || stop.load(Ordering::Relaxed)
+    }
+
+    /// The publish lock is held. Drop the reserved pack and report the step
+    /// when `when` is set. The success path calls this with `when` clear.
+    fn abandon_when(
+        &self,
+        hold: &PromoHold<'_>,
+        when: bool,
+        step: PromoStep,
+    ) -> Result<Option<PromoStep>, QueryError> {
+        if !when {
+            return Ok(None);
+        }
+        self.abandon_promoted(hold.key, hold.slot)?;
+        Ok(Some(step))
+    }
+
+    /// Recheck the scan under the appender. The first gate that fires abandons
+    /// the reserved pack and tells the caller which pass to run next.
+    fn abandon_unsettled_promotion(
+        &self,
+        hold: &mut PromoHold<'_>,
+    ) -> Result<Option<PromoStep>, QueryError> {
+        let gates: [fn(&Query, &mut PromoHold<'_>) -> Result<Option<PromoStep>, QueryError>; 6] = [
+            Self::gate_halted,
+            Self::gate_moved,
+            Self::gate_gen,
+            Self::gate_behind_wm,
+            Self::gate_extend,
+            Self::gate_acc,
+        ];
+        for gate in gates {
+            if let Some(step) = gate(self, hold)? {
+                return Ok(Some(step));
+            }
+        }
+        Ok(None)
+    }
+
+    fn gate_halted(
+        this: &Query,
+        hold: &mut PromoHold<'_>,
+    ) -> Result<Option<PromoStep>, QueryError> {
+        this.abandon_when(hold, this.promotion_halted(hold.stop), PromoStep::Stop)
+    }
+
+    fn gate_moved(this: &Query, hold: &mut PromoHold<'_>) -> Result<Option<PromoStep>, QueryError> {
+        let moved = history_scan_moved(&this.store, hold.seen)?;
+        this.abandon_when(hold, moved, PromoStep::RestartScan)
+    }
+
+    fn gate_gen(this: &Query, hold: &mut PromoHold<'_>) -> Result<Option<PromoStep>, QueryError> {
+        let restarted = this.disconnect_gen.load(Ordering::Acquire) != hold.gen;
+        this.abandon_when(hold, restarted, PromoStep::RestartPin)
+    }
+
+    fn gate_behind_wm(
+        this: &Query,
+        hold: &mut PromoHold<'_>,
+    ) -> Result<Option<PromoStep>, QueryError> {
+        let Some(wm) = this.sh_indexed_through_height() else {
+            return this.abandon_when(hold, true, PromoStep::Stop);
+        };
+        let last = hold.seen.last().map(|(height, _)| *height).unwrap_or(0);
+        if last > wm {
+            return this.abandon_when(hold, true, PromoStep::RestartPin);
+        }
+        Ok(None)
+    }
+
+    fn gate_extend(
+        this: &Query,
+        hold: &mut PromoHold<'_>,
+    ) -> Result<Option<PromoStep>, QueryError> {
+        let Some(wm) = this.sh_indexed_through_height() else {
+            return Ok(None);
+        };
+        let last = hold.seen.last().map(|(height, _)| *height).unwrap_or(0);
+        if wm <= last {
+            return Ok(None);
+        }
+        let scanned = this.scan_history_accs(
+            hold.candidates,
+            hold.accs,
+            last.saturating_add(1),
+            wm,
+            hold.stop,
+            hold.seen,
+        );
+        Self::step_after_extend(this, hold, scanned)
+    }
+
+    fn step_after_extend(
+        this: &Query,
+        hold: &PromoHold<'_>,
+        scanned: Result<bool, QueryError>,
+    ) -> Result<Option<PromoStep>, QueryError> {
+        match scanned {
+            Ok(true) => Ok(None),
+            Ok(false) => this.abandon_when(hold, true, PromoStep::Stop),
+            Err(StoreError::Stale(_)) => this.abandon_when(hold, true, PromoStep::RestartScan),
+            Err(e) => this.abandon_then_err(hold, e),
+        }
+    }
+
+    fn abandon_then_err(
+        &self,
+        hold: &PromoHold<'_>,
+        err: QueryError,
+    ) -> Result<Option<PromoStep>, QueryError> {
+        self.abandon_promoted(hold.key, hold.slot)?;
+        Err(err)
+    }
+
+    fn gate_acc(this: &Query, hold: &mut PromoHold<'_>) -> Result<Option<PromoStep>, QueryError> {
+        let skip = match hold.accs.get(&hold.prefix) {
+            None => return this.abandon_when(hold, true, PromoStep::Next),
+            Some(acc) => acc.disordered || acc.rows.len() < SH_MEGAKEY_MIN_FKS as usize,
+        };
+        this.abandon_when(hold, skip, PromoStep::Next)
     }
 
     /// Catch-up through the watermark. The caller holds the build owner.
@@ -907,6 +1031,7 @@ struct HistoryAnchor {
     height: u32,
 }
 
+#[derive(Clone, Copy)]
 enum PromoStep {
     Next,
     RestartScan,
@@ -919,6 +1044,23 @@ enum Catch {
     Stop,
     Mismatch,
     Restart,
+}
+
+enum ReservedPack {
+    Stop,
+    Slot(Option<ReservedUtxo>),
+}
+
+/// Borrowed scan the publish lock rechecks one gate at a time.
+struct PromoHold<'a> {
+    candidates: &'a HashMap<[u8; 16], [u8; 32]>,
+    accs: &'a mut HashMap<[u8; 16], Acc>,
+    prefix: [u8; 16],
+    key: &'a [u8; 32],
+    seen: &'a mut Vec<(u32, Fk)>,
+    gen: u64,
+    stop: &'a AtomicBool,
+    slot: Option<&'a ReservedUtxo>,
 }
 
 /// A scanned height now confirms a different header. The unlocked pass mixed
@@ -1081,7 +1223,7 @@ pub fn prove_history_suffix_keeps_an_earlier_spend() {
         .scan_history_accs(&candidates, &mut accs, 2, 2, &stop, &mut Vec::new())
         .expect("suffix"));
     let acc = accs.get(&prefix).expect("suffix keeps the candidate");
-    assert_eq!(acc.rows.get(&spend_fk.0), Some(&false));
+    assert_eq!(acc.rows.get(&spend_fk.0).map(|row| row.pays), Some(false));
     assert_eq!(acc.spent_n, 1);
 }
 

@@ -527,7 +527,13 @@ pub struct NodeConfig {
     pub utxos_limit: u32,
     /// Live outputs a key may keep in a pack. `0` omits the absolute cap.
     /// The ratio band still applies. Default [`rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT`].
+    /// When [`Self::utxos_limit`] is set and this flag is not, the ceiling
+    /// becomes `max(1024, utxos_limit)`.
     pub utxo_track_max: u32,
+    /// Conf or CLI named `utxos_limit`.
+    utxos_limit_set: bool,
+    /// Conf or CLI named `utxo_track_max`.
+    utxo_track_max_set: bool,
     /// 0 = off. Unpaged SH joins above this create count run one at a time
     /// across the node.
     pub heavy_sh_creates: u32,
@@ -742,6 +748,8 @@ impl Default for NodeConfig {
             max_sh_creates: rbitcoin_query::DEFAULT_MAX_SH_CREATES,
             utxos_limit: rbitcoin_query::DEFAULT_UTXOS_LIMIT,
             utxo_track_max: rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT,
+            utxos_limit_set: false,
+            utxo_track_max_set: false,
             heavy_sh_creates: rbitcoin_query::DEFAULT_HEAVY_SH_CREATES,
             electrum_max_subs: rbitcoin_electrum::DEFAULT_MAX_SCRIPTHASH_SUBS,
             electrum_max_sp_subs: rbitcoin_electrum::DEFAULT_MAX_SP_SUBS,
@@ -1492,6 +1500,25 @@ impl NodeConfig {
         }
     }
 
+    /// An omitted `--utxo-track-max` follows a configured `--utxos-limit`
+    /// when that limit is above the track default. An explicit ceiling below
+    /// the serve limit stays, and is logged.
+    pub fn resolve_utxo_track_max(&mut self) {
+        if self.utxos_limit_set && !self.utxo_track_max_set {
+            self.utxo_track_max =
+                rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT.max(self.utxos_limit);
+            return;
+        }
+        if self.utxos_limit_set && self.utxo_track_max > 0 && self.utxos_limit > self.utxo_track_max
+        {
+            rbitcoin_log::warn!(
+                "--utxo-track-max {} is below --utxos-limit {}: Esplora can serve a key that keeps no UTXO pack",
+                self.utxo_track_max,
+                self.utxos_limit
+            );
+        }
+    }
+
     /// `{datadir}/rpc.token`.
     pub fn rpc_token_path(&self) -> PathBuf {
         self.rpc
@@ -1879,11 +1906,13 @@ impl NodeConfig {
                 self.utxos_limit = val
                     .parse()
                     .map_err(|e| NodeError::Config(format!("conf utxos_limit: {e}")))?;
+                self.utxos_limit_set = true;
             }
             "utxo_track_max" => {
                 self.utxo_track_max = val
                     .parse()
                     .map_err(|e| NodeError::Config(format!("conf utxo_track_max: {e}")))?;
+                self.utxo_track_max_set = true;
             }
             "heavy_sh_creates" => {
                 self.heavy_sh_creates = val

@@ -1698,11 +1698,13 @@ pub fn paged_first_from_last(body: &TableFile, last_page: u64) -> Result<u64, St
     sh_page_first_off(page)
 }
 
-/// A contiguous scripthash extent. Page 0 is the oldest page.
+/// A scripthash extent. Page 0 is the oldest page. `n_pages` is the
+/// contiguous run at `base`. A linked tail after that run is `tail_pages`.
 #[derive(Clone, Debug)]
 pub struct ShExtentSpan {
     pub base: u64,
     pub n_pages: u32,
+    pub(crate) tail_pages: Vec<u64>,
     pub(crate) last_fks: Vec<Fk>,
 }
 
@@ -1711,6 +1713,24 @@ impl ShExtentSpan {
     /// already read that page.
     pub fn newest_fk(&self) -> Option<Fk> {
         self.last_fks.last().copied()
+    }
+
+    /// Contiguous pages plus the linked tail.
+    pub fn page_count(&self) -> u32 {
+        self.n_pages
+            .saturating_add(u32::try_from(self.tail_pages.len()).unwrap_or(u32::MAX))
+    }
+
+    /// File offset of page `index`. `None` when `index` is past the span.
+    pub fn page_off(&self, index: u32) -> Option<u64> {
+        if index < self.n_pages {
+            return Some(
+                self.base
+                    .saturating_add(u64::from(index).saturating_mul(SH_PAGE_SIZE as u64)),
+            );
+        }
+        let tail = index.checked_sub(self.n_pages)?;
+        self.tail_pages.get(usize::try_from(tail).ok()?).copied()
     }
 }
 
@@ -3046,9 +3066,10 @@ impl ScriptHashTable {
         self.last_create_fk_on(self.body_for(scripthash, KeyHome::from(home)), &val)
     }
 
-    /// One contiguous extent. Page `i` is `base + i * 4096`. The last page of
-    /// the run is the head's last page, so a caller can read one page without
-    /// the pages before it. A linked tail is `None`.
+    /// One extent. Page `i` of the contiguous run is `base + i * 4096`. A
+    /// linked tail after that run is indexed after it, so a caller can read
+    /// one page without the pages before it. A tail that does not end on the
+    /// head's last page is `None`.
     pub fn open_extent_span(&self, key: &[u8; 32]) -> Result<Option<ShExtentSpan>, StoreError> {
         let Some((ShHeadValue::Extent { last_page }, home)) = self.locate_head(key)? else {
             return Ok(None);
@@ -3062,15 +3083,44 @@ impl ScriptHashTable {
         };
         let last_in =
             base.saturating_add(u64::from(n.saturating_sub(1)).saturating_mul(SH_PAGE_SIZE as u64));
-        if last_page != last_in || last_in.saturating_add(SH_PAGE_SIZE as u64) > body.logical_len()
-        {
+        if last_in.saturating_add(SH_PAGE_SIZE as u64) > body.logical_len() {
             return Ok(None);
         }
+        let tail_pages = if last_page == last_in {
+            Vec::new()
+        } else {
+            let mut link = [0u8; SH_PAGE_SIZE];
+            read_sh_page_bytes(body, last_in, &mut link)?;
+            let mut next = sh_page_next(&link)?;
+            let mut tail = Vec::new();
+            loop {
+                if next == 0 || !next.is_multiple_of(SH_PAGE_SIZE as u64) {
+                    return Ok(None);
+                }
+                if next.saturating_add(SH_PAGE_SIZE as u64) > body.logical_len() {
+                    return Ok(None);
+                }
+                if next == last_in || tail.contains(&next) {
+                    return Ok(None);
+                }
+                tail.push(next);
+                if next == last_page {
+                    break;
+                }
+                if tail.len() > SH_PAGE_CHAIN_MAX as usize {
+                    return Ok(None);
+                }
+                read_sh_page_bytes(body, next, &mut link)?;
+                next = sh_page_next(&link)?;
+            }
+            tail
+        };
         let mut last_fks = Vec::new();
         sh_page_entries_into(page, &mut last_fks)?;
         Ok(Some(ShExtentSpan {
             base,
             n_pages: n,
+            tail_pages,
             last_fks,
         }))
     }
@@ -3080,9 +3130,9 @@ impl ScriptHashTable {
         let Some((ShHeadValue::Extent { last_page }, _)) = self.locate_head(key)? else {
             return Ok(false);
         };
-        let expect = span.base.saturating_add(
-            u64::from(span.n_pages.saturating_sub(1)).saturating_mul(SH_PAGE_SIZE as u64),
-        );
+        let Some(expect) = span.page_off(span.page_count().saturating_sub(1)) else {
+            return Ok(false);
+        };
         Ok(last_page == expect)
     }
 
@@ -3094,7 +3144,7 @@ impl ScriptHashTable {
         span: &ShExtentSpan,
         index: u32,
     ) -> Result<Vec<Fk>, StoreError> {
-        if index >= span.n_pages {
+        if index >= span.page_count() {
             return Err(StoreError::Corrupt("scripthash extent page past the span"));
         }
         // Install and unlink free the pages this span named. That is a moved
@@ -3103,16 +3153,16 @@ impl ScriptHashTable {
         if !self.extent_span_holds(key, span)? {
             return Err(StoreError::Stale("scripthash extent moved"));
         }
-        if index + 1 == span.n_pages {
+        if index + 1 == span.page_count() {
             return Ok(span.last_fks.clone());
         }
         let Some((_, home)) = self.locate_head(key)? else {
             return Err(StoreError::Stale("scripthash extent moved"));
         };
         let body = self.body_for(key, KeyHome::from(home));
-        let off = span
-            .base
-            .saturating_add(u64::from(index).saturating_mul(SH_PAGE_SIZE as u64));
+        let Some(off) = span.page_off(index) else {
+            return Err(StoreError::Corrupt("scripthash extent page past the span"));
+        };
         let mut buf = [0u8; SH_PAGE_SIZE];
         read_sh_page_bytes(body, off, &mut buf)?;
         let mut fks = Vec::new();
@@ -4552,39 +4602,24 @@ impl ScriptHashTable {
         let saved = *alloc;
         let old_n = self.stored_row_count(body, &cur)?;
         adjust_live(&mut alloc.live_count, old_n, fks.len() as u64);
-        let last = match self.write_new_page_chain(
-            body,
-            &mut alloc,
-            fks,
-            &mut stage.slabs,
-            Some((stats, creates)),
-        ) {
-            Ok(last) => last,
-            Err(e) => {
-                *alloc = saved;
-                return Err(e);
-            }
-        };
+        let last = self
+            .write_new_page_chain(
+                body,
+                &mut alloc,
+                fks,
+                &mut stage.slabs,
+                Some((stats, creates)),
+            )
+            .map_err(|err| Self::undo_alloc(&mut alloc, saved, err))?;
         if let Some(ckpt) = ckpt {
-            if let Err(e) = stamp_staged_checkpoint(&mut stage.slabs, fks, last, ckpt) {
-                *alloc = saved;
-                return Err(e);
-            }
+            stamp_staged_checkpoint(&mut stage.slabs, fks, last, ckpt)
+                .map_err(|err| Self::undo_alloc(&mut alloc, saved, err))?;
         }
-        let old_slabs = match Self::collect_old_slabs(body, &cur) {
-            Ok(slabs) => slabs,
-            Err(e) => {
-                *alloc = saved;
-                return Err(e);
-            }
-        };
-        let old_pack = match self.checkpoint_slab_at(body, &cur) {
-            Ok(slab) => slab,
-            Err(e) => {
-                *alloc = saved;
-                return Err(e);
-            }
-        };
+        let old_slabs = Self::collect_old_slabs(body, &cur)
+            .map_err(|err| Self::undo_alloc(&mut alloc, saved, err))?;
+        let old_pack = self
+            .checkpoint_slab_at(body, &cur)
+            .map_err(|err| Self::undo_alloc(&mut alloc, saved, err))?;
         let body_id = std::ptr::from_ref(body) as usize;
         if alloc.bump != bump_before
             || alloc.live_count != live_before
@@ -4608,13 +4643,27 @@ impl ScriptHashTable {
         self.enqueue_retired(body_id, false, &old_slabs);
         // The new page may name the pack the old page named. Retiring that
         // slab would free bytes a reader of either page still follows.
-        if let Some(pack) = old_pack {
-            let kept = ckpt.is_some_and(|stamp| Self::stamp_names_slab(stamp.pack8, &pack));
-            if !kept {
-                self.retired_utxo.lock().unwrap().push(pack);
-            }
-        }
+        self.retire_replaced_pack(old_pack, ckpt);
         Ok(())
+    }
+
+    /// Put the allocator back when a staged install step fails. The head has
+    /// not moved, so the bump and the freelist must match the entry snapshot.
+    fn undo_alloc<E>(alloc: &mut AllocState, saved: AllocState, err: E) -> E {
+        *alloc = saved;
+        err
+    }
+
+    /// A pack the new head stopped naming can be reclaimed. A pack the new
+    /// checkpoint still names stays until a later publish drops it.
+    fn retire_replaced_pack(&self, old: Option<RetiredUtxoSlab>, ckpt: Option<&UtxoInstallCkpt>) {
+        let Some(pack) = old else {
+            return;
+        };
+        if ckpt.is_some_and(|stamp| Self::stamp_names_slab(stamp.pack8, &pack)) {
+            return;
+        }
+        self.retired_utxo.lock().unwrap().push(pack);
     }
 
     /// A ver=3 checkpoint slab the next publish will stop naming.
@@ -5092,7 +5141,7 @@ impl ScriptHashTable {
         let Some(span) = self.open_extent_span(key)? else {
             return Ok(None);
         };
-        if span.n_pages == 0 {
+        if span.page_count() == 0 {
             return Ok(None);
         }
         let Some((_, home)) = self.locate_head(key)? else {
@@ -5100,12 +5149,12 @@ impl ScriptHashTable {
         };
         let body = self.body_for(key, KeyHome::from(home));
         let mut lo = 0u32;
-        let mut hi = span.n_pages;
+        let mut hi = span.page_count();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let off = span
-                .base
-                .saturating_add(u64::from(mid).saturating_mul(SH_PAGE_SIZE as u64));
+            let Some(off) = span.page_off(mid) else {
+                return Ok(None);
+            };
             let mut buf = [0u8; SH_PAGE_SIZE];
             read_sh_page_bytes(body, off, &mut buf)?;
             let page = sh_page_as_array(&buf)?;

@@ -626,6 +626,151 @@ fn history_list_pages_seek_instead_of_reading_the_extent() {
     }
 }
 
+/// Blocks above the watermark are a pending suffix of a history list. A
+/// limited page seeks that suffix instead of reading every body page.
+#[test]
+fn history_page_seeks_across_a_pending_suffix() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-history-pending-seek");
+    let _keep = dir;
+    let script_a = vec![0x51];
+    let script_b = vec![0x52];
+    let script_c = vec![0x53];
+    let sh = script_hash(&script_a);
+    let mut prev = Fk::NULL;
+    let mut parent = None;
+    for h in 0..=260u32 {
+        let script = if h == 5 {
+            script_b.clone()
+        } else if h == 260 {
+            script_c.clone()
+        } else {
+            script_a.clone()
+        };
+        let (header, ta) = coinbase(h, prev, parent, script);
+        parent = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+    let txid = |h: u32| {
+        let mut id = [0u8; 32];
+        id[0..4].copy_from_slice(&h.to_le_bytes());
+        id[31] = 0xcb;
+        id
+    };
+    let fk = |h: u32| {
+        q.store
+            .get_fk_by_txid_tip(&txid(h))
+            .unwrap()
+            .expect("connected fk")
+    };
+    let mut rows = Vec::new();
+    for h in 0..=257u32 {
+        if h == 5 {
+            continue;
+        }
+        rows.push(fk(h));
+    }
+    assert_eq!(rows.len(), SH_MEGAKEY_MIN_FKS as usize);
+    let n = rows.len() as u32;
+    let coin = 50_0000_0000i64;
+    q.store
+        .scripthash
+        .install_history(
+            &sh,
+            &rows,
+            n,
+            &ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: n,
+                funded_txo_sum: coin.saturating_mul(i64::from(n)),
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+            None,
+        )
+        .unwrap();
+    q.set_sh_indexed_through_height(Some(257));
+    let view = q.pin_chain_view().unwrap().expect("tip");
+    assert_eq!(view.height.0, 260);
+    let full = q
+        .scripthash_history_filtered_in(
+            &sh,
+            &HistoryFilter {
+                order: HistoryOrder::HeightAsc,
+                ..HistoryFilter::open()
+            },
+            &view,
+        )
+        .unwrap();
+    let ids: Vec<[u8; 32]> = full.rows.iter().map(|row| row.txid).collect();
+    assert_eq!(ids.first().copied(), Some(txid(0)));
+    assert_eq!(
+        ids.last().copied(),
+        Some(txid(259)),
+        "pending rows join the list"
+    );
+    assert!(!ids.contains(&txid(5)), "the foreign mid fk is not a row");
+    assert!(!ids.contains(&txid(260)), "a later foreign fk is not a row");
+    let page = |order: HistoryOrder, limit: usize, after: Option<[u8; 32]>, keep_older: bool| {
+        q.scripthash_history_summary_filtered_in(
+            &sh,
+            &HistoryFilter {
+                limit: Some(limit),
+                order,
+                after_txid: after,
+                after_absent_keeps_older: keep_older,
+                ..HistoryFilter::open()
+            },
+            &view,
+        )
+        .unwrap()
+    };
+    let txids_of = |rows: &[rbitcoin_query::ScriptHashTxSummary]| -> Vec<[u8; 32]> {
+        rows.iter().map(|row| row.txid).collect()
+    };
+    let newest = page(HistoryOrder::NewestFirst, 1, None, false);
+    assert_eq!(txids_of(&newest.rows), vec![txid(259)]);
+    assert!(!newest.cursor_missing);
+    let oldest = page(HistoryOrder::HeightAsc, 1, None, false);
+    assert_eq!(txids_of(&oldest.rows), vec![txid(0)]);
+    let all_asc = page(HistoryOrder::HeightAsc, ids.len(), None, false);
+    assert_eq!(txids_of(&all_asc.rows), ids);
+    let mut reversed = ids.clone();
+    reversed.reverse();
+    let all_new = page(HistoryOrder::NewestFirst, ids.len(), None, false);
+    assert_eq!(txids_of(&all_new.rows), reversed);
+    let after_pending = page(HistoryOrder::HeightAsc, 10, Some(txid(258)), false);
+    assert_eq!(txids_of(&after_pending.rows), vec![txid(259)]);
+    assert!(!after_pending.cursor_missing);
+    let before_pending = page(HistoryOrder::NewestFirst, ids.len(), Some(txid(259)), false);
+    let mut without_tip = reversed.clone();
+    without_tip.remove(0);
+    assert_eq!(txids_of(&before_pending.rows), without_tip);
+    let absent_high = page(HistoryOrder::NewestFirst, 10, Some(txid(260)), false);
+    assert!(absent_high.rows.is_empty());
+    assert!(absent_high.cursor_missing);
+    let keep_high = page(HistoryOrder::HeightAsc, ids.len(), Some(txid(260)), true);
+    assert_eq!(txids_of(&keep_high.rows), ids);
+    assert!(keep_high.cursor_missing);
+    let keep_high_new = page(HistoryOrder::NewestFirst, ids.len(), Some(txid(260)), true);
+    assert_eq!(txids_of(&keep_high_new.rows), reversed);
+    assert!(keep_high_new.cursor_missing);
+    let hole = page(HistoryOrder::HeightAsc, 10, Some(txid(5)), false);
+    assert!(hole.rows.is_empty());
+    assert!(hole.cursor_missing);
+    let hole_keep = page(HistoryOrder::HeightAsc, ids.len(), Some(txid(5)), true);
+    assert_eq!(txids_of(&hole_keep.rows), ids[..5]);
+    assert!(hole_keep.cursor_missing);
+    let hole_new = page(HistoryOrder::NewestFirst, 3, Some(txid(5)), true);
+    assert_eq!(txids_of(&hole_new.rows), vec![txid(4), txid(3), txid(2)]);
+    let tail = page(HistoryOrder::HeightAsc, 10, Some(txid(257)), false);
+    assert_eq!(txids_of(&tail.rows), vec![txid(258), txid(259)]);
+    assert!(!tail.cursor_missing);
+    let early = page(HistoryOrder::HeightAsc, 1, Some(txid(0)), false);
+    assert_eq!(txids_of(&early.rows), vec![txid(1)]);
+    let back = page(HistoryOrder::NewestFirst, 3, Some(txid(20)), false);
+    assert_eq!(txids_of(&back.rows), vec![txid(19), txid(18), txid(17)]);
+}
+
 /// The coinbase pays the script. Every later row spends that coin and pays it
 /// again, so the net is zero.
 fn row_value(txid: &[u8; 32]) -> i64 {

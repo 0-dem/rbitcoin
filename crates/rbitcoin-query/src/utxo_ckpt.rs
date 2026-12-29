@@ -242,81 +242,24 @@ impl Query {
             .header_at_height(Height(pin))?
             .map(|(_, header)| header.hash);
         let (fks, ckpt_fk, rows) = self.reseed_unspent_at(key, pin)?;
-        let still = |this: &Self| -> Result<bool, QueryError> {
-            if this.sh_degraded() || this.disconnect_gen.load(Ordering::Acquire) != gen {
-                return Ok(false);
-            }
-            if before.is_none() {
-                return Ok(false);
-            }
-            let after = this
-                .header_at_height(Height(pin))?
-                .map(|(_, header)| header.hash);
-            if before != after {
-                return Ok(false);
-            }
-            let Some(through) = this.sh_indexed_through_height() else {
-                return Ok(false);
-            };
-            if through < pin {
-                return Ok(false);
-            }
-            this.store
-                .scripthash
-                .utxo_reseed_ready(key, this.utxo_track_max())
-        };
         let slot = {
             let _appender = self.sh.appender.lock().unwrap();
-            if !still(self)? {
+            if !self.reseed_pin_holds(key, pin, gen, before)? {
                 return Ok(());
             }
-            match self.store.scripthash.reserve_utxo_pack(key, &fks) {
-                Ok(slot) => slot,
-                Err(e) => {
-                    self.mark_sh_degraded(&format!("scripthash utxo reserve: {e}"));
-                    return Err(e);
-                }
-            }
+            self.reserve_pack_or_degrade(key, &fks)?
         };
         if let Some(slot) = &slot {
-            if let Err(e) = self.store.scripthash.write_reserved_utxo(key, slot, &fks) {
-                let _appender = self.sh.appender.lock().unwrap();
-                self.degrade_reserved_utxo(
-                    key,
-                    Some(slot),
-                    &format!("scripthash utxo write: {e}"),
-                )?;
-                return Err(e);
-            }
+            self.write_pack_or_degrade(key, slot, &fks)?;
         }
         {
             let _appender = self.sh.appender.lock().unwrap();
-            let keep = match still(self) {
-                Ok(keep) => keep,
-                Err(e) => {
-                    self.degrade_reserved_utxo(
-                        key,
-                        slot.as_ref(),
-                        &format!("scripthash utxo recheck: {e}"),
-                    )?;
-                    return Err(e);
-                }
-            };
-            if !keep {
-                if let Some(slot) = &slot {
-                    if let Err(e) = self.store.scripthash.abandon_reserved_utxo(key, slot) {
-                        self.mark_sh_degraded(&format!("scripthash utxo abandon: {e}"));
-                        return Err(e);
-                    }
-                }
-            } else if let Err(e) =
-                self.stamp_reserved_utxo(key, &fks, ckpt_fk, pin, rows, slot.as_ref())
-            {
-                // The header may already name this pack. Retiring it would
-                // put that slab on the freelist.
-                self.mark_sh_degraded(&format!("scripthash utxo stamp: {e}"));
-                return Err(e);
-            }
+            let keep = self.recheck_pack_keep(
+                key,
+                slot.as_ref(),
+                self.reseed_pin_holds(key, pin, gen, before),
+            )?;
+            self.finish_reserved_pack(key, &fks, ckpt_fk, pin, rows, slot.as_ref(), keep)?;
         }
         self.finish_utxo_slab_retirement()?;
         Ok(())
@@ -504,82 +447,24 @@ impl Query {
             .read_utxo_pack_word(key, stamp.pack8, stamp.len)?;
         let (fks, ckpt_fk, rows) =
             self.compact_candidates(key, stamp.fk, stamp.rows, tail, pack, pin)?;
-        let still = |this: &Self| -> Result<bool, QueryError> {
-            if this.sh_degraded() || this.disconnect_gen.load(Ordering::Acquire) != gen {
-                return Ok(false);
-            }
-            let after = this
-                .header_at_height(Height(pin))?
-                .map(|(_, header)| header.hash);
-            if before != after {
-                return Ok(false);
-            }
-            let Some(stats) = this.store.scripthash.history_stats(key)? else {
-                return Ok(false);
-            };
-            let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
-            if !rbitcoin_store::scripthash::utxo_track_keeps_pack(
-                true,
-                live,
-                stats.tx_count,
-                this.utxo_track_max(),
-            ) {
-                return Ok(false);
-            }
-            Ok(pin > this.store.scripthash.utxo_ckpt_height(key)?)
-        };
         let slot = {
             let _appender = self.sh.appender.lock().unwrap();
-            if !still(self)? {
+            if !self.compact_pin_holds(key, pin, gen, before)? {
                 return Ok(());
             }
-            match self.store.scripthash.reserve_utxo_pack(key, &fks) {
-                Ok(slot) => slot,
-                Err(e) => {
-                    self.mark_sh_degraded(&format!("scripthash utxo reserve: {e}"));
-                    return Err(e);
-                }
-            }
+            self.reserve_pack_or_degrade(key, &fks)?
         };
         if let Some(slot) = &slot {
-            if let Err(e) = self.store.scripthash.write_reserved_utxo(key, slot, &fks) {
-                let _appender = self.sh.appender.lock().unwrap();
-                self.degrade_reserved_utxo(
-                    key,
-                    Some(slot),
-                    &format!("scripthash utxo write: {e}"),
-                )?;
-                return Err(e);
-            }
+            self.write_pack_or_degrade(key, slot, &fks)?;
         }
         {
             let _appender = self.sh.appender.lock().unwrap();
-            let keep = match still(self) {
-                Ok(keep) => keep,
-                Err(e) => {
-                    self.degrade_reserved_utxo(
-                        key,
-                        slot.as_ref(),
-                        &format!("scripthash utxo recheck: {e}"),
-                    )?;
-                    return Err(e);
-                }
-            };
-            if !keep {
-                if let Some(slot) = &slot {
-                    if let Err(e) = self.store.scripthash.abandon_reserved_utxo(key, slot) {
-                        self.mark_sh_degraded(&format!("scripthash utxo abandon: {e}"));
-                        return Err(e);
-                    }
-                }
-            } else if let Err(e) =
-                self.stamp_reserved_utxo(key, &fks, ckpt_fk, pin, rows, slot.as_ref())
-            {
-                // The header may already name this pack. Retiring it would
-                // put that slab on the freelist.
-                self.mark_sh_degraded(&format!("scripthash utxo stamp: {e}"));
-                return Err(e);
-            }
+            let keep = self.recheck_pack_keep(
+                key,
+                slot.as_ref(),
+                self.compact_pin_holds(key, pin, gen, before),
+            )?;
+            self.finish_reserved_pack(key, &fks, ckpt_fk, pin, rows, slot.as_ref(), keep)?;
         }
         self.finish_utxo_slab_retirement()?;
         Ok(())
@@ -630,6 +515,151 @@ impl Query {
         let _appender = self.sh.appender.lock().unwrap();
         if let Err(e) = self.retire_utxo_slabs_locked() {
             self.mark_sh_degraded(&format!("scripthash utxo reclaim: {e}"));
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// The pin header is still the one copied before the unspent walk, and
+    /// the history watermark covers that pin.
+    fn reseed_pin_holds(
+        &self,
+        key: &[u8; 32],
+        pin: u32,
+        gen: u64,
+        before: Option<[u8; 32]>,
+    ) -> Result<bool, QueryError> {
+        if self.sh_degraded() || self.disconnect_gen.load(Ordering::Acquire) != gen {
+            return Ok(false);
+        }
+        if before.is_none() {
+            return Ok(false);
+        }
+        let after = self
+            .header_at_height(Height(pin))?
+            .map(|(_, header)| header.hash);
+        if before != after {
+            return Ok(false);
+        }
+        let Some(through) = self.sh_indexed_through_height() else {
+            return Ok(false);
+        };
+        if through < pin {
+            return Ok(false);
+        }
+        self.store
+            .scripthash
+            .utxo_reseed_ready(key, self.utxo_track_max())
+    }
+
+    /// The pin header is unchanged and the key still wants a pack.
+    fn compact_pin_holds(
+        &self,
+        key: &[u8; 32],
+        pin: u32,
+        gen: u64,
+        before: Option<[u8; 32]>,
+    ) -> Result<bool, QueryError> {
+        if self.sh_degraded() || self.disconnect_gen.load(Ordering::Acquire) != gen {
+            return Ok(false);
+        }
+        let after = self
+            .header_at_height(Height(pin))?
+            .map(|(_, header)| header.hash);
+        if before != after {
+            return Ok(false);
+        }
+        let Some(stats) = self.store.scripthash.history_stats(key)? else {
+            return Ok(false);
+        };
+        let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
+        if !rbitcoin_store::scripthash::utxo_track_keeps_pack(
+            true,
+            live,
+            stats.tx_count,
+            self.utxo_track_max(),
+        ) {
+            return Ok(false);
+        }
+        Ok(pin > self.store.scripthash.utxo_ckpt_height(key)?)
+    }
+
+    fn reserve_pack_or_degrade(
+        &self,
+        key: &[u8; 32],
+        fks: &[u64],
+    ) -> Result<Option<rbitcoin_store::scripthash::ReservedUtxo>, QueryError> {
+        match self.store.scripthash.reserve_utxo_pack(key, fks) {
+            Ok(slot) => Ok(slot),
+            Err(e) => {
+                self.mark_sh_degraded(&format!("scripthash utxo reserve: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    fn write_pack_or_degrade(
+        &self,
+        key: &[u8; 32],
+        slot: &rbitcoin_store::scripthash::ReservedUtxo,
+        fks: &[u64],
+    ) -> Result<(), QueryError> {
+        if let Err(e) = self.store.scripthash.write_reserved_utxo(key, slot, fks) {
+            let _appender = self.sh.appender.lock().unwrap();
+            self.degrade_reserved_utxo(key, Some(slot), &format!("scripthash utxo write: {e}"))?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// `still` ran under the appender the caller is holding.
+    fn recheck_pack_keep(
+        &self,
+        key: &[u8; 32],
+        slot: Option<&rbitcoin_store::scripthash::ReservedUtxo>,
+        still: Result<bool, QueryError>,
+    ) -> Result<bool, QueryError> {
+        match still {
+            Ok(keep) => Ok(keep),
+            Err(e) => {
+                self.degrade_reserved_utxo(key, slot, &format!("scripthash utxo recheck: {e}"))?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Stamp or drop the reserve. The caller holds `sh.appender`. A stamp
+    /// error leaves the named slab in place.
+    fn finish_reserved_pack(
+        &self,
+        key: &[u8; 32],
+        fks: &[u64],
+        ckpt_fk: u64,
+        pin: u32,
+        rows: u32,
+        slot: Option<&rbitcoin_store::scripthash::ReservedUtxo>,
+        keep: bool,
+    ) -> Result<(), QueryError> {
+        if !keep {
+            return self.abandon_pack_or_degrade(key, slot);
+        }
+        if let Err(e) = self.stamp_reserved_utxo(key, fks, ckpt_fk, pin, rows, slot) {
+            self.mark_sh_degraded(&format!("scripthash utxo stamp: {e}"));
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn abandon_pack_or_degrade(
+        &self,
+        key: &[u8; 32],
+        slot: Option<&rbitcoin_store::scripthash::ReservedUtxo>,
+    ) -> Result<(), QueryError> {
+        let Some(slot) = slot else {
+            return Ok(());
+        };
+        if let Err(e) = self.store.scripthash.abandon_reserved_utxo(key, slot) {
+            self.mark_sh_degraded(&format!("scripthash utxo abandon: {e}"));
             return Err(e);
         }
         Ok(())

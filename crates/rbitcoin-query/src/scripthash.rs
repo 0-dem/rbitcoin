@@ -3315,7 +3315,7 @@ impl Query {
         let Some((span, gap)) = opened else {
             return Ok(None);
         };
-        if span.n_pages == 0 {
+        if span.page_count() == 0 {
             return Ok(None);
         }
         let cursor = if filter.after_txid.is_some() {
@@ -3329,7 +3329,7 @@ impl Query {
         } else {
             None
         };
-        let mut cache = vec![None; span.n_pages as usize];
+        let mut cache = vec![None; span.page_count() as usize];
         let mut walk = SeekWalk {
             scripthash,
             span: &span,
@@ -3371,7 +3371,7 @@ impl Query {
         limit: usize,
     ) -> Result<(Vec<Fk>, bool), QueryError> {
         let Some(cursor) = cursor else {
-            let last = walk.span.n_pages - 1;
+            let last = walk.span.page_count() - 1;
             let fks = match filter.order {
                 HistoryOrder::NewestFirst => self.seek_backward(walk, last, None, limit)?,
                 HistoryOrder::HeightAsc => self.seek_forward(walk, 0, None, None, limit)?,
@@ -3400,7 +3400,7 @@ impl Query {
         cursor: Fk,
     ) -> Result<(u32, bool), QueryError> {
         let mut lo = 0u32;
-        let mut hi = walk.span.n_pages - 1;
+        let mut hi = walk.span.page_count() - 1;
         let mut found = 0u32;
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
@@ -3465,30 +3465,56 @@ impl Query {
         };
         let durable_max = walk.span.newest_fk().map(|fk| fk.0).unwrap_or(0);
         if cursor.0 > durable_max {
-            let on_pending = pending.binary_search_by_key(&cursor.0, |fk| fk.0).is_ok();
-            if !on_pending && !filter.after_absent_keeps_older {
-                return Ok((Vec::new(), true));
-            }
-            if on_pending && filter.order == HistoryOrder::HeightAsc {
-                let fks = pending
-                    .iter()
-                    .copied()
-                    .filter(|fk| fk.0 > cursor.0)
-                    .take(limit)
-                    .collect();
-                return Ok((fks, false));
-            }
-            let older: Vec<Fk> = pending
+            return self.seek_pending_above(walk, filter, cursor, limit, pending);
+        }
+        self.seek_pending_in_list(walk, filter, cursor, limit, pending)
+    }
+
+    /// `cursor` is newer than every durable row. It is either on the pending
+    /// suffix or absent from this scripthash.
+    fn seek_pending_above(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        filter: &HistoryFilter,
+        cursor: Fk,
+        limit: usize,
+        pending: &[Fk],
+    ) -> Result<(Vec<Fk>, bool), QueryError> {
+        let on_pending = pending.binary_search_by_key(&cursor.0, |fk| fk.0).is_ok();
+        if !on_pending && !filter.after_absent_keeps_older {
+            return Ok((Vec::new(), true));
+        }
+        if on_pending && filter.order == HistoryOrder::HeightAsc {
+            let fks = pending
                 .iter()
                 .copied()
-                .filter(|fk| fk.0 < cursor.0)
+                .filter(|fk| fk.0 > cursor.0)
+                .take(limit)
                 .collect();
-            let fks = match filter.order {
-                HistoryOrder::NewestFirst => self.newest_with_pending(walk, limit, &older)?,
-                HistoryOrder::HeightAsc => self.oldest_with_pending(walk, limit, &older)?,
-            };
-            return Ok((fks, !on_pending));
+            return Ok((fks, false));
         }
+        let older: Vec<Fk> = pending
+            .iter()
+            .copied()
+            .filter(|fk| fk.0 < cursor.0)
+            .collect();
+        let fks = match filter.order {
+            HistoryOrder::NewestFirst => self.newest_with_pending(walk, limit, &older)?,
+            HistoryOrder::HeightAsc => self.oldest_with_pending(walk, limit, &older)?,
+        };
+        Ok((fks, !on_pending))
+    }
+
+    /// `cursor` is at or below the durable tail. Pending rows are only a
+    /// suffix of an ascending page that starts inside the list.
+    fn seek_pending_in_list(
+        &self,
+        walk: &mut SeekWalk<'_>,
+        filter: &HistoryFilter,
+        cursor: Fk,
+        limit: usize,
+        pending: &[Fk],
+    ) -> Result<(Vec<Fk>, bool), QueryError> {
         let (page, exact) = self.seek_cursor_page(walk, cursor)?;
         if !exact && !filter.after_absent_keeps_older {
             return Ok((Vec::new(), true));
@@ -3521,7 +3547,7 @@ impl Query {
         if from_pending.len() == limit {
             return Ok(from_pending.to_vec());
         }
-        let last = walk.span.n_pages - 1;
+        let last = walk.span.page_count() - 1;
         let mut durable = self.seek_backward(walk, last, None, limit - from_pending.len())?;
         durable.extend_from_slice(from_pending);
         Ok(durable)
@@ -3595,7 +3621,7 @@ impl Query {
         }
         let mut acc = Vec::new();
         let mut index = page;
-        while index < walk.span.n_pages {
+        while index < walk.span.page_count() {
             let fks = self.span_page(walk, index)?;
             for fk in &fks {
                 if after.is_some_and(|cut| fk.0 <= cut) {
@@ -3896,14 +3922,63 @@ impl Query {
         if let Some(coins) = self.history_utxos_from_checkpoint(scripthash, view)? {
             return Ok(coins);
         }
-        let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
+        // A dense key has no pack. `U` already passed the serve limit, so the
+        // create count is not a second refusal. The heavy turn still applies.
+        let dense = self.dense_unspent_stats(scripthash, view, cap_live)?;
+        let _admit = if dense.is_some() {
+            self.heavy_turn(self.history_admit_count(scripthash)?)?
+        } else {
+            self.creates_admit(self.history_admit_count(scripthash)?)?
+        };
+        let skip_spent = dense.is_some_and(|stats| stats.spent_txo_count == 0);
         let items = self.history_confirmed_items(scripthash, view)?;
         let mut out = Vec::new();
         for item in &items {
-            self.push_unspent_output(scripthash, item.tx_fk, item.height, view.height.0, &mut out)?;
+            self.push_unspent_output(
+                scripthash,
+                item.tx_fk,
+                item.height,
+                view.height.0,
+                skip_spent,
+                &mut out,
+            )?;
         }
         out.sort_by(|a, b| a.height.cmp(&b.height).then(a.tx_pos.cmp(&b.tx_pos)));
         Ok(out)
+    }
+
+    /// Header stats when a covered dense key (`U * 4 >= N`) may be walked
+    /// without `--max-sh-creates`. `None` leaves the create cap in place.
+    /// Electrum (`cap_live`) still requires `U` inside that cap. Esplora
+    /// requires `U` inside `--utxos-limit` (`0` is the whole set).
+    fn dense_unspent_stats(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+        cap_live: bool,
+    ) -> Result<Option<ScriptHashChainStats>, QueryError> {
+        if !self.history_indexed_covers(view) {
+            return Ok(None);
+        }
+        let Some(stats) = self.history_shortcut(scripthash, view)? else {
+            return Ok(None);
+        };
+        let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
+        if u64::from(live) * 4 < u64::from(stats.tx_count) {
+            return Ok(None);
+        }
+        if cap_live {
+            let cap = self.max_sh_creates();
+            if cap > 0 && live > cap {
+                return Ok(None);
+            }
+        } else {
+            let limit = self.utxos_limit();
+            if limit > 0 && live > limit {
+                return Ok(None);
+            }
+        }
+        Ok(Some(stats))
     }
 
     /// Pack plus tail when `view` is at or above the checkpoint. `None` falls
@@ -4005,7 +4080,14 @@ impl Query {
             let Some(height) = self.store.tx_height_get(*fk)? else {
                 continue;
             };
-            self.push_unspent_output(scripthash, *fk, i64::from(height), view.height.0, &mut out)?;
+            self.push_unspent_output(
+                scripthash,
+                *fk,
+                i64::from(height),
+                view.height.0,
+                false,
+                &mut out,
+            )?;
         }
         for fk in tail.iter().chain(gap.iter()) {
             let Some(height) = self.store.tx_height_get(*fk)? else {
@@ -4014,7 +4096,14 @@ impl Query {
             if height > view.height.0 {
                 continue;
             }
-            self.push_unspent_output(scripthash, *fk, i64::from(height), view.height.0, &mut out)?;
+            self.push_unspent_output(
+                scripthash,
+                *fk,
+                i64::from(height),
+                view.height.0,
+                false,
+                &mut out,
+            )?;
         }
         out.sort_by(|a, b| a.height.cmp(&b.height).then(a.tx_pos.cmp(&b.tx_pos)));
         Ok(Some(out))
@@ -4026,6 +4115,7 @@ impl Query {
         fk: Fk,
         height: i64,
         view_height: u32,
+        skip_spent: bool,
         out: &mut Vec<ScriptHashUtxo>,
     ) -> Result<(), QueryError> {
         let (tx, outputs) = self.store.get_tx_meta_and_outputs(fk)?;
@@ -4034,14 +4124,16 @@ impl Query {
                 continue;
             }
             let vout = u32::try_from(vout).unwrap_or(u32::MAX);
-            let spent = self.store.has_confirmed_strong_spender_create_at(
-                fk,
-                vout,
-                None,
-                Some(view_height),
-            )?;
-            if spent {
-                continue;
+            if !skip_spent {
+                let spent = self.store.has_confirmed_strong_spender_create_at(
+                    fk,
+                    vout,
+                    None,
+                    Some(view_height),
+                )?;
+                if spent {
+                    continue;
+                }
             }
             out.push(ScriptHashUtxo {
                 tx_hash: tx.txid,
