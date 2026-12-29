@@ -2980,6 +2980,16 @@ fn first_start_clears_only_its_own_creation() {
     drop(Store::open_or_create_tiny(&volume).unwrap());
     assert!(volume.join("lost+found").is_dir());
 
+    // The cold volume has one too, also after a creation that was cut short.
+    let (hot, cold) = (root.join("split-hot"), root.join("split-cold"));
+    std::fs::create_dir_all(cold.join("lost+found")).unwrap();
+    let split = StoreLayout::tiny(&hot).with_cold_dir(&cold);
+    drop(Store::open_or_create_layout(split.clone()).unwrap());
+    std::fs::remove_file(hot.join("meta")).unwrap();
+    drop(Store::open_or_create_layout(split.clone()).unwrap());
+    drop(Store::open_or_create_layout(split).unwrap());
+    assert!(cold.join("lost+found").is_dir());
+
     // Killed before `store.secret`, the first file, had its name.
     let early = root.join("early");
     std::fs::create_dir_all(&early).unwrap();

@@ -11,7 +11,7 @@ use crate::error::StoreError;
 use crate::file::{TableFile, FILE_HEADER_LEN};
 use crate::store::{
     clear_store_dir, rename_legacy_inwit_files, seqsigwit_files_present, seqsigwit_reloc_path,
-    StoreLayout,
+    store_dir_names, StoreLayout,
 };
 use crate::store_secret::{secret_path, StoreSecret};
 use crate::txid_body::TxidBody;
@@ -86,18 +86,9 @@ fn record(layout: &StoreLayout) -> Result<(), StoreError> {
 
 /// The cold store holds a file other than the owner record and its tmp.
 fn holds_files(cold: &Path) -> Result<bool, StoreError> {
-    let rd = match std::fs::read_dir(cold) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(StoreError::io(cold, e)),
-    };
-    for ent in rd {
-        let name = ent.map_err(|e| StoreError::io(cold, e))?.file_name();
-        if !name.to_string_lossy().starts_with(COLD_OWNER_NAME) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(store_dir_names(cold)?
+        .iter()
+        .any(|name| !name.to_string_lossy().starts_with(COLD_OWNER_NAME)))
 }
 
 fn not_ours(layout: &StoreLayout) -> StoreError {

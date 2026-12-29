@@ -3230,7 +3230,7 @@ fn refuse_foreign_files(dir: &Path) -> Result<(), StoreError> {
 
 /// Sorted names in a store directory, without the `lost+found` of a volume
 /// mounted there.
-fn store_dir_names(dir: &Path) -> Result<Vec<std::ffi::OsString>, StoreError> {
+pub(crate) fn store_dir_names(dir: &Path) -> Result<Vec<std::ffi::OsString>, StoreError> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }

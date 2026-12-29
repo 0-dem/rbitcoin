@@ -2273,7 +2273,7 @@ fn startup_index_mode_sh_head_degraded_direct_and_tip() {
 /// so open discards a scripthash index that does not decode instead of
 /// failing on it (issue 2354). The store holds a chain, so open does not
 /// treat the failure as an unfinished first creation. A first start with the
-/// flag creates the store.
+/// flag creates the store, and one refused for foreign files writes nothing.
 #[test]
 fn sh_force_rebuild_opens_past_an_index_that_does_not_decode() {
     let dir = scratch("sh-force-rebuild-open");
@@ -2296,6 +2296,21 @@ fn sh_force_rebuild_opens_past_an_index_that_does_not_decode() {
     cfg.sh_force_rebuild = true;
     let handle = run_node(cfg).expect("a first start has nothing to rebuild");
     handle.shutdown().unwrap();
+
+    let dir = scratch("sh-force-rebuild-foreign");
+    let mut cfg = tiny_regtest(dir.path());
+    cfg.sh_force_rebuild = true;
+    let store = cfg.store_layout().dir;
+    std::fs::create_dir_all(&store).unwrap();
+    for name in ["meta", "scripthash.rebuild"] {
+        std::fs::write(store.join(name), b"a file of something else").unwrap();
+    }
+    assert!(run_node(cfg).is_err());
+    assert_eq!(std::fs::read_dir(&store).unwrap().count(), 2);
+    assert_eq!(
+        std::fs::read(store.join("scripthash.rebuild")).unwrap(),
+        b"a file of something else"
+    );
 }
 
 /// The tweak watermark is behind the tip and the keep file is gone.

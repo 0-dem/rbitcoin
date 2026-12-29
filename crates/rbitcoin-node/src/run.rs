@@ -442,14 +442,15 @@ fn run_node_locked(config: NodeConfig, locked: impl FnOnce()) -> Result<NodeHand
 /// `RBITCOIN_SH_FORCE_REBUILD`: request the rebuild before the store opens,
 /// so open discards an index that does not decode instead of failing on it.
 /// The store opens that index with or without `--sh-index`. The request is
-/// the persisted form of the flag; the finished rebuild clears it. A first
-/// start has no index yet, and its store directory must stay empty.
+/// the persisted form of the flag; the finished rebuild clears it. Without a
+/// readable `meta` there is no index to rebuild, and the directory may hold
+/// files of something else.
 fn request_forced_sh_rebuild(config: &NodeConfig) -> Result<(), NodeError> {
     if !config.sh_force_rebuild {
         return Ok(());
     }
     let store = config.store_layout().dir;
-    if !store.join("meta").exists() {
+    if rbitcoin_store::store::check_meta(&store).is_err() {
         return Ok(());
     }
     rbitcoin_store::scripthash::mark_sh_rebuild(&store).map_err(NodeError::Store)
