@@ -375,7 +375,7 @@ Optional HTTP JSON-RPC subset (default **off**). TCP and the unix socket each ha
 
 `--rpc` binds `{datadir}/rpc.sock` (mode **0600**, filesystem auth, no HTTP header).
 
-`--rpc-socket PATH` binds that socket at PATH instead, mode **0660**, so a client in rbitcoin's group can connect without traversing the `0700` datadir.
+`--rpc-socket PATH` binds that socket at PATH instead, mode **0660**, so a client in rbitcoin's group can connect without traversing the `0700` datadir. A start replaces the socket file of a stopped node. An ordinary file at PATH, or the socket of a running process, is an error and stays. With `--rpc-listen` too, the node logs that error as a warning and serves TCP only. A unix `--esplora-listen` path follows the same rule. An empty `.lock` file stays beside each socket, so that two nodes that start together cannot take the path from each other.
 
 `--rpc-listen` adds TCP on `127.0.0.1:<network port>` when ADDR is omitted (mainnet 8332, testnet 18332, testnet4 48332, testnet5 18352, signet 38332, regtest 18443).
 

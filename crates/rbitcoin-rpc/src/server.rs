@@ -327,7 +327,6 @@ pub async fn run_rpc(
 
     #[cfg(unix)]
     let socket_path_out = if let Some(ref sock) = config.socket_path {
-        let _ = std::fs::remove_file(sock);
         let mode = if config.socket_shared { 0o660 } else { 0o600 };
         // A too-long path (`SUN_LEN`) must not drop the TCP listener. Its
         // stop flag lives on the handle; returning Err here leaked the

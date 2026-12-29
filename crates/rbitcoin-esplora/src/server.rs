@@ -1949,8 +1949,9 @@ pub async fn run_esplora(
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let _ = std::fs::remove_file(&path);
-            let listener = bind_unix_mode(&path, 0o660)?;
+            let listener = bind_unix_mode(&path, 0o660).map_err(|e| {
+                std::io::Error::new(e.kind(), format!("unix bind {}: {e}", path.display()))
+            })?;
             let task = spawn_capped(
                 listener,
                 app,

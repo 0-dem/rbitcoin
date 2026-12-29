@@ -256,6 +256,84 @@ async fn long_socket_path_fallback_and_bind_error() {
     }
 }
 
+/// A start replaces the socket file a stopped server left. An ordinary file,
+/// the socket of a running server, and a start that is under way at the same
+/// path stop it and stay as they are.
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_bind_replaces_only_a_stale_socket() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = rbitcoin_store::testutil::TempDir::for_socket().expect("temp dir");
+    let hub = Arc::new(open_regtest_hub(&dir.join("store")));
+    let mempool =
+        MempoolHub::open_with_weight(dir.join("mempool"), Arc::clone(&hub.query), 300_000_000)
+            .unwrap();
+    let sock = dir.path().join("s.sock");
+    let start = || {
+        let mut cfg = regtest_rpc(dir.path());
+        cfg.listen = None;
+        cfg.socket_path = Some(sock.clone());
+        let (query, mempool) = (Arc::clone(&hub.query), Arc::clone(&mempool));
+        start_rpc(
+            cfg,
+            query,
+            Some(mempool),
+            None,
+            None,
+            Some(Arc::clone(&hub)),
+            None,
+        )
+    };
+
+    std::fs::write(&sock, b"notes").unwrap();
+    let err = start().await.err().expect("an ordinary file is in the way");
+    assert!(err.contains("not a socket"), "{err}");
+    assert_eq!(std::fs::read(&sock).unwrap(), b"notes");
+    std::fs::remove_file(&sock).unwrap();
+
+    let running = start().await.unwrap();
+    let inode = std::fs::metadata(&sock).unwrap().ino();
+    let err = start().await.err().expect("a server is running there");
+    assert!(err.contains("another process"), "{err}");
+    assert_eq!(std::fs::metadata(&sock).unwrap().ino(), inode);
+    tokio::net::UnixStream::connect(&sock).await.unwrap();
+
+    running.shutdown().await;
+    assert!(sock.exists(), "the stopped server leaves its socket file");
+
+    // Another start has seen the stale file and not bound yet.
+    let lock_path = dir.path().join("s.sock.lock");
+    let lock = std::fs::File::create(&lock_path).unwrap();
+    lock.lock().unwrap();
+    let inode = std::fs::metadata(&sock).unwrap().ino();
+    let err = start().await.err().expect("another start holds the path");
+    assert!(err.contains("another process"), "{err}");
+    assert_eq!(std::fs::metadata(&sock).unwrap().ino(), inode);
+    lock.unlock().unwrap();
+    start().await.unwrap().shutdown().await;
+
+    std::fs::remove_file(&lock_path).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::os::unix::fs::symlink(&elsewhere, &lock_path).unwrap();
+    let err = start().await.err().expect("a symlinked lock is refused");
+    assert!(err.contains("s.sock.lock"), "{err}");
+    assert!(!elsewhere.exists(), "the open created the link's target");
+
+    // A pipe without a reader is refused, not waited for.
+    std::fs::remove_file(&lock_path).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&lock_path)
+        .status();
+    assert!(made.unwrap().success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = sock.clone();
+    std::thread::spawn(move || {
+        tx.send(rbitcoin_rpc::server::bind_unix_mode(&path, 0o600).is_err())
+    });
+    let refused = rx.recv_timeout(Duration::from_secs(10));
+    assert_eq!(refused, Ok(true), "the open waited for a reader");
+}
+
 /// Smoke-tests TCP RPC (`getblockcount`, `help`, `getmempoolinfo`,
 /// `getblockchaininfo`), 401 auth gates, and `--rest` on vs off (200 vs 404).
 #[tokio::test]

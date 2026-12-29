@@ -36,16 +36,86 @@ const DEFAULT_REPLY_WAIT: Duration = Duration::from_secs(30);
 pub const DEFAULT_REPLY_CHUNK: usize = 64 * 1024;
 
 /// Bind a unix domain socket and set its permission bits directly without
-/// touching the process-wide `umask`.
+/// touching the process-wide `umask`. The socket file of a process that is
+/// gone is replaced. Any other file at `path` is an error and stays.
 #[cfg(unix)]
 pub fn bind_unix_mode(
     path: &std::path::Path,
     mode: u32,
 ) -> std::io::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt;
-    let listener = tokio::net::UnixListener::bind(path)?;
+    let lock = lock_socket_path(path)?;
+    let bound = remove_stale_socket(path).and_then(|()| tokio::net::UnixListener::bind(path));
+    // A child forked meanwhile shares the lock until it execs, so closing the
+    // file is not enough.
+    let _ = lock.unlock();
+    let listener = bound?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     Ok(listener)
+}
+
+/// Lock `{path}.lock`, so that of two starts over one stale socket the second
+/// cannot remove what the first just bound. The file stays: removing it would
+/// let two starts lock different files. Its holder is about to bind `path`, so
+/// a held lock is an error at once.
+#[cfg(unix)]
+fn lock_socket_path(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::fs::TryLockError;
+    use std::io::Error;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let named = |e: Error| Error::new(e.kind(), format!("{}: {e}", name.display()));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        // The open must not wait for the reader of a pipe someone put there.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&name)
+        .map_err(named)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(socket_in_use()),
+        Err(TryLockError::Error(e)) => Err(named(e)),
+    }
+}
+
+#[cfg(unix)]
+fn socket_in_use() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        "another process is using that socket",
+    )
+}
+
+#[cfg(unix)]
+fn remove_stale_socket(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::FileTypeExt;
+    let file_type = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !file_type.is_socket() {
+        return Err(Error::new(
+            ErrorKind::AlreadyExists,
+            "a file that is not a socket is there",
+        ));
+    }
+    // A datagram socket cannot connect to a stream listener, so this probe
+    // takes no connection slot from one and never waits. Only a socket no
+    // process holds refuses it.
+    match std::os::unix::net::UnixDatagram::unbound()?.connect(path) {
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(path),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Err(Error::new(
+            e.kind(),
+            "another user's socket is there; remove it if no node is using it",
+        )),
+        _ => Err(socket_in_use()),
+    }
 }
 
 /// Serve one accepted HTTP/1 socket with header and response-write deadlines.
