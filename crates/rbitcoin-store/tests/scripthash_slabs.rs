@@ -430,3 +430,136 @@ fn rebuild_drops_the_utxo_side_file_and_the_history_mark() {
     assert!(!store.scripthash.history_marked());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 256 create fks stay in a body slab. 257 spills to the side file and stays
+/// there through 200. 128 returns to a body slab.
+#[test]
+fn utxo_storage_band_spills_at_257_and_returns_at_128() {
+    use rbitcoin_primitives::Fk;
+    use rbitcoin_store::scripthash::SH_UTXO_FILE;
+    use rbitcoin_store::scripthash_layout::{unpack8, ShHeadValue};
+    use rbitcoin_store::scripthash_pages::ShHistoryStats;
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+
+    let dir = rbitcoin_store::testutil::fresh_path("sh-utxo-band");
+    let store = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let n = SH_MEGAKEY_MIN_FKS;
+    let rows: Vec<Fk> = (1..=u64::from(n)).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n,
+        funded_txo_count: 1,
+        funded_txo_sum: 1,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    let key = [0x51; 32];
+    store
+        .scripthash
+        .install_history(&key, &rows, n, &stats)
+        .unwrap();
+    let creates = store.scripthash.entry_count();
+    let body_at_history = store.scripthash.ovf_file().logical_len();
+    let utxo = dir.join(SH_UTXO_FILE);
+    assert_eq!(std::fs::metadata(&utxo).unwrap().len(), 0);
+
+    let packed = |store: &rbitcoin_store::Store, n_fks: u64| {
+        let fks: Vec<u64> = (1..=n_fks).collect();
+        store
+            .scripthash
+            .replace_utxo_checkpoint(&key, &fks, n_fks, 7, n_fks as u32)
+            .unwrap();
+        store.scripthash.read_utxo_checkpoint(&key).unwrap()
+    };
+
+    let at_256 = packed(&store, 256);
+    assert!(!at_256.side_file, "256 fks stay in the body");
+    assert!(
+        at_256.class.unwrap() <= 7,
+        "class {}",
+        at_256.class.unwrap()
+    );
+    assert_eq!(at_256.ckpt_len, 256);
+    assert_eq!(at_256.fks.len(), 256);
+    assert_eq!(at_256.fks[255].0, 256);
+    match unpack8(at_256.pack8).unwrap() {
+        ShHeadValue::Slab { class, used, off } => {
+            assert!(class <= 7);
+            assert_eq!(used, 256);
+            assert_eq!(off, at_256.off);
+        }
+        other => panic!("256 fks must be a body slab, got {other:?}"),
+    }
+    assert_eq!(std::fs::metadata(&utxo).unwrap().len(), 0);
+    let body_at_256 = store.scripthash.ovf_file().logical_len();
+    assert!(body_at_256 > body_at_history);
+    let mut prefix = [0u8; 2];
+    store
+        .scripthash
+        .ovf_file()
+        .read_at(at_256.off, &mut prefix)
+        .unwrap();
+    assert_eq!(
+        u16::from_le_bytes(prefix),
+        256,
+        "body slab keeps the u16 count"
+    );
+    assert_eq!(store.scripthash.history_stats(&key).unwrap(), Some(stats));
+    assert_eq!(store.scripthash.entry_count(), creates);
+
+    let at_257 = packed(&store, 257);
+    assert!(at_257.side_file, "257 fks spill to scripthash.utxo");
+    assert!(at_257.class.unwrap() >= 8);
+    assert_eq!(at_257.ckpt_len, 257);
+    assert_eq!(at_257.fks.len(), 257);
+    assert_eq!(at_257.fks[256].0, 257);
+    match unpack8(at_257.pack8).unwrap() {
+        ShHeadValue::Slab { class, used, off } => {
+            assert!(class >= 8);
+            assert_eq!(used, 2);
+            assert_eq!(off, at_257.off);
+        }
+        other => panic!("257 fks must be a side slab, got {other:?}"),
+    }
+    assert_eq!(store.scripthash.ovf_file().logical_len(), body_at_256);
+    let side_bytes = std::fs::read(&utxo).unwrap();
+    assert_eq!(
+        side_bytes[at_257.off as usize], 0x01,
+        "side stream has no u16 prefix"
+    );
+    assert_eq!(store.scripthash.entry_count(), creates);
+
+    let at_200 = packed(&store, 200);
+    assert!(at_200.side_file, "200 fks stay in the side file");
+    assert_eq!(at_200.class.unwrap(), 8);
+    assert_eq!(at_200.ckpt_len, 200);
+    assert_eq!(at_200.fks.len(), 200);
+    assert_eq!(at_200.fks[199].0, 200);
+    match unpack8(at_200.pack8).unwrap() {
+        ShHeadValue::Slab { used, class, .. } => {
+            assert_eq!(class, 8);
+            assert_eq!(used, 2);
+        }
+        other => panic!("200 fks must stay a class-8 side slab, got {other:?}"),
+    }
+    assert_ne!(at_200.off, at_257.off);
+    assert_eq!(store.scripthash.ovf_file().logical_len(), body_at_256);
+
+    let at_128 = packed(&store, 128);
+    assert!(!at_128.side_file, "128 fks return to a body slab");
+    assert!(at_128.class.unwrap() <= 7);
+    assert_eq!(at_128.ckpt_len, 128);
+    assert_eq!(at_128.fks.len(), 128);
+    assert_eq!(at_128.fks[127].0, 128);
+    match unpack8(at_128.pack8).unwrap() {
+        ShHeadValue::Slab { class, used, off } => {
+            assert!(class <= 7);
+            assert_eq!(used, 128);
+            assert_eq!(off, at_128.off);
+        }
+        other => panic!("128 fks must be a body slab, got {other:?}"),
+    }
+    assert!(store.scripthash.ovf_file().logical_len() > body_at_256);
+    assert_eq!(store.scripthash.history_stats(&key).unwrap(), Some(stats));
+    assert_eq!(store.scripthash.entry_count(), creates);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -510,6 +510,29 @@ pub fn sh_page_carry_checkpoint(
     }
 }
 
+/// Stamp a checkpoint onto the last page. The page word stays 0: this page
+/// holds `ckpt_fk` until a later spill names the old offset.
+pub fn sh_page_put_checkpoint(
+    page: &mut [u8; SH_PAGE_SIZE],
+    pack_word: u64,
+    ckpt_fk: u64,
+    ckpt_height: u32,
+    ckpt_rows: u32,
+    ckpt_len: u32,
+) {
+    page[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_OFF_UTXO_PACK8 + 8]
+        .copy_from_slice(&pack_word.to_le_bytes());
+    page[SH_PAGE_OFF_UTXO_CKPT_FK..SH_PAGE_OFF_UTXO_CKPT_FK + 8]
+        .copy_from_slice(&ckpt_fk.to_le_bytes());
+    page[SH_PAGE_OFF_UTXO_CKPT_HEIGHT..SH_PAGE_OFF_UTXO_CKPT_HEIGHT + 4]
+        .copy_from_slice(&ckpt_height.to_le_bytes());
+    page[SH_PAGE_OFF_UTXO_CKPT_ROWS..SH_PAGE_OFF_UTXO_CKPT_ROWS + 4]
+        .copy_from_slice(&ckpt_rows.to_le_bytes());
+    page[SH_PAGE_OFF_UTXO_CKPT_LEN..SH_PAGE_OFF_UTXO_CKPT_LEN + 4]
+        .copy_from_slice(&ckpt_len.to_le_bytes());
+    page[SH_PAGE_OFF_UTXO_CKPT_PAGE..SH_PAGE_OFF_UTXO_CKPT_PAGE + 8].fill(0);
+}
+
 /// Add funded and spent counts and sums. `delta.tx_count` is ignored.
 pub fn sh_page_add_stats(
     page: &mut [u8; SH_PAGE_SIZE],

@@ -17,20 +17,22 @@ use crate::page_guard;
 use crate::scripthash_dirty::{ShDirty, ShMarked, ShScope};
 use crate::scripthash_head::{prefix_shard_of, ScriptHashHead};
 use crate::scripthash_layout::{
-    head_key_from_full, pack8, pack8_bytes, payload_start, slab_bytes, ShHeadValue,
+    head_key_from_full, pack8, pack8_bytes, payload_start, slab_bytes, unpack8, ShHeadValue,
     SH_ALLOC_HEADER_LEN, SH_ALLOC_MAGIC, SH_ALLOC_VERSION, SH_HEAD_KEY_LEN, SH_INLINE_CAP,
     SH_MAX_CLASS, SH_MAX_SLAB_CLASS, SH_PAGE_SLAB_CLASS, SH_PREFIX_PAGE,
 };
 use crate::scripthash_mphf::MphfHead;
 use crate::scripthash_overflow::wipe_legacy_fullsize_overflow;
 use crate::scripthash_pages::{
-    sh_history_apply, sh_page_apply_delta, sh_page_as_array, sh_page_carry_checkpoint,
-    sh_page_chunk_ranges, sh_page_chunk_ranges_history, sh_page_decode_slice_into,
-    sh_page_entries_into, sh_page_extent, sh_page_extent_creates, sh_page_first_off,
-    sh_page_history_stats, sh_page_is_last, sh_page_last_fk, sh_page_next,
+    sh_history_apply, sh_page_apply_delta, sh_page_as_array, sh_page_as_array_mut,
+    sh_page_carry_checkpoint, sh_page_chunk_ranges, sh_page_chunk_ranges_history,
+    sh_page_decode_slice_into, sh_page_entries_into, sh_page_extent, sh_page_extent_creates,
+    sh_page_first_off, sh_page_history_stats, sh_page_is_last, sh_page_last_fk, sh_page_next,
     sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_pack_history_last_fks,
-    sh_page_set_extent_creates, sh_page_set_next, sh_page_try_append, ShHistoryStats, ShStatDelta,
-    SH_FLAG_BIT, SH_HISTORY_APPEND_NEEDS_DELTA, SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_SIZE,
+    sh_page_put_checkpoint, sh_page_set_extent_creates, sh_page_set_next, sh_page_try_append,
+    ShHistoryStats, ShStatDelta, SH_FLAG_BIT, SH_HISTORY_APPEND_NEEDS_DELTA,
+    SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_HISTORY_HEADER_LEN, SH_PAGE_HISTORY_VER,
+    SH_PAGE_OFF_UTXO_CKPT_LEN, SH_PAGE_OFF_UTXO_PACK8, SH_PAGE_OFF_VER, SH_PAGE_SIZE,
     SH_PAGE_STREAM_MAX,
 };
 use crate::scripthash_slabs::{
@@ -818,6 +820,8 @@ pub const SH_HISTORY_MARK: &str = "scripthash.history";
 pub const SH_UTXO_FILE: &str = "scripthash.utxo";
 /// `used` in a class `8..=24` pack word. The count is `utxo_ckpt_len`.
 pub const SH_UTXO_SIDE_USED: u16 = 2;
+/// A side-file pack moves back to a body slab at this many fks or fewer.
+pub const SH_UTXO_SLAB_RETURN: usize = 128;
 
 struct UtxoSideFile {
     file: TableFile,
@@ -831,6 +835,31 @@ pub struct UtxoSidePack {
     pub off: u64,
     pub ckpt_len: u32,
     pub pack8: u64,
+}
+
+/// The checkpoint stamped on a history key, with its fks loaded.
+#[doc(hidden)]
+pub struct StoredUtxoPack {
+    pub pack8: u64,
+    pub off: u64,
+    pub ckpt_len: u32,
+    pub class: Option<u8>,
+    pub side_file: bool,
+    pub fks: Vec<Fk>,
+}
+
+/// Side file when the set is already there and still above [`SH_UTXO_SLAB_RETURN`],
+/// or when a body pack grows to [`SH_MEGAKEY_MIN_FKS`].
+fn utxo_pack_goes_side(prev: &ShHeadValue, n: usize) -> bool {
+    let prev_side = matches!(
+        prev,
+        ShHeadValue::Slab { class, .. } if *class >= SH_PAGE_SLAB_CLASS
+    );
+    if prev_side {
+        n > SH_UTXO_SLAB_RETURN
+    } else {
+        n >= SH_MEGAKEY_MIN_FKS as usize
+    }
 }
 
 /// How `scripthash.body` is oriented on disk (schema 17 variant).
@@ -4383,6 +4412,221 @@ impl ScriptHashTable {
         sh_set_body_grow(&file);
         let (alloc, _) = read_alloc_header(&file)?;
         Ok(UtxoSideFile { file, alloc })
+    }
+
+    /// Pack `fks` into the body or the side file and stamp the last history page.
+    ///
+    /// 256 fks stay a body slab. 257 spills. A side-file pack stays there until
+    /// the set is [`SH_UTXO_SLAB_RETURN`] or smaller. The previous slab is left
+    /// in place: a later epoch frees it.
+    #[doc(hidden)]
+    pub fn replace_utxo_checkpoint(
+        &self,
+        key: &[u8; 32],
+        fks: &[u64],
+        ckpt_fk: u64,
+        ckpt_height: u32,
+        ckpt_rows: u32,
+    ) -> Result<(), StoreError> {
+        let (last_page, home, prev) = self.utxo_checkpoint_home(key)?;
+        let kh = KeyHome::from(home);
+        let ckpt_len = u32::try_from(fks.len())
+            .map_err(|_| StoreError::Corrupt("scripthash utxo pack exceeds class 24"))?;
+        let pack_word = if utxo_pack_goes_side(&prev, fks.len()) {
+            self.write_utxo_side_pack(fks)?.pack8
+        } else if fks.is_empty() {
+            0
+        } else if fks.len() == 1 {
+            if fks[0] == 0 || fks[0] & SH_FLAG_BIT != 0 {
+                return Err(StoreError::Corrupt("scripthash fk stream null first fk"));
+            }
+            pack8(&ShHeadValue::inline_one(Fk(fks[0])))?
+        } else {
+            let body = self.body_for(key, kh);
+            let mut alloc = self.alloc_for(key, kh).lock().unwrap();
+            let val = self.write_utxo_body_pack(body, &mut alloc, fks)?;
+            pack8(&val)?
+        };
+        let body = self.body_for(key, kh);
+        self.stamp_utxo_checkpoint(
+            body,
+            last_page,
+            pack_word,
+            ckpt_fk,
+            ckpt_height,
+            ckpt_rows,
+            ckpt_len,
+        )
+    }
+
+    /// Load the checkpoint `replace_utxo_checkpoint` stamped.
+    ///
+    /// Class `0..=7` is read from the key's body. Class `8..=24` is read from
+    /// [`SH_UTXO_FILE`]. A decoded count other than `utxo_ckpt_len` is `Corrupt`.
+    #[doc(hidden)]
+    pub fn read_utxo_checkpoint(&self, key: &[u8; 32]) -> Result<StoredUtxoPack, StoreError> {
+        let (last_page, home, _) = self.utxo_checkpoint_home(key)?;
+        let body = self.body_for(key, KeyHome::from(home));
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        body.read_at(last_page, &mut buf)?;
+        let page = sh_page_as_array(&buf)?;
+        let pack_word = u64::from_le_bytes(
+            page[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_OFF_UTXO_PACK8 + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let ckpt_len = u32::from_le_bytes(
+            page[SH_PAGE_OFF_UTXO_CKPT_LEN..SH_PAGE_OFF_UTXO_CKPT_LEN + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let head = unpack8(pack_word)?;
+        match head {
+            ShHeadValue::Empty => {
+                if ckpt_len != 0 {
+                    return Err(StoreError::Corrupt("scripthash utxo decoded count"));
+                }
+                Ok(StoredUtxoPack {
+                    pack8: pack_word,
+                    off: 0,
+                    ckpt_len,
+                    class: None,
+                    side_file: false,
+                    fks: Vec::new(),
+                })
+            }
+            ShHeadValue::Inline { entries, used } => {
+                if ckpt_len != u32::from(used) {
+                    return Err(StoreError::Corrupt("scripthash utxo decoded count"));
+                }
+                Ok(StoredUtxoPack {
+                    pack8: pack_word,
+                    off: 0,
+                    ckpt_len,
+                    class: None,
+                    side_file: false,
+                    fks: entries[..used as usize].to_vec(),
+                })
+            }
+            ShHeadValue::Slab { class, used, off } if class >= SH_PAGE_SLAB_CLASS => {
+                if used != SH_UTXO_SIDE_USED {
+                    return Err(StoreError::Corrupt("scripthash utxo side used"));
+                }
+                let fks = self.read_utxo_side_pack(class, off, ckpt_len)?;
+                Ok(StoredUtxoPack {
+                    pack8: pack_word,
+                    off,
+                    ckpt_len,
+                    class: Some(class),
+                    side_file: true,
+                    fks,
+                })
+            }
+            ShHeadValue::Slab { class, off, .. } => {
+                let fks = self.read_slab(body, class, off)?;
+                if fks.len() != ckpt_len as usize {
+                    return Err(StoreError::Corrupt("scripthash utxo decoded count"));
+                }
+                Ok(StoredUtxoPack {
+                    pack8: pack_word,
+                    off,
+                    ckpt_len,
+                    class: Some(class),
+                    side_file: false,
+                    fks,
+                })
+            }
+            ShHeadValue::Extent { .. } => {
+                Err(StoreError::Corrupt("scripthash utxo pack is an extent"))
+            }
+        }
+    }
+
+    fn utxo_checkpoint_home(
+        &self,
+        key: &[u8; 32],
+    ) -> Result<(u64, LocatedHome, ShHeadValue), StoreError> {
+        let Some((cur, home)) = self.locate_head(key)? else {
+            return Err(StoreError::Corrupt(
+                "scripthash utxo checkpoint on a missing key",
+            ));
+        };
+        let ShHeadValue::Extent { last_page } = cur else {
+            return Err(StoreError::Corrupt(
+                "scripthash utxo checkpoint on a key with no extent",
+            ));
+        };
+        let body = self.body_for(key, KeyHome::from(home));
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        body.read_at(last_page, &mut buf)?;
+        let page = sh_page_as_array(&buf)?;
+        if page[SH_PAGE_OFF_VER] != SH_PAGE_HISTORY_VER {
+            return Err(StoreError::Corrupt(
+                "scripthash utxo checkpoint on a non-history page",
+            ));
+        }
+        let pack_word = u64::from_le_bytes(
+            page[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_OFF_UTXO_PACK8 + 8]
+                .try_into()
+                .unwrap(),
+        );
+        Ok((last_page, home, unpack8(pack_word)?))
+    }
+
+    fn write_utxo_body_pack(
+        &self,
+        body: &TableFile,
+        alloc: &mut AllocState,
+        fks: &[u64],
+    ) -> Result<ShHeadValue, StoreError> {
+        let mut payload = [0u8; 2048];
+        let packed_len = encode_slab_payload_into(&mut payload, fks)?;
+        let class = slab_class_for_packed_len(packed_len).ok_or(StoreError::Corrupt(
+            "scripthash utxo body pack exceeds class 7",
+        ))?;
+        let mut gaps = Vec::new();
+        let off = self.alloc_slab(body, alloc, class, &mut gaps)?;
+        let need = slab_bytes(class) as usize;
+        let mut buf = vec![0u8; need];
+        buf[..packed_len].copy_from_slice(&payload[..packed_len]);
+        let mut batch = body.batch();
+        batch.write_unnamed(off, &buf)?;
+        for (gap_class, gap_off) in gaps {
+            self.free_slab(&mut batch, alloc, gap_class, gap_off)?;
+        }
+        batch.reserve(alloc.bump)?;
+        batch.sync()?.publish_len()?;
+        write_alloc_header_no_links(body, alloc)?;
+        body.flush()?;
+        let used = u16::try_from(fks.len())
+            .map_err(|_| StoreError::Corrupt("scripthash utxo body pack exceeds class 7"))?;
+        Ok(ShHeadValue::slab(class, used, off))
+    }
+
+    fn stamp_utxo_checkpoint(
+        &self,
+        body: &TableFile,
+        last_page: u64,
+        pack_word: u64,
+        ckpt_fk: u64,
+        ckpt_height: u32,
+        ckpt_rows: u32,
+        ckpt_len: u32,
+    ) -> Result<(), StoreError> {
+        let mut page = [0u8; SH_PAGE_SIZE];
+        body.read_at(last_page, &mut page)?;
+        let page = sh_page_as_array_mut(&mut page)?;
+        sh_page_put_checkpoint(page, pack_word, ckpt_fk, ckpt_height, ckpt_rows, ckpt_len);
+        let bytes = page[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_HISTORY_HEADER_LEN].to_vec();
+        let (res, gen) = {
+            let scope = self.dirty.lock_read();
+            self.dirty.mark_and_run(&scope, &self.store_dir, |_mark| {
+                body.write_sector(last_page + SH_PAGE_OFF_UTXO_PACK8 as u64, &bytes)?;
+                body.flush()
+            })
+        };
+        res?;
+        self.clear_published(gen)
     }
 
     #[doc(hidden)]
