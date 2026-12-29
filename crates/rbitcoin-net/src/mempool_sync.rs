@@ -43,7 +43,8 @@ pub const CORE_DEFAULT_MAX_MEMPOOL_MB: u64 = 300;
 pub const REPEAT_ASKS: u32 = 5;
 
 /// Seconds from a `mempool` request to the first repeat. The distance doubles
-/// each time, so the last repeat is 31 minutes after the request.
+/// each time, so the last repeat is 31 minutes after the request, or later if
+/// one had to wait for the backlog.
 pub const FIRST_REPEAT_SECS: u64 = 60;
 
 /// The fewest bytes a 64-bit Core counts against `-maxmempool` for one

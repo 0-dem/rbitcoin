@@ -702,7 +702,7 @@ async fn the_mempool_is_asked_for_again_while_the_peer_may_still_load_it() {
             for second in [0, 59] {
                 peers.set_mock_now(start + minute * 60 + second);
                 heartbeat(&hub, &out_tx, &mut follow, &p).await;
-                if mempool_requests(&drain(&mut rx)) == 1 {
+                for _ in 0..mempool_requests(&drain(&mut rx)) {
                     asked_at.push((minute, second));
                 }
             }
