@@ -413,6 +413,23 @@ impl Query {
         self.sh.pending_cv.notify_all();
     }
 
+    /// A history mark with no `scripthash.utxo` is a torn directory. Address
+    /// routes answer 503 until a rebuild. Open stays `Ok`: this is not
+    /// `StoreError::Corrupt`, and the key is not served as `NONE`.
+    pub(crate) fn degrade_if_utxo_side_missing(&self) {
+        if !self.store.scripthash.history_marked() {
+            return;
+        }
+        let path = self
+            .store
+            .path()
+            .join(rbitcoin_store::scripthash::SH_UTXO_FILE);
+        if path.is_file() {
+            return;
+        }
+        self.mark_sh_degraded("scripthash.utxo is missing beside the history mark");
+    }
+
     /// Run one scripthash read for a request. A fault is latched only when it
     /// survives a second read with the appender held out: an append rewrites a
     /// slab in place, so a read that lands inside it can see a torn row that

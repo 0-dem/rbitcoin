@@ -1344,6 +1344,7 @@ impl Query {
             q.repair_sp_tweaks(t)?;
         }
         q.open_seqsigwit_files()?;
+        q.degrade_if_utxo_side_missing();
         Ok(q)
     }
 

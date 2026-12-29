@@ -1418,3 +1418,75 @@ fn history_read_includes_a_queued_spend() {
     assert_eq!(applied.spent_txo_count, 1);
     assert_eq!(applied.spent_txo_sum, coin);
 }
+
+/// A start that finds the history mark and no `scripthash.utxo` degrades.
+/// Open stays `Ok`. The serve is 503, not a `NONE` checkpoint.
+#[test]
+fn history_mark_without_the_utxo_file_degrades() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-missing");
+    let n = SH_MEGAKEY_MIN_FKS;
+    let fks: Vec<Fk> = (1..=u64::from(n)).map(Fk).collect();
+    let key = [0x71u8; 32];
+    q.store
+        .scripthash
+        .install_history(
+            &key,
+            &fks,
+            n,
+            &rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: n,
+                funded_txo_sum: i64::from(n),
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+        )
+        .expect("history mark");
+    assert!(q.store.scripthash.history_marked());
+    let utxo = dir.path().join(rbitcoin_store::scripthash::SH_UTXO_FILE);
+    assert!(
+        utxo.is_file(),
+        "install leaves the side file beside the mark"
+    );
+    drop(q);
+
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path()).expect("mark and file reopen");
+    assert!(
+        !q.sh_degraded(),
+        "a history mark with the side file still serves"
+    );
+    assert!(
+        q.sh_read_enter().is_some(),
+        "the side file present admits a scripthash read"
+    );
+    drop(q);
+
+    std::fs::remove_file(&utxo).expect("drop only the side file");
+    let q = rbitcoin_query::Query::open_or_create_tiny(dir.path())
+        .expect("a missing side file does not Corrupt-stop open");
+    assert!(
+        q.sh_degraded(),
+        "the history mark without scripthash.utxo degrades"
+    );
+    let reason = q.sh_degraded_reason().unwrap_or_default();
+    assert!(
+        reason.contains("scripthash.utxo"),
+        "the reason names the missing file: {reason}"
+    );
+    assert!(!q.sh_history_available());
+    assert_eq!(q.sh_unavailable_message(), "scripthash index rebuilding");
+    assert!(
+        q.sh_read_enter().is_none(),
+        "Electrum's read gate is 503, not a successful empty list"
+    );
+    let stored = q
+        .store
+        .scripthash
+        .read_utxo_checkpoint(&key)
+        .expect("the history header still opens");
+    assert!(
+        stored.fks.is_empty(),
+        "the stamped checkpoint is NONE; the query must not serve it"
+    );
+    let _keep = dir;
+}
