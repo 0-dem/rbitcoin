@@ -587,14 +587,14 @@ async fn panicked_sv2_disconnect_logs_at_warn() {
     assert_eq!(levels, [Level::Debug, Level::Debug, Level::Warn]);
 }
 
-/// A client that keeps connecting past its netgroup's share must not append
-/// one log line per refused socket: the port has no client auth. The accept
-/// loop runs on this thread, so the capture sees its lines.
 fn max_sessions_log_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// A client that keeps connecting past its netgroup's share must not append
+/// one log line per refused socket: the port has no client auth. The accept
+/// loop runs on this thread, so the capture sees its lines.
 #[tokio::test(flavor = "current_thread")]
 async fn rejects_past_the_share_log_fewer_lines_than_rejects() {
     const EXTRA: usize = 20;

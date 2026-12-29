@@ -21,6 +21,28 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 pub use rbitcoin_net::write_deadline::DEFAULT_MIN_DRAIN_RATE;
 
+/// Peer label attached to an HTTP request by the accept loop for API logs.
+#[derive(Clone, Debug)]
+pub struct ApiPeer(pub Arc<str>);
+
+/// Convert a listener address into the peer label recorded in API logs.
+pub trait ApiPeerLabel {
+    fn api_peer_label(&self) -> Arc<str>;
+}
+
+impl ApiPeerLabel for std::net::SocketAddr {
+    fn api_peer_label(&self) -> Arc<str> {
+        Arc::from(self.to_string())
+    }
+}
+
+#[cfg(unix)]
+impl ApiPeerLabel for tokio::net::unix::SocketAddr {
+    fn api_peer_label(&self) -> Arc<str> {
+        Arc::from("unix")
+    }
+}
+
 /// Built bulk reply bytes still held by caches or waiting to be written, across
 /// a listener. A reply holds its share until the cache, every response body,
 /// and every queued write slice are dropped. A single reply larger than this

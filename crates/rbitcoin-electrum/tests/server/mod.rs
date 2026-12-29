@@ -6082,3 +6082,35 @@ async fn electrum_disconnect_log_levels_and_unknown_txid_error() {
     rbitcoin_log::capture_logs(false);
     assert_eq!(levels, [Level::Debug, Level::Debug, Level::Warn]);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn sp_subscribe_logs_api_call_on_error() {
+    use crate::silent_scan::SpChain;
+
+    let chain = SpChain::new("el-sp-api-err", 4, &[]);
+    let mut s = sp_session_with(&chain.q, sp_cfg_short_steps(), 1 << 16);
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "blockchain.silentpayments.subscribe",
+        "params": []
+    });
+    s.send
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+    let reply = sp_next_line(&mut s.client).await;
+    assert!(reply.get("error").is_some(), "{reply}");
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        logs.iter().any(|(level, msg)| {
+            *level == rbitcoin_log::Level::Trace
+                && msg.contains("blockchain.silentpayments.subscribe")
+                && msg.contains("err=")
+        }),
+        "expected api: TRACE error line for failed sp subscribe, got: {logs:?}"
+    );
+}

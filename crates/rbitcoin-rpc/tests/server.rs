@@ -5503,3 +5503,66 @@ async fn rest_entry_holds_queue_on_drop_and_reserves_budget_before_build() {
         BLK_BUDGET - 1
     );
 }
+
+#[tokio::test]
+async fn rpc_api_log_records_tcp_and_unix_peer() {
+    let dir = rbitcoin_store::testutil::TempDir::labeled("rpc-api-peer").unwrap();
+    let query = Query::open_or_create_tiny(dir.path()).unwrap();
+    let log_path = dir.path().join("api.jsonl");
+    #[cfg(unix)]
+    let sock_path = dir.path().join("rpc.sock");
+    let cfg = RpcConfig {
+        #[cfg(unix)]
+        socket_path: Some(sock_path.clone()),
+        ..regtest_rpc(dir.path())
+    };
+    let handle = start_rpc(cfg, Arc::new(query), None, None, None, None, None)
+        .await
+        .unwrap();
+    let token = std::fs::read_to_string(&handle.token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    let addr = handle.local_addr.unwrap();
+
+    rbitcoin_log::init_api_log(&log_path).unwrap();
+
+    // TCP call
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tcp_local = tcp.local_addr().unwrap();
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#;
+    let req = format!(
+        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    tcp.read_to_end(&mut resp).await.unwrap();
+
+    // Unix socket call
+    #[cfg(unix)]
+    {
+        let mut unix = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        unix.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        unix.read_to_end(&mut resp).await.unwrap();
+    }
+
+    rbitcoin_log::close_api_log();
+    handle.shutdown().await;
+
+    let logged = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        logged.contains(&format!("\"peer\":\"{tcp_local}\"")),
+        "expected TCP peer {tcp_local} in api log: {logged}"
+    );
+    #[cfg(unix)]
+    assert!(
+        logged.contains("\"peer\":\"unix\""),
+        "expected unix peer in api log: {logged}"
+    );
+}
