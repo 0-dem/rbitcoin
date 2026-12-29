@@ -142,11 +142,13 @@ pub fn parse_operator_flags(args: &[OsString]) -> Result<OperatorFlagEnd, ExitCo
             }
             "--log-categories" => {
                 let raw = take_arg(args, &mut i, "--log-categories")?;
-                log_categories_cli = Some(parse_log_categories(&raw)?);
+                log_categories_cli = Some(parse_log_categories(&raw, "--log-categories")?);
             }
             other if other.starts_with("--log-categories=") => {
-                log_categories_cli =
-                    Some(parse_log_categories(&other["--log-categories=".len()..])?);
+                log_categories_cli = Some(parse_log_categories(
+                    &other["--log-categories=".len()..],
+                    "--log-categories",
+                )?);
                 i += 1;
             }
             other => match parse_cli_flag(args, &mut i, other) {
@@ -352,7 +354,7 @@ where
     let categories_override = match log_categories_cli {
         Some(cats) => Some(cats),
         None => match config.conf_log_categories.as_deref() {
-            Some(raw) => match parse_log_categories(raw) {
+            Some(raw) => match parse_log_categories(raw, "log_categories") {
                 Ok(cats) => Some(cats),
                 Err(c) => return c,
             },
@@ -618,17 +620,17 @@ pub fn parse_log_level(raw: &str) -> Result<Option<Level>, ExitCode> {
 }
 
 #[doc(hidden)]
-pub fn parse_log_categories(raw: &str) -> Result<Vec<Category>, ExitCode> {
+pub fn parse_log_categories(raw: &str, source: &str) -> Result<Vec<Category>, ExitCode> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        eprintln!("error: --log-categories requires a value");
+        eprintln!("error: {source} requires a value");
         return Err(ExitCode::from(2));
     }
     let mut out = Vec::new();
     for part in trimmed.split(',') {
         let name = part.trim();
         if name.is_empty() {
-            eprintln!("error: empty category in --log-categories `{raw}`");
+            eprintln!("error: empty category in {source} `{raw}`");
             return Err(ExitCode::from(2));
         }
         match name {
@@ -641,7 +643,7 @@ pub fn parse_log_categories(raw: &str) -> Result<Vec<Category>, ExitCode> {
                     }
                 }
                 None => {
-                    eprintln!("error: unknown logging category `{name}` in --log-categories");
+                    eprintln!("error: unknown logging category `{name}` in {source}");
                     return Err(ExitCode::from(2));
                 }
             },

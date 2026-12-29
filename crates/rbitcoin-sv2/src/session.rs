@@ -556,7 +556,7 @@ impl Session {
             bitcoin::consensus::deserialize::<Transaction>(m.coinbase_tx.as_ref())
         else {
             rbitcoin_log::info_repeated(
-                rbitcoin_log::RepeatedInfo::Sv2BadFrame,
+                rbitcoin_log::RepeatedInfo::Sv2SolutionReject,
                 format_args!("sv2: undecodable SubmitSolution coinbase"),
             );
             return Ok(());

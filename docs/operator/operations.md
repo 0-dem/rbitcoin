@@ -91,6 +91,7 @@ Clean smoke:
 | `--mempool-size-mb N` | `mempool_size_mb=` | **300** → 300e6 WU (`N × 1_000_000` weight, not MiB) |
 | `--conf FILE` | | none |
 | `--log-level LEVEL` | `log_level=` | `info` |
+| `--log-categories LIST` | `log_categories=` | per `--log-level` — comma-separated debug categories (`all`, `none`, or names); overrides level defaults, CLI overrides conf |
 | `--api-log PATH` | `api_log=` | off — JSONL of Electrum / Esplora / RPC calls |
 | `--asmap PATH` | `asmap=` | unset — try `{datadir}/ip_asn.dat` if present; else prefix groups |
 | `--no-seeds` | `no_seeds=` | seeds on |

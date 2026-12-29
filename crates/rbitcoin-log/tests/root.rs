@@ -461,25 +461,71 @@ fn stderr_escapes_c1_control_characters() {
 #[test]
 fn disabled_info_repeated_does_not_suppress_warn_repeated() {
     let _g = lock_log_init();
-    init(Level::Warn);
+    let path = std::env::temp_dir().join(format!(
+        "rbtc-debug-log-warn-slot-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&path);
+    reset_debug_log();
+    std::env::set_var("RBITCOIN_DEBUG_LOG", &path);
     capture_logs(false);
+    init(Level::Warn);
     reset_repeated_info_slot(RepeatedInfo::P2pInboundReject);
     info_repeated(
         RepeatedInfo::P2pInboundReject,
         format_args!("suppressed-info-reject"),
     );
-    capture_logs(true);
-    let _ = take_logs();
     warn_repeated(
         RepeatedInfo::P2pInboundReject,
         format_args!("important-warn-reject"),
     );
-    let logs = take_logs();
-    capture_logs(false);
+    let body = std::fs::read_to_string(&path).unwrap_or_default();
+    reset_debug_log();
+    std::env::remove_var("RBITCOIN_DEBUG_LOG");
+    let _ = std::fs::remove_file(&path);
     init(Level::Info);
     assert!(
-        logs.iter()
-            .any(|(level, msg)| *level == Level::Warn && msg == "important-warn-reject"),
-        "disabled info_repeated consumed the warn slot: {logs:?}"
+        !body.contains("suppressed-info-reject"),
+        "info leaked at warn level: {body}"
     );
+    assert!(
+        body.contains("important-warn-reject"),
+        "disabled info_repeated consumed the process-wide warn slot: {body}"
+    );
+}
+
+#[test]
+fn repeated_info_sibling_slots_do_not_suppress_each_other() {
+    let _g = lock_log_init();
+    init(Level::Info);
+    capture_logs(true);
+    let _ = take_logs();
+    reset_repeated_info();
+    info_repeated(RepeatedInfo::P2pInboundReject, format_args!("inbound-info"));
+    warn_repeated(
+        RepeatedInfo::P2pInboundCapReject,
+        format_args!("inbound-cap-warn"),
+    );
+    info_repeated(RepeatedInfo::Sv2BadFrame, format_args!("sv2-bad-frame"));
+    info_repeated(
+        RepeatedInfo::Sv2SolutionReject,
+        format_args!("sv2-solution-reject"),
+    );
+    let logs = take_logs();
+    capture_logs(false);
+    for needle in [
+        "inbound-info",
+        "inbound-cap-warn",
+        "sv2-bad-frame",
+        "sv2-solution-reject",
+    ] {
+        assert!(
+            logs.iter().any(|(_, msg)| msg == needle),
+            "missing sibling slot line {needle:?}: {logs:?}"
+        );
+    }
 }

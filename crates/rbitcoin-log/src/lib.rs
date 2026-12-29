@@ -161,6 +161,11 @@ thread_local! {
     static CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CAPTURED: std::cell::RefCell<Vec<(Level, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Per-thread repeat-limit window used only while [`capture_logs`]`(true)`
+    /// is active so parallel tests in one binary cannot steal each other's
+    /// slot. Production (`CAPTURE == false`) always uses `REPEATED_INFO_AT`.
+    static CAPTURED_REPEATED_INFO_AT: std::cell::RefCell<[Option<Instant>; REPEATED_INFO_SLOTS]> =
+        const { std::cell::RefCell::new([None; REPEATED_INFO_SLOTS]) };
 }
 
 /// Record [`log_at`] lines on this thread until [`take_logs`]. Off in production.
@@ -324,16 +329,31 @@ pub fn repeated_info_in_gap(prev: Instant, now: Instant) -> bool {
     now.saturating_duration_since(prev) < Duration::from_millis(REPEATED_INFO_GAP_MS)
 }
 
+fn claim_repeated_slot(
+    slots: &mut [Option<Instant>; REPEATED_INFO_SLOTS],
+    which: RepeatedInfo,
+    now: Instant,
+) -> bool {
+    let prev = slots[which as usize];
+    if prev.is_some_and(|t| repeated_info_in_gap(t, now)) {
+        return false;
+    }
+    slots[which as usize] = Some(now);
+    true
+}
+
 /// Forget the last emit time for every slot. Tests start a burst from an empty window.
 #[doc(hidden)]
 pub fn reset_repeated_info() {
     *REPEATED_INFO_AT.lock().unwrap_or_else(|e| e.into_inner()) = [None; REPEATED_INFO_SLOTS];
+    CAPTURED_REPEATED_INFO_AT.with(|slots| *slots.borrow_mut() = [None; REPEATED_INFO_SLOTS]);
 }
 
 /// Forget the last emit time for one slot so parallel tests do not clear each other's window.
 #[doc(hidden)]
 pub fn reset_repeated_info_slot(which: RepeatedInfo) {
     REPEATED_INFO_AT.lock().unwrap_or_else(|e| e.into_inner())[which as usize] = None;
+    CAPTURED_REPEATED_INFO_AT.with(|slots| slots.borrow_mut()[which as usize] = None);
 }
 
 /// [`log_at`] at info, at most once per second for `which` across the process.
@@ -350,20 +370,24 @@ pub fn warn_repeated(which: RepeatedInfo, args: fmt::Arguments<'_>) {
     log_repeated(Level::Warn, which, args);
 }
 
+/// While [`capture_logs`]`(true)` is active on the calling thread, track the
+/// gap per thread so parallel tests stay isolated; otherwise share the
+/// process-wide `REPEATED_INFO_AT` mutex.
 fn log_repeated(level: Level, which: RepeatedInfo, args: fmt::Arguments<'_>) {
     if !level_wanted(level) {
         return;
     }
     let now = Instant::now();
-    {
-        let mut slot = REPEATED_INFO_AT.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = slot[which as usize];
-        if prev.is_some_and(|t| repeated_info_in_gap(t, now)) {
-            return;
-        }
-        slot[which as usize] = Some(now);
+    let emit = if CAPTURE.with(|c| c.get()) {
+        CAPTURED_REPEATED_INFO_AT
+            .with(|slots| claim_repeated_slot(&mut slots.borrow_mut(), which, now))
+    } else {
+        let mut slots = REPEATED_INFO_AT.lock().unwrap_or_else(|e| e.into_inner());
+        claim_repeated_slot(&mut slots, which, now)
+    };
+    if emit {
+        log_at(level, args);
     }
-    log_at(level, args);
 }
 
 /// Write one log line if `level` is enabled.

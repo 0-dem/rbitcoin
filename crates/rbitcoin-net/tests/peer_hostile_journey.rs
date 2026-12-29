@@ -2022,7 +2022,6 @@ async fn inv_asks_headers(
 /// Harder regtest bits would otherwise outrank the next valid header.
 #[tokio::test]
 async fn cap_store_kept_headers_skip_a_rejected_tip_child() {
-    let _hdr_g = crate::log_burst::header_reject_log_lock().lock().await;
     let (_dir, hub) = rbitcoin_net::chain::tiny_regtest_hub_labeled("cap-evict-reject");
     let hub = std::sync::Arc::new(hub);
     hub.ensure_genesis().unwrap();

@@ -1947,7 +1947,6 @@ async fn rejected_header_logs_core_reason(hub: &rbitcoin_net::chain::ChainHub) {
     let (out_tx, _rx) = peer_out_channel();
     let mut follow = PeerFollowState::new();
     follow.requested_blocks.ask(hub, v3.block_hash());
-    let _hdr_g = crate::log_burst::header_reject_log_lock().lock().await;
     rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::HeaderReject);
     rbitcoin_log::capture_logs(true);
     on_block(hub, &out_tx, &mut follow, None, &v3)
@@ -1955,7 +1954,6 @@ async fn rejected_header_logs_core_reason(hub: &rbitcoin_net::chain::ChainHub) {
         .unwrap();
     let lines = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
-    drop(_hdr_g);
     let want = format!("{}, bad-version(0x00000003)", v3.block_hash());
     assert!(
         lines.iter().any(|(_, l)| l == &want),
@@ -1972,7 +1970,6 @@ async fn rejected_header_logs_core_reason(hub: &rbitcoin_net::chain::ChainHub) {
     let future = rbitcoin_consensus::mine_regtest_paying(prev, now + 3 * 3600, 111, op_true(), vec![]);
     let mut follow = PeerFollowState::new();
     follow.requested_blocks.ask(hub, future.block_hash());
-    let _hdr_g = crate::log_burst::header_reject_log_lock().lock().await;
     rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::HeaderReject);
     rbitcoin_log::capture_logs(true);
     on_block(hub, &out_tx, &mut follow, None, &future)
@@ -1980,7 +1977,6 @@ async fn rejected_header_logs_core_reason(hub: &rbitcoin_net::chain::ChainHub) {
         .unwrap();
     let lines = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
-    drop(_hdr_g);
     assert!(
         lines
             .iter()
@@ -2994,20 +2990,14 @@ async fn peer_header_dos_and_self_announce() {
     assert_eq!(hub.tip_height(), Some(5));
     getblocks_locator_cap(&hub, &peers).await;
     header_getdata_decisions(&hub, &peers).await;
-    {
-        let _hdr_g = crate::log_burst::header_reject_log_lock().lock().await;
-        shorter_higher_work_rejected_by_the_store_is_not_fetched(&hub, &peers).await;
-    }
+    shorter_higher_work_rejected_by_the_store_is_not_fetched(&hub, &peers).await;
 
     mine_across_the_work_floor(&hub);
     hub.set_minimum_chain_work(None);
 
     tall_unknown_parent_skips_reconstruct(&hub, &peers).await;
-    {
-        let _hdr_g = crate::log_burst::header_reject_log_lock().lock().await;
-        header_reject_punishes_except_time(&hub).await;
-        headers_with_bad_pow_disconnect(&hub).await;
-    }
+    header_reject_punishes_except_time(&hub).await;
+    headers_with_bad_pow_disconnect(&hub).await;
     noban_and_manual_bad_block_is_not_punished(&hub, &peers).await;
     sixty_four_byte_body_is_mutated(&hub, &peers).await;
     empty_body_null_merkle_bans_before_the_header(&hub, &peers).await;

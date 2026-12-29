@@ -171,7 +171,6 @@ async fn setup_connection_success_errors_and_session_cap() {
     }
     // The global cap is checked first, so this refusal is the cap's own,
     // not the IPv6 netgroup's share.
-    let _log_g = max_sessions_log_lock().lock().await;
     rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::Sv2AtMaxSessions);
     rbitcoin_log::capture_logs(true);
     let _ = rbitcoin_log::take_logs();
@@ -181,7 +180,6 @@ async fn setup_connection_success_errors_and_session_cap() {
     );
     let lines = rbitcoin_log::take_logs();
     rbitcoin_log::capture_logs(false);
-    drop(_log_g);
     assert!(
         lines.iter().any(|(_, m)| m.contains("at max_sessions=")),
         "the global cap refused it: {lines:?}"
@@ -587,11 +585,6 @@ async fn panicked_sv2_disconnect_logs_at_warn() {
     assert_eq!(levels, [Level::Debug, Level::Debug, Level::Warn]);
 }
 
-fn max_sessions_log_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
 /// A client that keeps connecting past its netgroup's share must not append
 /// one log line per refused socket: the port has no client auth. The accept
 /// loop runs on this thread, so the capture sees its lines.
@@ -600,7 +593,6 @@ async fn rejects_past_the_share_log_fewer_lines_than_rejects() {
     const EXTRA: usize = 20;
     let tc = shared_regtest(0);
     let chain = Arc::clone(&tc.chain);
-    let _log_g = max_sessions_log_lock().lock().await;
     rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::Sv2AtMaxSessions);
     rbitcoin_log::capture_logs(true);
     let _ = rbitcoin_log::take_logs();

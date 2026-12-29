@@ -1645,7 +1645,8 @@ impl ReplyError {
     }
 }
 
-fn params_for_log(method: &str, params: &Value) -> String {
+#[doc(hidden)]
+pub fn params_for_log(method: &str, params: &Value) -> String {
     const CAP: usize = 4 * rbitcoin_log::PARAMS_MAX;
     struct Head(Vec<u8>);
     impl std::io::Write for Head {
@@ -1672,7 +1673,12 @@ fn params_for_log(method: &str, params: &Value) -> String {
             let _ = serde_json::to_writer(head, s);
         }
     }
-    fn write_json_head(head: &mut Head, value: &Value, redact_hex64: bool) {
+    fn write_json_head(
+        head: &mut Head,
+        value: &Value,
+        redact_hex64: bool,
+        redact_first_elem: bool,
+    ) {
         use std::io::Write;
         if head.full() {
             return;
@@ -1688,7 +1694,11 @@ fn params_for_log(method: &str, params: &Value) -> String {
                     if i > 0 {
                         let _ = head.write_all(b",");
                     }
-                    write_json_head(head, item, redact_hex64);
+                    if redact_first_elem && i == 0 {
+                        let _ = head.write_all(br#""<redacted>""#);
+                    } else {
+                        write_json_head(head, item, redact_hex64, false);
+                    }
                 }
                 let _ = head.write_all(b"]");
             }
@@ -1703,7 +1713,7 @@ fn params_for_log(method: &str, params: &Value) -> String {
                     }
                     write_str(head, k, redact_hex64);
                     let _ = head.write_all(b":");
-                    write_json_head(head, v, redact_hex64);
+                    write_json_head(head, v, redact_hex64, false);
                 }
                 let _ = head.write_all(b"}");
             }
@@ -1713,7 +1723,8 @@ fn params_for_log(method: &str, params: &Value) -> String {
         }
     }
     let mut head = Head(Vec::new());
-    write_json_head(&mut head, params, method.contains("silentpayment"));
+    let is_sp = method.contains("silentpayment");
+    write_json_head(&mut head, params, is_sp, is_sp);
     String::from_utf8_lossy(&head.0)
         .trim_end_matches(char::REPLACEMENT_CHARACTER)
         .to_string()
@@ -1725,7 +1736,7 @@ fn log_sp_subscribe(peer: &SocketAddr, params_v: &Value, t0: Instant, err: Optio
             "electrum",
             &peer.to_string(),
             "blockchain.silentpayments.subscribe",
-            &redact_sp_params(params_v),
+            &params_for_log("blockchain.silentpayments.subscribe", params_v),
             t0.elapsed().as_millis() as u64,
             err,
         );
@@ -2569,17 +2580,6 @@ async fn block_outpoint_touch(query: &Arc<Query>, height: u32) -> Option<Arc<Out
     .await
     .ok()
     .flatten()
-}
-
-#[doc(hidden)]
-pub fn redact_sp_params(params: &Value) -> String {
-    let mut v = params.clone();
-    if let Some(arr) = v.as_array_mut() {
-        if !arr.is_empty() {
-            arr[0] = json!("<redacted>");
-        }
-    }
-    serde_json::to_string(&v).unwrap_or_else(|_| "[]".into())
 }
 
 /// Last height of the scan chunk of `chunk` heights that starts at `from`,

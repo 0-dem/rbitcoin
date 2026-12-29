@@ -1213,12 +1213,19 @@ async fn held_inbound_waits_for_the_forwarding_facts() {
     );
 }
 
+fn inbound_reject_log_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[tokio::test]
 async fn marked_onion_listener_ignores_the_ordinary_source_cap() {
     use rbitcoin_net::net_permissions::NetPermTable;
     use rbitcoin_net::peer::V2PlainSession;
     use rbitcoin_net::peers::MAX_INCOMPLETE_INBOUND_PER_ADDR;
     use tokio::net::TcpStream;
+
+    let _inbound_g = inbound_reject_log_lock().lock().await;
 
     let (_dir, query) = rbitcoin_query::testutil::tiny_query_labeled("onion-inbound-limit");
     let loopback = "127.0.0.1:0".parse().unwrap();
@@ -2671,8 +2678,9 @@ async fn repeated_inbound_rejects_are_rate_limited() {
     node.peers
         .note_misbehavior_addr(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
 
-    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::P2pInboundReject);
+    let _inbound_g = inbound_reject_log_lock().lock().await;
     rbitcoin_net::reactor::off_pool(|| {
+        rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::P2pInboundReject);
         rbitcoin_log::capture_logs(true);
         let _ = rbitcoin_log::take_logs();
     })

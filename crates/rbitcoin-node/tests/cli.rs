@@ -2516,9 +2516,8 @@ fn log_categories_flag_conf_override_and_validation() {
         .output()
         .unwrap();
     assert_eq!(bad_conf.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&bad_conf.stderr).contains("bogus"),
-        "{}",
-        String::from_utf8_lossy(&bad_conf.stderr)
-    );
+    let bad_conf_err = String::from_utf8_lossy(&bad_conf.stderr);
+    assert!(bad_conf_err.contains("bogus"), "{bad_conf_err}");
+    assert!(bad_conf_err.contains("log_categories"), "{bad_conf_err}");
+    assert!(!bad_conf_err.contains("--log-categories"), "{bad_conf_err}");
 }
