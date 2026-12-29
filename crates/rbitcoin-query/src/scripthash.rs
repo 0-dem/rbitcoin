@@ -3834,8 +3834,11 @@ impl Query {
         Ok(net)
     }
 
-    /// Unspent outputs of a history key. The create cap still applies: this
-    /// reads every confirmed row. A limited history page does not.
+    /// Unspent outputs of a history key.
+    ///
+    /// A covered checkpoint answers from the pack plus the tail after
+    /// `ckpt_fk`, and does not admit `tx_count`. Anything else walks the
+    /// history under the create cap. A limited history page does not.
     fn history_listunspent(
         &self,
         scripthash: &[u8; 32],
@@ -3850,37 +3853,96 @@ impl Query {
             if cap > 0 && live > cap {
                 return Err(StoreError::ShCreatesCap { creates: live, cap });
             }
+            if let Some(coins) = self.history_utxos_from_checkpoint(scripthash, view)? {
+                return Ok(coins);
+            }
         }
         let _admit = self.creates_admit(self.history_admit_count(scripthash)?)?;
         let items = self.history_confirmed_items(scripthash, view)?;
         let mut out = Vec::new();
         for item in &items {
-            let (_tx, outputs) = self.store.get_tx_meta_and_outputs(item.tx_fk)?;
-            for (vout, output) in outputs.into_iter().enumerate() {
-                if !history_script_pays(scripthash, &output.script) {
-                    continue;
-                }
-                let vout = u32::try_from(vout).unwrap_or(u32::MAX);
-                let spent = self.store.has_confirmed_strong_spender_create_at(
-                    item.tx_fk,
-                    vout,
-                    None,
-                    Some(view.height.0),
-                )?;
-                if spent {
-                    continue;
-                }
-                out.push(ScriptHashUtxo {
-                    tx_hash: item.txid,
-                    tx_pos: vout,
-                    height: item.height,
-                    value: sats_i64(output.value)?,
-                    create_tx_fk: item.tx_fk,
-                });
-            }
+            self.push_unspent_output(scripthash, item.tx_fk, item.height, view.height.0, &mut out)?;
         }
         out.sort_by(|a, b| a.height.cmp(&b.height).then(a.tx_pos.cmp(&b.tx_pos)));
         Ok(out)
+    }
+
+    /// Pack plus tail when `view` is at or above the checkpoint. `None` falls
+    /// back to the history walk. A stale `ckpt_page` queues one repack.
+    fn history_utxos_from_checkpoint(
+        &self,
+        scripthash: &[u8; 32],
+        view: &ChainView,
+    ) -> Result<Option<Vec<ScriptHashUtxo>>, QueryError> {
+        let stamp = self.store.scripthash.utxo_ckpt_stamp(scripthash)?;
+        if stamp.height == u32::MAX || view.height.0 < stamp.height {
+            return Ok(None);
+        }
+        let Some(tail) = self
+            .store
+            .scripthash
+            .utxo_tail_fks(scripthash, stamp.fk, stamp.page)?
+        else {
+            self.utxo_ckpt
+                .try_push(scripthash, crate::utxo_ckpt::UtxoCkptOp::Repack);
+            return Ok(None);
+        };
+        let pack = self.store.scripthash.read_utxo_checkpoint(scripthash)?;
+        let mut out = Vec::new();
+        for fk in pack.fks {
+            if fk.0 > stamp.fk {
+                continue;
+            }
+            let Some(height) = self.store.tx_height_get(fk)? else {
+                continue;
+            };
+            self.push_unspent_output(scripthash, fk, i64::from(height), view.height.0, &mut out)?;
+        }
+        for fk in tail {
+            let Some(height) = self.store.tx_height_get(fk)? else {
+                continue;
+            };
+            if height > view.height.0 {
+                continue;
+            }
+            self.push_unspent_output(scripthash, fk, i64::from(height), view.height.0, &mut out)?;
+        }
+        out.sort_by(|a, b| a.height.cmp(&b.height).then(a.tx_pos.cmp(&b.tx_pos)));
+        Ok(Some(out))
+    }
+
+    fn push_unspent_output(
+        &self,
+        scripthash: &[u8; 32],
+        fk: Fk,
+        height: i64,
+        view_height: u32,
+        out: &mut Vec<ScriptHashUtxo>,
+    ) -> Result<(), QueryError> {
+        let (tx, outputs) = self.store.get_tx_meta_and_outputs(fk)?;
+        for (vout, output) in outputs.into_iter().enumerate() {
+            if !history_script_pays(scripthash, &output.script) {
+                continue;
+            }
+            let vout = u32::try_from(vout).unwrap_or(u32::MAX);
+            let spent = self.store.has_confirmed_strong_spender_create_at(
+                fk,
+                vout,
+                None,
+                Some(view_height),
+            )?;
+            if spent {
+                continue;
+            }
+            out.push(ScriptHashUtxo {
+                tx_hash: tx.txid,
+                tx_pos: vout,
+                height,
+                value: sats_i64(output.value)?,
+                create_tx_fk: fk,
+            });
+        }
+        Ok(())
     }
 
     /// Slot-aware [`Self::scripthash_chain_stats`].

@@ -188,3 +188,43 @@ fn esplora_utxo_limit_is_not_the_electrum_create_cap() {
     q.set_utxos_limit(0);
     assert!(q.utxo_serve_refusal(&sh, &view).unwrap().is_none());
 }
+
+/// A covered checkpoint answers from the pack. The history `tx_count` is not
+/// an admission, and a coin at or below `ckpt_fk` that the pack omitted stays
+/// out.
+#[test]
+fn checkpoint_listunspent_uses_the_pack_not_the_history_cap() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-pack-read");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x51];
+    let other = vec![0x52];
+    let sh = script_hash(&script);
+    connect_heights(&q, 8, |h| {
+        if h <= 1 {
+            (script.clone(), 1)
+        } else {
+            (other.clone(), 1)
+        }
+    });
+    let live = [fk_of(&q, 0), fk_of(&q, 1)];
+    install_padded(&q, &sh, &live, 2);
+    assert_eq!(q.scripthash_listunspent(&sh).unwrap().len(), 2);
+    assert!(q.run_utxo_ckpt_once().unwrap());
+    q.set_max_sh_creates(10);
+    let coins = q.scripthash_listunspent(&sh).unwrap();
+    assert_eq!(coins.len(), 2, "a pack of 2 is under the Electrum cap");
+    let packed = live[0].0.min(live[1].0);
+    let ckpt_fk = live[0].0.max(live[1].0);
+    q.store
+        .scripthash
+        .replace_utxo_checkpoint(&sh, &[packed], ckpt_fk, 1, 2)
+        .unwrap();
+    let coins = q.scripthash_listunspent(&sh).unwrap();
+    assert_eq!(
+        coins.len(),
+        1,
+        "a coin below ckpt_fk is only returned from the pack"
+    );
+    assert_eq!(coins[0].create_tx_fk.0, packed);
+}

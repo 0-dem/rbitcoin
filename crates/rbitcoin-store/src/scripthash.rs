@@ -32,7 +32,8 @@ use crate::scripthash_pages::{
     sh_page_put_checkpoint, sh_page_set_extent_creates, sh_page_set_next, sh_page_try_append,
     ShHistoryStats, ShStatDelta, SH_FLAG_BIT, SH_HISTORY_APPEND_NEEDS_DELTA,
     SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_HISTORY_HEADER_LEN, SH_PAGE_HISTORY_VER,
-    SH_PAGE_OFF_UTXO_CKPT_HEIGHT, SH_PAGE_OFF_UTXO_CKPT_LEN, SH_PAGE_OFF_UTXO_PACK8,
+    SH_PAGE_OFF_UTXO_CKPT_FK, SH_PAGE_OFF_UTXO_CKPT_HEIGHT, SH_PAGE_OFF_UTXO_CKPT_LEN,
+    SH_PAGE_OFF_UTXO_CKPT_PAGE, SH_PAGE_OFF_UTXO_CKPT_ROWS, SH_PAGE_OFF_UTXO_PACK8,
     SH_PAGE_OFF_VER, SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
 };
 use crate::scripthash_slabs::{
@@ -864,6 +865,16 @@ pub struct UtxoSidePack {
 
 /// The checkpoint stamped on a history key, with its fks loaded.
 #[doc(hidden)]
+/// Last-page checkpoint words. `height == u32::MAX` is `NONE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UtxoCkptStamp {
+    pub height: u32,
+    pub fk: u64,
+    pub page: u64,
+    pub rows: u32,
+    pub len: u32,
+}
+
 pub struct StoredUtxoPack {
     pub pack8: u64,
     pub off: u64,
@@ -4480,6 +4491,77 @@ impl ScriptHashTable {
                 .try_into()
                 .unwrap(),
         ))
+    }
+
+    /// Checkpoint words on the last history page.
+    #[doc(hidden)]
+    pub fn utxo_ckpt_stamp(&self, key: &[u8; 32]) -> Result<UtxoCkptStamp, StoreError> {
+        let (last_page, home, _) = self.utxo_checkpoint_home(key)?;
+        let body = self.body_for(key, KeyHome::from(home));
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        body.read_at(last_page, &mut buf)?;
+        let page = sh_page_as_array(&buf)?;
+        let word = |off: usize| u64::from_le_bytes(page[off..off + 8].try_into().unwrap());
+        let word32 = |off: usize| u32::from_le_bytes(page[off..off + 4].try_into().unwrap());
+        Ok(UtxoCkptStamp {
+            height: word32(SH_PAGE_OFF_UTXO_CKPT_HEIGHT),
+            fk: word(SH_PAGE_OFF_UTXO_CKPT_FK),
+            page: word(SH_PAGE_OFF_UTXO_CKPT_PAGE),
+            rows: word32(SH_PAGE_OFF_UTXO_CKPT_ROWS),
+            len: word32(SH_PAGE_OFF_UTXO_CKPT_LEN),
+        })
+    }
+
+    /// History fks strictly above `ckpt_fk`, from the page that contains it.
+    ///
+    /// `page_off == 0` means that page is the last page. `None` when the named
+    /// page's fk range does not contain `ckpt_fk`.
+    #[doc(hidden)]
+    pub fn utxo_tail_fks(
+        &self,
+        key: &[u8; 32],
+        ckpt_fk: u64,
+        page_off: u64,
+    ) -> Result<Option<Vec<Fk>>, StoreError> {
+        let (last_page, home, _) = self.utxo_checkpoint_home(key)?;
+        let start = if page_off == 0 { last_page } else { page_off };
+        let body = self.body_for(key, KeyHome::from(home));
+        let mut out = Vec::new();
+        let mut off = start;
+        let mut saw = false;
+        for _ in 0..SH_PAGE_CHAIN_MAX {
+            if off == 0 {
+                break;
+            }
+            let mut buf = [0u8; SH_PAGE_SIZE];
+            read_sh_page_bytes(body, off, &mut buf)?;
+            let page = sh_page_as_array(&buf)?;
+            let mut fks = Vec::new();
+            sh_page_entries_into(page, &mut fks)?;
+            if !saw {
+                let contains = match (fks.first(), fks.last()) {
+                    (Some(first), Some(last)) => first.0 <= ckpt_fk && ckpt_fk <= last.0,
+                    _ => false,
+                };
+                if !contains {
+                    return Ok(None);
+                }
+                saw = true;
+            }
+            out.extend(fks.into_iter().filter(|fk| fk.0 > ckpt_fk));
+            if off == last_page {
+                break;
+            }
+            let next = sh_page_next(page)?;
+            if next == 0 {
+                break;
+            }
+            off = next;
+        }
+        if !saw {
+            return Ok(None);
+        }
+        Ok(Some(out))
     }
 
     /// `NONE` and inside the enter band. The caller queues a re-seed.
