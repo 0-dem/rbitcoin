@@ -1802,7 +1802,7 @@ pub fn utxo_response(
             }
         }
         st.with_sh_join(client, sh, |slot| {
-            rbitcoin_electrum::scripthash_utxos(read, sh, slot)
+            rbitcoin_electrum::scripthash_utxos(read, sh, slot, false)
         })
         .map(|list| {
             let over = rbitcoin_query::utxos_over_limit_message(limit, list.len());

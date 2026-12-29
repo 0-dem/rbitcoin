@@ -16,12 +16,21 @@ pub fn scripthash_utxos(
     read: &JoinedRead<'_>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
+    cap_live: bool,
 ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
     let query = read.query();
     let mut out = match read.view() {
-        Some(view) if read.is_at_block() => return query.scripthash_listunspent_in(sh, &view),
-        Some(view) => query.scripthash_listunspent_slot_in(sh, slot, &view)?,
-        None => query.scripthash_listunspent_slot(sh, slot)?,
+        Some(view) if read.is_at_block() => {
+            return query.scripthash_confirmed_utxos(sh, slot, &view, cap_live);
+        }
+        Some(view) => query.scripthash_confirmed_utxos(sh, slot, &view, cap_live)?,
+        None => {
+            let Some(view) = query.pin_sh_chain_view()? else {
+                *slot = None;
+                return Ok(Vec::new());
+            };
+            query.scripthash_confirmed_utxos(sh, slot, &view, cap_live)?
+        }
     };
     overlay_mempool_utxos(&mut out, read, sh);
     Ok(out)

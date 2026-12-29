@@ -2909,11 +2909,28 @@ impl Query {
         view: &ChainView,
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
         if self.history_stats_of(scripthash)?.is_some() {
-            return self.history_listunspent(scripthash, view);
+            return self.history_listunspent(scripthash, view, true);
         }
         let mut joined = self.sh_join(scripthash, ShJoinNeed::LISTUNSPENT, None, view)?;
         self.fill_create_txids(&mut joined, true)?;
         self.listunspent_from_joined(&joined)
+    }
+
+    /// Confirmed UTXOs for one serve. `cap_live` is the Electrum
+    /// `--max-sh-creates` check against covered `U`. Esplora passes false
+    /// and stops at `--utxos-limit` before this call.
+    #[doc(hidden)]
+    pub fn scripthash_confirmed_utxos(
+        &self,
+        scripthash: &[u8; 32],
+        slot: &mut Option<Arc<ShJoinSlot>>,
+        view: &ChainView,
+        cap_live: bool,
+    ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
+        if self.history_stats_of(scripthash)?.is_some() {
+            return self.history_listunspent(scripthash, view, cap_live);
+        }
+        self.scripthash_listunspent_slot_in(scripthash, slot, view)
     }
 
     /// Slot-aware [`Self::scripthash_listunspent`].
@@ -2937,7 +2954,7 @@ impl Query {
         view: &ChainView,
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
         if self.history_stats_of(scripthash)?.is_some() {
-            return self.history_listunspent(scripthash, view);
+            return self.history_listunspent(scripthash, view, true);
         }
         self.ensure_sh_join_slot_in(scripthash, slot, view)?;
         self.scripthash_listunspent_from_slot(slot)
@@ -3869,15 +3886,18 @@ impl Query {
         &self,
         scripthash: &[u8; 32],
         view: &ChainView,
+        cap_live: bool,
     ) -> Result<Vec<ScriptHashUtxo>, QueryError> {
         self.note_utxo_reseed(scripthash)?;
         if let Some(live) = self.covered_history_utxo_count(scripthash, view)? {
             if live == 0 {
                 return Ok(Vec::new());
             }
-            let cap = self.max_sh_creates();
-            if cap > 0 && live > cap {
-                return Err(StoreError::ShCreatesCap { creates: live, cap });
+            if cap_live {
+                let cap = self.max_sh_creates();
+                if cap > 0 && live > cap {
+                    return Err(StoreError::ShCreatesCap { creates: live, cap });
+                }
             }
         }
         if let Some(coins) = self.history_utxos_from_checkpoint(scripthash, view)? {

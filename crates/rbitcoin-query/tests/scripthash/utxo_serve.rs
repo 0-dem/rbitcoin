@@ -185,6 +185,16 @@ fn esplora_utxo_limit_is_not_the_electrum_create_cap() {
         ),
         "the Electrum cap is --max-sh-creates: {err}"
     );
+    q.set_utxos_limit(10_000);
+    let mut slot = None;
+    let served = q
+        .scripthash_confirmed_utxos(&sh, &mut slot, &view, false)
+        .unwrap();
+    assert_eq!(
+        served.len(),
+        600,
+        "Esplora /utxo is not capped by --max-sh-creates"
+    );
     q.set_utxos_limit(0);
     assert!(q.utxo_serve_refusal(&sh, &view).unwrap().is_none());
 }
