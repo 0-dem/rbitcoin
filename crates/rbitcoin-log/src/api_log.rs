@@ -8,6 +8,7 @@ use crate::{format_timestamp, trace};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -16,6 +17,14 @@ pub const PARAMS_MAX: usize = 384;
 
 #[doc(hidden)]
 pub static API_LOG: Mutex<Option<File>> = Mutex::new(None);
+static API_LOG_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`api_call`] will write to the JSONL file, stderr, or capture.
+/// Callers with expensive parameter serialization check this first.
+pub fn api_log_active() -> bool {
+    API_LOG_OPEN.load(Ordering::Relaxed)
+        || crate::cat_wanted(crate::Level::Trace, crate::Category::Api)
+}
 
 /// Open (append) `path` as the process API call log. A symlink is refused:
 /// the open would create, or change the mode of, whatever it names.
@@ -41,6 +50,7 @@ pub fn init_api_log(path: impl AsRef<Path>) -> std::io::Result<()> {
     }
     let mut g = API_LOG.lock().unwrap_or_else(|e| e.into_inner());
     *g = Some(f);
+    API_LOG_OPEN.store(true, Ordering::Relaxed);
     Ok(())
 }
 
@@ -48,6 +58,7 @@ pub fn init_api_log(path: impl AsRef<Path>) -> std::io::Result<()> {
 pub fn close_api_log() {
     let mut g = API_LOG.lock().unwrap_or_else(|e| e.into_inner());
     *g = None;
+    API_LOG_OPEN.store(false, Ordering::Relaxed);
 }
 
 /// Truncate a params blob for the log (UTF-8 safe).
@@ -73,25 +84,33 @@ pub fn api_call(
     wall_ms: u64,
     err: Option<&str>,
 ) {
+    if !api_log_active() {
+        return;
+    }
+    let method_logged = logged_params(method, method);
     let params = logged_params(method, params);
-    match err {
+    let err_logged = err.map(|e| logged_params(method, e));
+    match err_logged.as_deref() {
         None => trace!(
             Api,
-            "{surface} peer={peer} {method} {params} wall_ms={wall_ms} ok"
+            "{surface} peer={peer} {method_logged} {params} wall_ms={wall_ms} ok"
         ),
         Some(e) => trace!(
             Api,
-            "{surface} peer={peer} {method} {params} wall_ms={wall_ms} err={e}"
+            "{surface} peer={peer} {method_logged} {params} wall_ms={wall_ms} err={e}"
         ),
     }
 
+    if !API_LOG_OPEN.load(Ordering::Relaxed) {
+        return;
+    }
     let mut g = API_LOG.lock().unwrap_or_else(|e| e.into_inner());
     let Some(file) = g.as_mut() else {
         return;
     };
     let ts = format_timestamp(SystemTime::now());
-    let ok = err.is_none();
-    let err_json = match err {
+    let ok = err_logged.is_none();
+    let err_json = match err_logged.as_deref() {
         None => "null".to_string(),
         Some(e) => format!("\"{}\"", json_escape(e)),
     };
@@ -99,7 +118,7 @@ pub fn api_call(
         "{{\"ts\":\"{ts}\",\"surface\":\"{}\",\"peer\":\"{}\",\"method\":\"{}\",\"params\":\"{}\",\"wall_ms\":{wall_ms},\"ok\":{ok},\"err\":{err_json}}}\n",
         json_escape(surface),
         json_escape(peer),
-        json_escape(method),
+        json_escape(&method_logged),
         json_escape(&params),
     );
     let _ = file.write_all(line.as_bytes());
