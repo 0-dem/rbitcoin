@@ -14,11 +14,13 @@ use crate::file::{BatchSynced, WriteBatch, FILE_HEADER_LEN};
 use crate::scripthash_dirty::ShMarked;
 use crate::scripthash_layout::ShHeadValue;
 use crate::scripthash_pages::{
-    sh_history_apply, sh_page_chunk_ranges_history, sh_page_entries_into, sh_page_extent_creates,
-    sh_page_history_stats, sh_page_pack_history_last_fks, sh_page_set_extent_creates,
-    ShHistoryStats, ShStatDelta, SH_HISTORY_REPACK_NEEDS_DELTA, SH_HISTORY_UNLINK_CREATES,
-    SH_HISTORY_UNLINK_DELTA_MISMATCH, SH_HISTORY_UNLINK_NOT_SUFFIX, SH_PAGE_DELTA_VER,
-    SH_PAGE_EXTENT_VER, SH_PAGE_HISTORY_VER, SH_PAGE_OFF_VER,
+    sh_history_apply, sh_page_checkpoint_is_none, sh_page_chunk_ranges_history,
+    sh_page_entries_into, sh_page_extent_creates, sh_page_history_stats,
+    sh_page_pack_history_last_fks, sh_page_set_extent_creates, ShHistoryStats, ShStatDelta,
+    SH_HISTORY_REPACK_NEEDS_DELTA, SH_HISTORY_UNLINK_CREATES, SH_HISTORY_UNLINK_DELTA_MISMATCH,
+    SH_HISTORY_UNLINK_NOT_SUFFIX, SH_PAGE_DELTA_VER, SH_PAGE_EXTENT_VER,
+    SH_PAGE_HISTORY_HEADER_LEN, SH_PAGE_HISTORY_VER, SH_PAGE_OFF_UTXO_CKPT_FK,
+    SH_PAGE_OFF_UTXO_CKPT_PAGE, SH_PAGE_OFF_UTXO_PACK8, SH_PAGE_OFF_VER,
 };
 use crate::step_proof::HeadsSynced;
 use rbitcoin_primitives::{le_u16, le_u64, Fk};
@@ -936,7 +938,9 @@ impl ScriptHashTable {
                     history,
                 };
                 let mut gaps = Vec::new();
-                let prepared = prepare_boundary(self, body, &mut alloc, &pack, &keep, &mut gaps)?;
+                let mut prepared =
+                    prepare_boundary(self, body, &mut alloc, &pack, &keep, &mut gaps)?;
+                carry_suffix_checkpoint(body, old_last, &keep, &drop_pages, &mut prepared)?;
                 if prepared.new_last == old_last && drop_pages.is_empty() {
                     batch.tails.push(DeferredTail {
                         scripthash: *scripthash,
@@ -1300,6 +1304,113 @@ fn add_delta(into: &mut ShStatDelta, delta: &ShStatDelta) -> Result<(), StoreErr
         .checked_add(delta.spent_txo_sum)
         .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
     Ok(())
+}
+
+/// `ckpt_fk` stands in for block height. A removed fk at or below it is
+/// `h <= ckpt_height`: the new tail stays `NONE` and the pack waits for
+/// epoch reclaim. Every removed fk above it keeps the pack, and `ckpt_page`
+/// follows the page that still holds `ckpt_fk`.
+fn carry_suffix_checkpoint(
+    body: &TableFile,
+    old_last: u64,
+    keep: &[u64],
+    drop_pages: &[u64],
+    prepared: &mut PreparedTail,
+) -> Result<(), StoreError> {
+    let old = read_page(body, old_last)?;
+    if old[SH_PAGE_OFF_VER] != SH_PAGE_HISTORY_VER || sh_page_checkpoint_is_none(&old) {
+        return Ok(());
+    }
+    let ckpt_fk = u64::from_le_bytes(
+        old[SH_PAGE_OFF_UTXO_CKPT_FK..SH_PAGE_OFF_UTXO_CKPT_FK + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let old_page = u64::from_le_bytes(
+        old[SH_PAGE_OFF_UTXO_CKPT_PAGE..SH_PAGE_OFF_UTXO_CKPT_PAGE + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let min_removed = min_removed_fk(body, prepared.at, keep, drop_pages)?;
+    let Some(cut) = min_removed else {
+        return Ok(());
+    };
+    if cut <= ckpt_fk {
+        return Ok(());
+    }
+    let Some(page_word) = suffix_ckpt_page(ckpt_fk, old_page, keep, prepared)? else {
+        return Ok(());
+    };
+    let dest = new_last_page(prepared);
+    dest[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_HISTORY_HEADER_LEN]
+        .copy_from_slice(&old[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_HISTORY_HEADER_LEN]);
+    dest[SH_PAGE_OFF_UTXO_CKPT_PAGE..SH_PAGE_OFF_UTXO_CKPT_PAGE + 8]
+        .copy_from_slice(&page_word.to_le_bytes());
+    Ok(())
+}
+
+fn min_removed_fk(
+    body: &TableFile,
+    boundary: u64,
+    keep: &[u64],
+    drop_pages: &[u64],
+) -> Result<Option<u64>, StoreError> {
+    let mut min: Option<u64> = None;
+    let have: BTreeSet<u64> = keep.iter().copied().collect();
+    for fk in page_fks(&read_page(body, boundary)?)? {
+        if !have.contains(&fk.0) {
+            min = Some(min.map_or(fk.0, |cur| cur.min(fk.0)));
+        }
+    }
+    for off in drop_pages {
+        for fk in page_fks(&read_page(body, *off)?)? {
+            min = Some(min.map_or(fk.0, |cur| cur.min(fk.0)));
+        }
+    }
+    Ok(min)
+}
+
+fn range_holds(fks: &[u64], ckpt_fk: u64) -> bool {
+    match (fks.first(), fks.last()) {
+        (Some(&first), Some(&last)) => first <= ckpt_fk && ckpt_fk <= last,
+        _ => false,
+    }
+}
+
+fn suffix_ckpt_page(
+    ckpt_fk: u64,
+    old_page: u64,
+    keep: &[u64],
+    prepared: &PreparedTail,
+) -> Result<Option<u64>, StoreError> {
+    let rows: Vec<Fk> = keep.iter().copied().map(Fk).collect();
+    let chunks = sh_page_chunk_ranges_history(&rows)?;
+    let new_last = if chunks.len() == 2 {
+        let (start, end) = chunks[1];
+        &keep[start..end]
+    } else {
+        keep
+    };
+    if range_holds(new_last, ckpt_fk) {
+        return Ok(Some(0));
+    }
+    if chunks.len() == 2 {
+        let (start, end) = chunks[0];
+        if range_holds(&keep[start..end], ckpt_fk) {
+            return Ok(Some(prepared.at));
+        }
+    }
+    if old_page != 0 {
+        return Ok(Some(old_page));
+    }
+    Ok(None)
+}
+
+fn new_last_page(prepared: &mut PreparedTail) -> &mut [u8; SH_PAGE_SIZE] {
+    match prepared.extra.as_mut() {
+        Some((_, bytes)) => bytes,
+        None => &mut prepared.bytes,
+    }
 }
 
 fn pack_suffix_last(

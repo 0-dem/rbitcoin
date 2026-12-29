@@ -696,3 +696,120 @@ fn stamp_records_the_page_that_holds_ckpt_fk() {
     assert_eq!(stamp.fk, 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn history_of(n: u32) -> rbitcoin_store::scripthash_pages::ShHistoryStats {
+    rbitcoin_store::scripthash_pages::ShHistoryStats {
+        tx_count: n,
+        funded_txo_count: 2,
+        funded_txo_sum: 2,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    }
+}
+
+fn install_numbered(store: &rbitcoin_store::Store, key: &[u8; 32], n: u32) {
+    let rows: Vec<Fk> = (1..=u64::from(n)).map(Fk).collect();
+    store
+        .scripthash
+        .install_history(key, &rows, n, &history_of(n))
+        .expect("history install");
+}
+
+fn unlink_from(store: &rbitcoin_store::Store, key: &[u8; 32], from: u64, to: u64) {
+    let rows: Vec<Fk> = (from..=to).map(Fk).collect();
+    let dropped = u32::try_from(rows.len()).unwrap();
+    assert!(store
+        .scripthash
+        .unlink_history(
+            key,
+            &rows,
+            dropped,
+            &rbitcoin_store::scripthash_pages::ShStatDelta::default(),
+        )
+        .unwrap());
+}
+
+fn first_fk_on_last_page(store: &rbitcoin_store::Store, key: &[u8; 32], n: u64) -> u64 {
+    let mut lo = 1u64;
+    let mut hi = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let word = store
+            .scripthash
+            .utxo_page_word_for_fk(key, mid)
+            .unwrap()
+            .expect("fk is on the history");
+        if word == 0 {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// A suffix of fks above `ckpt_fk` keeps the pack. A suffix that includes
+/// `ckpt_fk` stamps `NONE`. Dropping the last page stores page word 0 when
+/// `ckpt_fk` is now on the last page.
+#[test]
+fn suffix_unlink_keeps_a_checkpoint_above_the_cut() {
+    let dir = rbitcoin_store::testutil::fresh_path("sh-utxo-suffix-ckpt");
+    let store = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let wide = [0x71; 32];
+    let n = 8_000u32;
+    install_numbered(&store, &wide, n);
+    store
+        .scripthash
+        .replace_utxo_checkpoint(&wide, &[1, 2], 1, 4, 2)
+        .unwrap();
+    let before = store.scripthash.utxo_ckpt_stamp(&wide).unwrap();
+    assert_ne!(before.page, 0);
+    let pack = store.scripthash.read_utxo_checkpoint(&wide).unwrap();
+    unlink_from(&store, &wide, u64::from(n), u64::from(n));
+    let kept = store.scripthash.utxo_ckpt_stamp(&wide).unwrap();
+    assert_eq!(kept.height, before.height);
+    assert_eq!(kept.fk, before.fk);
+    assert_eq!(kept.page, before.page);
+    assert_eq!(kept.len, before.len);
+    assert_eq!(
+        store.scripthash.read_utxo_checkpoint(&wide).unwrap().fks,
+        pack.fks
+    );
+
+    let tip = first_fk_on_last_page(&store, &wide, u64::from(n) - 1);
+    let on_prev = tip - 1;
+    store
+        .scripthash
+        .replace_utxo_checkpoint(&wide, &[on_prev], on_prev, 5, 1)
+        .unwrap();
+    let moved = store.scripthash.utxo_ckpt_stamp(&wide).unwrap();
+    assert_ne!(moved.page, 0, "ckpt fk still sits before the last page");
+    unlink_from(&store, &wide, tip, u64::from(n) - 1);
+    let now_last = store.scripthash.utxo_ckpt_stamp(&wide).unwrap();
+    assert_eq!(now_last.fk, on_prev);
+    assert_eq!(now_last.height, 5);
+    assert_eq!(now_last.page, 0, "ckpt fk is on the new last page");
+    assert_eq!(
+        store.scripthash.read_utxo_checkpoint(&wide).unwrap().fks,
+        vec![Fk(on_prev)]
+    );
+
+    let cut = [0x72; 32];
+    install_numbered(&store, &cut, 400);
+    store
+        .scripthash
+        .replace_utxo_checkpoint(&cut, &[40, 150], 150, 3, 2)
+        .unwrap();
+    unlink_from(&store, &cut, 100, 400);
+    let cleared = store.scripthash.utxo_ckpt_stamp(&cut).unwrap();
+    assert_eq!(cleared.height, u32::MAX);
+    assert_eq!(cleared.fk, 0);
+    assert_eq!(cleared.page, 0);
+    assert!(store
+        .scripthash
+        .read_utxo_checkpoint(&cut)
+        .unwrap()
+        .fks
+        .is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
