@@ -885,6 +885,25 @@ fn chain_ops_echo_overlap(ctx: &RpcContext) {
         twice["message"],
         "Parameter arg1 specified twice both as positional and named argument"
     );
+    // Core's transformNamedArguments holds for every method, not only echo:
+    // the first parameter given by name must sit past the `args` list.
+    let twice = RpcParams::from_json(&json!({"args": [0], "height": 0})).unwrap();
+    let e = assert_err_code(ctx, "getblockhash", twice, ERR_INVALID_PARAMETER);
+    assert_eq!(
+        e["message"],
+        "Parameter height specified twice both as positional and named argument"
+    );
+    let hash = dispatch(ctx, "getblockhash", vec![json!(0)]).unwrap();
+    let twice = RpcParams::from_json(&json!({"args": [hash, true], "verbose": false})).unwrap();
+    let e = assert_err_code(ctx, "getblockheader", twice, ERR_INVALID_PARAMETER);
+    assert_eq!(
+        e["message"],
+        "Parameter verbose specified twice both as positional and named argument"
+    );
+    // A name past the list adds to it.
+    let after = RpcParams::from_json(&json!({"args": [hash], "verbose": false})).unwrap();
+    let header = dispatch(ctx, "getblockheader", after).unwrap();
+    assert!(header.is_string(), "verbose false is the hex header: {header}");
 
     let mined = dispatch(
         ctx,
