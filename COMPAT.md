@@ -150,6 +150,15 @@ starts with `OP_RETURN` (`is_spendable` through
 `is_op_return`), so there a script starting with another of those opcodes
 keeps its history.
 
+**Deviation from electrs: `scriptpubkey_type`.** The type follows Core's
+`Solver`, so three rare kinds of script have another one than in
+mempool/electrs (`TxOutValue` in `src/rest.rs`). A bare multisig with 16 to
+20 keys is `multisig` here and `unknown` there, because electrs stops at 15.
+A script that only has the form of a multisig, around bytes without the length
+and first byte of a public key, is `unknown` here and `multisig` there. A
+script that starts with an opcode of the list above other than `OP_RETURN` is
+`unknown` here and `op_return` there.
+
 **Deviation from electrs: scripts longer than 10,000 bytes.** electrs'
 `is_spendable` has no size rule, so it counts such an output as funded and
 unspent. Here the transaction that paid it stays in that script's history

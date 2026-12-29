@@ -1043,6 +1043,7 @@ fn script_classes() -> Vec<(String, &'static str)> {
         (format!("52{}53ae", keys(3)), "multisig"),
         (format!("514c{key}51ae"), "multisig"),
         (format!("514106{G_X}{G_Y}51ae"), "multisig"),
+        (format!("51{}60ae", keys(16)), "multisig"),
         (format!("51{}0114ae", keys(20)), "multisig"),
         (format!("0111{}0111ae", keys(17)), "multisig"),
         (format!("51{}0115ae", keys(21)), "unknown"),
@@ -1051,6 +1052,13 @@ fn script_classes() -> Vec<(String, &'static str)> {
         ("5101ab51ae".into(), "unknown"),
         (format!("51{key}aeae"), "unknown"),
         (format!("51{key}0101ae"), "unknown"),
+        // the form of a multisig around bytes that are no key: electrs says multisig
+        (format!("5121{}51ae", fill(33)), "unknown"),
+        (format!("51{}51ae", "61".repeat(34)), "unknown"),
+        // OP_RESERVED, OP_CAT and OP_VERIF first: electrs says op_return
+        ("5051".into(), "unknown"),
+        ("7e51".into(), "unknown"),
+        ("6551".into(), "unknown"),
         // OP_CHECKMULTISIGVERIFY
         (format!("51{key}51af"), "unknown"),
         // P2A, then the same program under v2 and another two-byte v1 program
