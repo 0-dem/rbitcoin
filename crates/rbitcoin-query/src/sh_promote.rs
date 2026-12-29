@@ -46,6 +46,37 @@ fn run_history_scan_hook(height: u32) {
 }
 
 #[cfg(all(debug_assertions, feature = "testutil"))]
+type HistoryInstallHook = Box<dyn FnMut()>;
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+thread_local! {
+    static HISTORY_INSTALL_HOOK: std::cell::RefCell<Option<HistoryInstallHook>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Test stand-in for a degrade or a wipe after this pass has decided a
+/// ver=3 page exists and before it publishes meta 32.
+#[cfg(all(debug_assertions, feature = "testutil"))]
+#[doc(hidden)]
+pub fn set_history_install_hook(hook: Option<HistoryInstallHook>) {
+    HISTORY_INSTALL_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+fn run_history_install_hook() {
+    let hook = HISTORY_INSTALL_HOOK.with(|slot| slot.borrow_mut().take());
+    let Some(mut hook) = hook else {
+        return;
+    };
+    hook();
+    HISTORY_INSTALL_HOOK.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = Some(hook);
+        }
+    });
+}
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
 use rbitcoin_store::{HeaderRecord, InputRecord, OutputRecord, TxRecord};
 
 #[derive(Default)]
@@ -125,6 +156,7 @@ impl Query {
         let mut seen = HashSet::new();
         keys.retain(|key| seen.insert(*key));
         let mut already = false;
+        let mut witnessed: Vec<[u8; 32]> = Vec::new();
         let mut candidates: HashMap<[u8; 16], [u8; 32]> = HashMap::new();
         for key in keys {
             if self
@@ -132,6 +164,7 @@ impl Query {
                 .is_some()
             {
                 already = true;
+                witnessed.push(key);
                 continue;
             }
             if self.sh_read_latching(|| self.store.scripthash.create_count(&key))?
@@ -149,6 +182,9 @@ impl Query {
         for ext in packed {
             if ext.history {
                 already = true;
+                if let Some(key) = self.sh_read_latching(|| packed_key(&self.store, &ext))? {
+                    witnessed.push(key);
+                }
                 continue;
             }
             let Some(key) = self.sh_read_latching(|| packed_key(&self.store, &ext))? else {
@@ -170,11 +206,15 @@ impl Query {
         if candidates.is_empty() {
             if already {
                 // Same gate as install: do not publish meta 32 onto a wipe.
-                let Some(_build) = self.history_write_owner(stop)? else {
+                let Some(_write) = self.begin_history_write(stop)? else {
                     return Ok(());
                 };
-                let _appender = self.sh.appender.lock().unwrap();
-                self.store.scripthash.note_history_live();
+                // The page this pass observed can be gone: a rebuild finished
+                // during the unlocked scan. Meta 32 with no ver=3 page stays
+                // 32 across that wipe.
+                if self.witnessed_history_remains(&witnessed)? {
+                    self.store.scripthash.note_history_live();
+                }
             }
             return Ok(());
         }
@@ -206,10 +246,9 @@ impl Query {
         }
         // Rebuild takes this owner before the appender. Taking it first keeps
         // the install off a wipe.
-        let Some(_build) = self.history_write_owner(stop)? else {
+        let Some(_write) = self.begin_history_write(stop)? else {
             return Ok(());
         };
-        let _appender = self.sh.appender.lock().unwrap();
         let now = match self.history_anchor(stop) {
             Ok(pin) => pin,
             Err(StoreError::Cancelled(_)) => return Ok(()),
@@ -270,8 +309,9 @@ impl Query {
                 }
             }
             // A ver=3 key was already on disk, and this pass installed nobody
-            // (every candidate stayed under the row floor). Meta still has to move.
-            if already && !published {
+            // (every candidate stayed under the row floor). Meta still has to
+            // move, unless that page was wiped while this pass waited.
+            if already && !published && self.witnessed_history_remains(&witnessed)? {
             }
             Ok(())
         })();
@@ -280,6 +320,46 @@ impl Query {
             self.mark_sh_degraded(&format!("scripthash history install: {e}"));
         }
         installed
+    }
+
+    /// Build owner plus the appender. `None` when this pass must not write.
+    ///
+    /// The degraded flag is checked again after the appender is held. A
+    /// connect or a disconnect can mark the index bad while this pass waits
+    /// for that lock, and a rebuild cannot wipe until this owner is dropped.
+    fn begin_history_write(
+        &self,
+        stop: &AtomicBool,
+    ) -> Result<
+        Option<(
+            crate::sh_degraded::ShBuildGuard<'_>,
+            std::sync::MutexGuard<'_, ()>,
+        )>,
+        QueryError,
+    > {
+        let Some(build) = self.history_write_owner(stop)? else {
+            return Ok(None);
+        };
+        let appender = self.sh.appender.lock().unwrap();
+        #[cfg(all(debug_assertions, feature = "testutil"))]
+        run_history_install_hook();
+        if self.sh_degraded() || stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        Ok(Some((build, appender)))
+    }
+
+    /// True when a ver=3 page seen before the lock is still there.
+    ///
+    /// Called with the appender held, so this read is direct. A latching
+    /// retry would take that lock again.
+    fn witnessed_history_remains(&self, keys: &[[u8; 32]]) -> Result<bool, QueryError> {
+        for key in keys {
+            if self.store.scripthash.history_stats(key)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `None` when this pass must not write. The guard owns the SH build.
