@@ -228,3 +228,140 @@ fn checkpoint_listunspent_uses_the_pack_not_the_history_cap() {
     );
     assert_eq!(coins[0].create_tx_fk.0, packed);
 }
+
+fn tx_at(h: u32, n: u8, script: Vec<u8>) -> TxApply {
+    let mut txid = [0u8; 32];
+    txid[0..4].copy_from_slice(&h.to_le_bytes());
+    txid[30] = n;
+    txid[31] = 0xcb;
+    TxApply {
+        tx: TxRecord {
+            txid,
+            version: 1,
+            locktime: 0,
+            input_count: 1,
+            output_count: 1,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![h as u8, n],
+            witness: vec![],
+        }],
+        outputs: vec![OutputRecord::unspent(1, script)],
+    }
+}
+
+fn fk_of_n(q: &rbitcoin_query::Query, h: u32, n: u8) -> Fk {
+    let mut txid = [0u8; 32];
+    txid[0..4].copy_from_slice(&h.to_le_bytes());
+    txid[30] = n;
+    txid[31] = 0xcb;
+    q.store.get_fk_by_txid_tip(&txid).unwrap().expect("txid")
+}
+
+/// One more paying block after a short checkpoint queues compact, and one
+/// worker step moves the checkpoint height up to the lag pin.
+#[test]
+fn compact_advances_the_checkpoint_off_the_appender() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-compact");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x51];
+    let other = vec![0x52];
+    let sh = script_hash(&script);
+    let mut prev = Fk::NULL;
+    let mut parent = None;
+    for h in [0u32, 1] {
+        let (header, ta) = coinbase(h, prev, parent, script.clone(), 1);
+        parent = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+    let fillers = (SH_MEGAKEY_MIN_FKS - 2) as u8;
+    let txs: Vec<TxApply> = (0..fillers).map(|n| tx_at(2, n, other.clone())).collect();
+    let (header, _) = coinbase(2, prev, parent, other.clone(), 1);
+    parent = Some(header.hash);
+    prev = q.connect_block(Height(2), &header, &txs).unwrap();
+    for h in 3..8 {
+        let (header, ta) = coinbase(h, prev, parent, other.clone(), 1);
+        parent = Some(header.hash);
+        prev = q.connect_block(Height(h), &header, &[ta]).unwrap();
+    }
+    q.apply_sh_pending().unwrap();
+    assert_eq!(q.sh_indexed_through_height(), Some(7));
+    let mut rows = vec![fk_of_n(&q, 0, 0), fk_of_n(&q, 1, 0)];
+    rows.extend((0..fillers).map(|n| fk_of_n(&q, 2, n)));
+    rows.sort_by_key(|fk| fk.0);
+    let stats = ShHistoryStats {
+        tx_count: rows.len() as u32,
+        funded_txo_count: 2,
+        funded_txo_sum: 2,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    q.store
+        .scripthash
+        .install_history(&sh, &rows, 2, &stats)
+        .unwrap();
+    assert_eq!(q.scripthash_listunspent(&sh).unwrap().len(), 2);
+    assert!(q.run_utxo_ckpt_once().unwrap());
+    assert_eq!(q.store.scripthash.utxo_ckpt_height(&sh).unwrap(), 1);
+    let (header, ta) = coinbase(8, prev, parent, script.clone(), 1);
+    q.connect_block(Height(8), &header, &[ta]).unwrap();
+    q.apply_sh_pending().unwrap();
+    assert!(
+        q.utxo_ckpt_queued(&sh, rbitcoin_query::utxo_ckpt::UtxoCkptOp::Compact),
+        "the block that pushes D to the floor queues compact"
+    );
+    assert!(q.run_utxo_ckpt_once().unwrap());
+    assert_eq!(
+        q.store.scripthash.utxo_ckpt_height(&sh).unwrap(),
+        2,
+        "the worker pin is tip minus the reorg lag"
+    );
+}
+
+/// A checkpoint page word that is not a history page is served once from the
+/// history walk, then the worker rewrites only that word.
+#[test]
+fn repack_repairs_a_stale_page_word_without_rewriting_the_pack() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-repack");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x51];
+    let other = vec![0x52];
+    let sh = script_hash(&script);
+    connect_heights(&q, 8, |h| {
+        if h <= 1 {
+            (script.clone(), 1)
+        } else {
+            (other.clone(), 1)
+        }
+    });
+    let live = [fk_of(&q, 0), fk_of(&q, 1)];
+    install_padded(&q, &sh, &live, 2);
+    assert_eq!(q.scripthash_listunspent(&sh).unwrap().len(), 2);
+    assert!(q.run_utxo_ckpt_once().unwrap());
+    let before = q.store.scripthash.read_utxo_checkpoint(&sh).unwrap();
+    q.store.scripthash.set_utxo_ckpt_page(&sh, 1).unwrap();
+    let coins = q.scripthash_listunspent(&sh).unwrap();
+    assert_eq!(
+        coins.len(),
+        2,
+        "a stale page falls back to the history walk"
+    );
+    assert!(
+        q.utxo_ckpt_queued(&sh, rbitcoin_query::utxo_ckpt::UtxoCkptOp::Repack),
+        "the fallback queues repack"
+    );
+    assert!(q.run_utxo_ckpt_once().unwrap());
+    let after = q.store.scripthash.read_utxo_checkpoint(&sh).unwrap();
+    assert_eq!(after.pack8, before.pack8);
+    assert_eq!(after.fks, before.fks);
+    assert_eq!(
+        q.store.scripthash.utxo_ckpt_stamp(&sh).unwrap().page,
+        0,
+        "ckpt_fk is on the last page, so the page word is 0"
+    );
+}

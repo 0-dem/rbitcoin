@@ -828,6 +828,8 @@ pub const SH_UTXO_TRACK_MAX_DEFAULT: u32 = 1024;
 /// Blocks a checkpoint stays behind the tip. A disconnect inside this window
 /// keeps the pack.
 pub const SH_UTXO_REORG_LAG: u32 = 6;
+/// Minimum history rows past the checkpoint before compaction is worth doing.
+pub const SH_UTXO_COMPACT_FLOOR: u32 = 256;
 
 /// Whether this key should hold a utxo pack.
 ///
@@ -4534,10 +4536,25 @@ impl ScriptHashTable {
                 break;
             }
             let mut buf = [0u8; SH_PAGE_SIZE];
-            read_sh_page_bytes(body, off, &mut buf)?;
-            let page = sh_page_as_array(&buf)?;
+            if let Err(e) = read_sh_page_bytes(body, off, &mut buf) {
+                if !saw && page_off != 0 {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
+            let Ok(page) = sh_page_as_array(&buf) else {
+                if !saw && page_off != 0 {
+                    return Ok(None);
+                }
+                return Err(StoreError::Corrupt("scripthash utxo tail page"));
+            };
             let mut fks = Vec::new();
-            sh_page_entries_into(page, &mut fks)?;
+            if let Err(e) = sh_page_entries_into(page, &mut fks) {
+                if !saw && page_off != 0 {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
             if !saw {
                 let contains = match (fks.first(), fks.last()) {
                     (Some(first), Some(last)) => first.0 <= ckpt_fk && ckpt_fk <= last.0,
@@ -4796,6 +4813,63 @@ impl ScriptHashTable {
         };
         res?;
         self.clear_published(gen)
+    }
+
+    /// Rewrite only `utxo_ckpt_page`. The pack bytes stay.
+    #[doc(hidden)]
+    pub fn set_utxo_ckpt_page(&self, key: &[u8; 32], page_off: u64) -> Result<(), StoreError> {
+        let (last_page, home, _) = self.utxo_checkpoint_home(key)?;
+        let body = self.body_for(key, KeyHome::from(home));
+        let bytes = page_off.to_le_bytes();
+        let (res, gen) = {
+            let scope = self.dirty.lock_read();
+            self.dirty.mark_and_run(&scope, &self.store_dir, |_mark| {
+                body.write_sector(last_page + SH_PAGE_OFF_UTXO_CKPT_PAGE as u64, &bytes)?;
+                body.flush()
+            })
+        };
+        res?;
+        self.clear_published(gen)
+    }
+
+    /// Page word for `ckpt_fk`: `0` when that fk is on the last page, otherwise
+    /// the file offset of the page whose fk range contains it.
+    #[doc(hidden)]
+    pub fn utxo_page_word_for_fk(
+        &self,
+        key: &[u8; 32],
+        ckpt_fk: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        let (last_page, home, _) = self.utxo_checkpoint_home(key)?;
+        let body = self.body_for(key, KeyHome::from(home));
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        read_sh_page_bytes(body, last_page, &mut buf)?;
+        let last = sh_page_as_array(&buf)?;
+        let first = sh_page_first_off(last).unwrap_or(0);
+        let mut off = if first == 0 { last_page } else { first };
+        for _ in 0..SH_PAGE_CHAIN_MAX {
+            if off == 0 {
+                break;
+            }
+            read_sh_page_bytes(body, off, &mut buf)?;
+            let page = sh_page_as_array(&buf)?;
+            let mut fks = Vec::new();
+            sh_page_entries_into(page, &mut fks)?;
+            if let (Some(start), Some(end)) = (fks.first(), fks.last()) {
+                if start.0 <= ckpt_fk && ckpt_fk <= end.0 {
+                    return Ok(Some(if off == last_page { 0 } else { off }));
+                }
+            }
+            if off == last_page {
+                break;
+            }
+            let next = sh_page_next(page)?;
+            if next == 0 || next == off {
+                break;
+            }
+            off = next;
+        }
+        Ok(None)
     }
 
     #[doc(hidden)]

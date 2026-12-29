@@ -1816,6 +1816,7 @@ impl Query {
             .scripthash
             .sync_utxo_track(sh, rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT)?;
         self.note_utxo_reseed(sh)?;
+        self.note_utxo_compact(sh)?;
         Ok(())
     }
 

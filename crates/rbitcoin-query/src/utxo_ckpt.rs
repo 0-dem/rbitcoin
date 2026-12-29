@@ -10,7 +10,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rbitcoin_primitives::{Fk, Height};
-use rbitcoin_store::scripthash::SH_UTXO_REORG_LAG;
+use rbitcoin_store::scripthash::{SH_UTXO_COMPACT_FLOOR, SH_UTXO_REORG_LAG};
 
 use crate::scripthash::history_script_pays_script;
 use crate::{Query, QueryError};
@@ -70,11 +70,15 @@ impl UtxoCkptQueue {
     }
 
     pub fn reseed_queued(&self, key: &[u8; 32]) -> bool {
+        self.op_queued(key, UtxoCkptOp::Reseed)
+    }
+
+    pub fn op_queued(&self, key: &[u8; 32], op: UtxoCkptOp) -> bool {
         self.inner
             .lock()
             .unwrap()
             .seen
-            .contains(&(*key, op_tag(UtxoCkptOp::Reseed)))
+            .contains(&(*key, op_tag(op)))
     }
 
     fn pop(&self) -> Option<([u8; 32], UtxoCkptOp)> {
@@ -110,9 +114,33 @@ impl Query {
         Ok(())
     }
 
+    /// Queue compaction from the header counts. Does not walk and does not wait.
+    pub(crate) fn note_utxo_compact(&self, key: &[u8; 32]) -> Result<(), QueryError> {
+        let Some(stats) = self.store.scripthash.history_stats(key)? else {
+            return Ok(());
+        };
+        let stamp = self.store.scripthash.utxo_ckpt_stamp(key)?;
+        if stamp.height == u32::MAX {
+            return Ok(());
+        }
+        let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
+        let behind = stats.tx_count.saturating_sub(stamp.rows);
+        let floor = SH_UTXO_COMPACT_FLOOR;
+        let needs = behind >= floor.max(live) || stamp.len > floor.max(live.saturating_mul(2));
+        if needs {
+            self.utxo_ckpt.try_push(key, UtxoCkptOp::Compact);
+        }
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn utxo_reseed_queued(&self, key: &[u8; 32]) -> bool {
         self.utxo_ckpt.reseed_queued(key)
+    }
+
+    #[doc(hidden)]
+    pub fn utxo_ckpt_queued(&self, key: &[u8; 32], op: UtxoCkptOp) -> bool {
+        self.utxo_ckpt.op_queued(key, op)
     }
 
     /// Run one queued checkpoint job. `false` when the queue is empty or a
@@ -128,7 +156,8 @@ impl Query {
         };
         let result = match op {
             UtxoCkptOp::Reseed => self.reseed_utxo_key(&key),
-            UtxoCkptOp::Compact | UtxoCkptOp::Repack => Ok(()),
+            UtxoCkptOp::Compact => self.compact_utxo_key(&key),
+            UtxoCkptOp::Repack => self.repack_utxo_key(&key),
         };
         if let Err(e) = &result {
             rbitcoin_log::warn!("scripthash utxo checkpoint: {e}");
@@ -220,6 +249,153 @@ impl Query {
         self.store
             .scripthash
             .replace_utxo_checkpoint(key, &fks, ckpt_fk, pin, rows)?;
+        Ok(())
+    }
+
+    /// Lag pin, or the watermark when the rows after `tip - 6` exceed `max(K, U)`.
+    fn compact_cutoff(&self, key: &[u8; 32]) -> Result<Option<u32>, QueryError> {
+        let Some(tip) = self.tip_height() else {
+            return Ok(None);
+        };
+        let Some(through) = self.sh_indexed_through_height() else {
+            return Ok(None);
+        };
+        let tip = tip.0;
+        let lag_edge = tip.saturating_sub(SH_UTXO_REORG_LAG);
+        let Some(stats) = self.store.scripthash.history_stats(key)? else {
+            return Ok(None);
+        };
+        let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
+        let bound = SH_UTXO_COMPACT_FLOOR.max(live);
+        if self.history_rows_above(key, lag_edge)? > bound {
+            return Ok(Some(tip.min(through)));
+        }
+        Ok(Some(lag_edge.min(through)))
+    }
+
+    fn history_rows_above(&self, key: &[u8; 32], height: u32) -> Result<u32, QueryError> {
+        let fks = self.sh_create_fks(key)?;
+        let heights = self.store.tx_height_get_batch(&fks)?;
+        let mut n = 0u32;
+        for found in heights.into_iter().flatten() {
+            if found > height {
+                n = n.saturating_add(1);
+            }
+        }
+        Ok(n)
+    }
+
+    /// Pack plus the tail through `pin`, filtered by Class A. No appender.
+    fn compact_candidates(
+        &self,
+        key: &[u8; 32],
+        stamp_fk: u64,
+        stamp_page: u64,
+        stamp_rows: u32,
+        pin: u32,
+    ) -> Result<(Vec<u64>, u64, u32), QueryError> {
+        let Some(tail) = self
+            .store
+            .scripthash
+            .utxo_tail_fks(key, stamp_fk, stamp_page)?
+        else {
+            return self.reseed_unspent_at(key, pin);
+        };
+        let pack = self.store.scripthash.read_utxo_checkpoint(key)?;
+        let mut kept = Vec::new();
+        for fk in pack.fks {
+            if fk.0 > stamp_fk {
+                continue;
+            }
+            if self.output_unspent_for_key(key, fk, pin)? {
+                kept.push(fk.0);
+            }
+        }
+        let mut ckpt_fk = stamp_fk;
+        let mut rows = stamp_rows;
+        let heights = self.store.tx_height_get_batch(&tail)?;
+        for (fk, height) in tail.iter().zip(heights) {
+            let Some(height) = height else {
+                continue;
+            };
+            if height > pin {
+                break;
+            }
+            rows = rows.saturating_add(1);
+            ckpt_fk = fk.0;
+            if self.output_unspent_for_key(key, *fk, pin)? {
+                kept.push(fk.0);
+            }
+        }
+        kept.sort_unstable();
+        kept.dedup();
+        Ok((kept, ckpt_fk, rows))
+    }
+
+    fn compact_utxo_key(&self, key: &[u8; 32]) -> Result<(), QueryError> {
+        let Some(pin) = self.compact_cutoff(key)? else {
+            return Ok(());
+        };
+        let stamp = self.store.scripthash.utxo_ckpt_stamp(key)?;
+        if stamp.height == u32::MAX || pin <= stamp.height {
+            return Ok(());
+        }
+        let gen = self.disconnect_gen.load(Ordering::Acquire);
+        let before = self
+            .header_at_height(Height(pin))?
+            .map(|(_, header)| header.hash);
+        let (fks, ckpt_fk, rows) =
+            self.compact_candidates(key, stamp.fk, stamp.page, stamp.rows, pin)?;
+        let _appender = self.sh.appender.lock().unwrap();
+        if self.sh_degraded() || self.disconnect_gen.load(Ordering::Acquire) != gen {
+            return Ok(());
+        }
+        let after = self
+            .header_at_height(Height(pin))?
+            .map(|(_, header)| header.hash);
+        if before != after {
+            return Ok(());
+        }
+        let Some(stats) = self.store.scripthash.history_stats(key)? else {
+            return Ok(());
+        };
+        let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
+        if !rbitcoin_store::scripthash::utxo_track_keeps_pack(
+            true,
+            live,
+            stats.tx_count,
+            rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT,
+        ) {
+            return Ok(());
+        }
+        if pin <= self.store.scripthash.utxo_ckpt_height(key)? {
+            return Ok(());
+        }
+        self.store
+            .scripthash
+            .replace_utxo_checkpoint(key, &fks, ckpt_fk, pin, rows)?;
+        Ok(())
+    }
+
+    /// Point `ckpt_page` at the page that holds `ckpt_fk`. Writes no pack bytes.
+    fn repack_utxo_key(&self, key: &[u8; 32]) -> Result<(), QueryError> {
+        let stamp = self.store.scripthash.utxo_ckpt_stamp(key)?;
+        if stamp.height == u32::MAX {
+            return Ok(());
+        }
+        let gen = self.disconnect_gen.load(Ordering::Acquire);
+        let Some(page) = self.store.scripthash.utxo_page_word_for_fk(key, stamp.fk)? else {
+            return Ok(());
+        };
+        let _appender = self.sh.appender.lock().unwrap();
+        if self.sh_degraded() || self.disconnect_gen.load(Ordering::Acquire) != gen {
+            return Ok(());
+        }
+        let now = self.store.scripthash.utxo_ckpt_stamp(key)?;
+        if now.fk != stamp.fk || now.height == u32::MAX || now.page == page {
+            return Ok(());
+        }
+        self.store.scripthash.set_utxo_ckpt_page(key, page)?;
         Ok(())
     }
 }
