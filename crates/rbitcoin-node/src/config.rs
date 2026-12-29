@@ -592,6 +592,9 @@ pub struct NodeConfig {
     pub conf_path: Option<PathBuf>,
     /// Log level from conf (`log_level=…`), if any. CLI `--log-level` overrides.
     pub conf_log_level: Option<String>,
+    /// Comma-separated debug categories from conf (`log_categories=…`), if any.
+    /// CLI `--log-categories` overrides.
+    pub conf_log_categories: Option<String>,
     /// Optional JSONL API call log (`--api-log` / `api_log=`).
     pub api_log: Option<PathBuf>,
     /// `--asmap` path. `None` = try `{datadir}/ip_asn.dat` if present.
@@ -754,6 +757,7 @@ impl Default for NodeConfig {
             inhibit_suspend: false,
             conf_path: None,
             conf_log_level: None,
+            conf_log_categories: None,
             api_log: None,
             asmap: None,
             uacomments: Vec::new(),
@@ -2279,6 +2283,14 @@ impl NodeConfig {
                     return Err(NodeError::Config("conf log_level requires a value".into()));
                 }
                 self.conf_log_level = Some(val.to_string());
+            }
+            "log_categories" => {
+                if val.is_empty() {
+                    return Err(NodeError::Config(
+                        "conf log_categories requires a value".into(),
+                    ));
+                }
+                self.conf_log_categories = Some(val.to_string());
             }
             "api_log" => {
                 if val.is_empty() {

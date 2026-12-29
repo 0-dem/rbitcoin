@@ -1260,9 +1260,10 @@ pub const NAMED_HELP: &[(&str, &str)] = &[
          include turns categories on, then exclude turns them off; a name in \
          both ends up off. \"all\", \"1\", or \"\" is every category. \
          An unknown name is an error and changes nothing. A category \
-         gates DEBUG lines; TRACE lines also need --log-level trace. INFO and \
-         above are not gated. Process-local: a restart starts from --log-level \
-         (debug or trace: all on; otherwise all off).\n\
+         gates DEBUG lines; TRACE lines also need --log-level trace, except \
+         \"api\" which takes effect at any log level. INFO and above are not \
+         gated. Process-local: a restart starts from --log-categories or \
+         --log-level (trace: all on; debug: all except \"api\"; otherwise all off).\n\
          Categories: \"api\" (per-call api: lines, TRACE), \"electrum\", \"i2p\", \
          \"ibd\", \"mempool\", \"node\", \"p2p\", \"query\", \"store\", \"sv2\", \
          \"tip\", \"tor\", \"txrelay\".",

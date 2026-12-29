@@ -2374,3 +2374,62 @@ fn tor_control_password_warning_respects_log_level_and_future_tip_uses_logger() 
         "expected FutureTip via rbitcoin_log::error!, got: {logs:?}"
     );
 }
+
+#[test]
+fn log_categories_flag_conf_override_and_validation() {
+    let dir = TempDir::labeled("node-log-cats").unwrap();
+    let conf = dir.path().join("rbitcoin.conf");
+    std::fs::write(&conf, "log_categories=store,mempool\n").unwrap();
+
+    let from_conf = ready(&["--conf", conf.to_str().unwrap()]);
+    assert_eq!(
+        from_conf.conf_log_categories.as_deref(),
+        Some("store,mempool")
+    );
+
+    let overridden = match operator_config_from_args(
+        [
+            "rbitcoin-node",
+            "--conf",
+            conf.to_str().unwrap(),
+            "--log-categories",
+            "ibd,p2p",
+        ],
+        &NodeEnv::default(),
+    ) {
+        Ok(OperatorArgs::Ready {
+            log_categories_cli, ..
+        }) => log_categories_cli,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(
+        overridden,
+        Some(vec![
+            rbitcoin_log::Category::Ibd,
+            rbitcoin_log::Category::P2p
+        ])
+    );
+
+    let none_cli = operator_config_from_args(
+        ["rbitcoin-node", "--log-categories=none"],
+        &NodeEnv::default(),
+    );
+    assert!(matches!(
+        none_cli,
+        Ok(OperatorArgs::Ready {
+            log_categories_cli: Some(ref v),
+            ..
+        }) if v.is_empty()
+    ));
+
+    let bad = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args(["--log-categories", "bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("bogus"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}

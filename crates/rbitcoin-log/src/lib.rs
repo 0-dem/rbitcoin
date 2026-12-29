@@ -176,17 +176,17 @@ pub fn take_logs() -> Vec<(Level, String)> {
     CAPTURED.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }
 
-/// Set the maximum log level (inclusive). Every debug category is on at
-/// DEBUG or TRACE and off below that.
+/// Set the maximum log level (inclusive). At DEBUG every category except `api`
+/// is on; at TRACE every category is on; below DEBUG all categories are off.
 pub fn init(level: Level) {
     MAX_LEVEL.store(level as u8, Ordering::Relaxed);
-    category::set_all(level >= Level::Debug);
+    category::init_for_level(Some(level));
 }
 
 /// Disable all logging, debug categories included.
 pub fn init_off() {
     MAX_LEVEL.store(0, Ordering::Relaxed);
-    category::set_all(false);
+    category::init_for_level(None);
 }
 
 /// Whether `level` would be emitted under the current max.

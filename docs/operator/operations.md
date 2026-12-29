@@ -608,12 +608,15 @@ Operational logs go to **stderr** with UTC timestamps:
 | Control | Values |
 |---------|--------|
 | `--log-level LEVEL` | `error` `warn` `info` `debug` `trace` `off` |
+| `--log-categories LIST` | comma-separated categories, `all`, or `none` (conf `log_categories=`) |
 | `RBITCOIN_LOG` / `RUST_LOG` | advanced fallback if CLI omits `--log-level` |
 
-Default: **info**. CLI wins over env.
+Default: **info**. CLI wins over conf and env.
 
 DEBUG and TRACE lines belong to a category (`mempool`, `p2p`, `ibd`, …). At
-`debug` or `trace` every category starts on. Below that every one starts off.
+`trace` every category starts on; at `debug` every category except `api` starts
+on; below that every one starts off. `--log-categories` replaces that initial
+set (for example `--log-level info --log-categories ibd,p2p`).
 Turn one on for a while without a restart, then put it back:
 
 ```bash
@@ -621,8 +624,9 @@ rbitcoin-cli logging '["mempool"]'
 rbitcoin-cli logging '[]' '["mempool"]'
 ```
 
-A TRACE line also needs `--log-level trace`. The change does not survive a
-restart. Names and rules: [`docs/rpc.md`](../rpc.md) (`logging`).
+A TRACE line also needs `--log-level trace`, except `api`, which emits as soon
+as it is included. The change does not survive a restart. Names and rules:
+[`docs/rpc.md`](../rpc.md) (`logging`).
 
 ### Tip-follow (every block)
 

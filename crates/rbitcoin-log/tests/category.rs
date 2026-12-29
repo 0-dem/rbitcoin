@@ -37,7 +37,8 @@ fn init_level_sets_the_starting_categories() {
     init(Level::Info);
     assert!(enabled_names().is_empty(), "{:?}", enabled_names());
     init(Level::Debug);
-    assert_eq!(enabled_names().len(), Category::ALL.len());
+    assert!(!category_enabled(Category::Api), "api stays off at DEBUG");
+    assert_eq!(enabled_names().len(), Category::ALL.len() - 1);
     init(Level::Trace);
     assert_eq!(enabled_names().len(), Category::ALL.len());
     init_off();
@@ -92,7 +93,11 @@ fn debug_line_follows_its_category_not_the_level() {
     update_categories(&[Category::Mempool], &[]);
     assert!(log_enabled(Level::Debug, Category::Mempool));
     assert!(!log_enabled(Level::Debug, Category::P2p));
-    // Trace also needs the global level at trace.
+    // Trace also needs the global level at trace, except `api` which only emits at TRACE.
+    assert!(!log_enabled(Level::Trace, Category::Mempool));
+    assert!(!log_enabled(Level::Trace, Category::Api));
+    update_categories(&[Category::Api], &[]);
+    assert!(log_enabled(Level::Trace, Category::Api));
     assert!(!log_enabled(Level::Trace, Category::Mempool));
     init(Level::Trace);
     update_categories(&[], &[Category::Store]);
