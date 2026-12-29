@@ -657,6 +657,50 @@ pub fn push_free_head(
     Ok(())
 }
 
+fn alloc_slab_in(
+    body: &TableFile,
+    alloc: &mut AllocState,
+    class: u8,
+    gaps: &mut Vec<(u8, u64)>,
+) -> Result<u64, StoreError> {
+    if class > SH_MAX_CLASS {
+        return Err(StoreError::Corrupt("scripthash page class overflow"));
+    }
+    if let Some(off) = pop_free_head(body, &mut alloc.free_head, class, alloc.bump)? {
+        return Ok(off);
+    }
+    let need = slab_bytes(class);
+    let mut off = alloc.bump;
+    if class >= SH_PAGE_SLAB_CLASS {
+        let aligned = (off + 4095) & !4095;
+        if aligned != off {
+            gaps.extend(gap_chunks(off, aligned));
+            alloc.bump = aligned;
+            off = aligned;
+        }
+    }
+    alloc.bump = alloc.bump.saturating_add(need);
+    body.ensure_capacity(alloc.bump)?;
+    Ok(off)
+}
+
+/// Sync the allocator header for a slot whose payload is still empty.
+/// Gap links land in the body before the header that names them.
+fn sync_reserved_header(
+    body: &TableFile,
+    alloc: &mut AllocState,
+    gaps: Vec<(u8, u64)>,
+) -> Result<(), StoreError> {
+    let mut batch = body.batch();
+    for (class, off) in gaps {
+        push_free_head(&mut batch, &mut alloc.free_head, class, off)?;
+    }
+    batch.reserve(alloc.bump)?;
+    batch.sync()?.publish_len()?;
+    write_alloc_header_no_links(body, alloc)?;
+    body.flush()
+}
+
 fn push_retired_slab(
     body: &TableFile,
     alloc_mu: &Mutex<AllocState>,
@@ -882,6 +926,20 @@ struct RetiredUtxoSlab {
     /// `TableFile` identity of the body that owns a class `0..=7` slab.
     body: usize,
     epoch: Option<u64>,
+}
+
+/// A pack slot whose allocator header is synced and whose payload is not.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub struct ReservedUtxo {
+    pub class: u8,
+    pub off: u64,
+    pub side_file: bool,
+    pub pack8: u64,
+    pub ckpt_len: u32,
+    /// `scripthash.dirty` generation this reserve marked. Publish clears it
+    /// only when no later mark owns the file.
+    pub dirty_gen: u64,
 }
 
 /// One class `8..=24` slab in [`SH_UTXO_FILE`].
@@ -4355,25 +4413,7 @@ impl ScriptHashTable {
         class: u8,
         gaps: &mut Vec<(u8, u64)>,
     ) -> Result<u64, StoreError> {
-        if class > SH_MAX_CLASS {
-            return Err(StoreError::Corrupt("scripthash page class overflow"));
-        }
-        if let Some(off) = pop_free_head(body, &mut alloc.free_head, class, alloc.bump)? {
-            return Ok(off);
-        }
-        let need = slab_bytes(class);
-        let mut off = alloc.bump;
-        if class >= SH_PAGE_SLAB_CLASS {
-            let aligned = (off + 4095) & !4095;
-            if aligned != off {
-                gaps.extend(gap_chunks(off, aligned));
-                alloc.bump = aligned;
-                off = aligned;
-            }
-        }
-        alloc.bump = alloc.bump.saturating_add(need);
-        body.ensure_capacity(alloc.bump)?;
-        Ok(off)
+        alloc_slab_in(body, alloc, class, gaps)
     }
 
     /// Write `fks` into a fresh class `8..=24` slab in [`SH_UTXO_FILE`].
@@ -4632,16 +4672,175 @@ impl ScriptHashTable {
         ))
     }
 
-    /// Pack `fks` into the body or the side file and stamp the last history page.
-    ///
-    /// 256 fks stay a body slab. 257 spills. A side-file pack stays there until
-    /// the set is [`SH_UTXO_SLAB_RETURN`] or smaller. The previous slab is
-    /// queued, not freed: [`Self::reclaim_retired_utxo`] pushes it once every
-    /// reader epoch through the publish's tag is empty.
+    /// Allocate a pack slot, sync its allocator header, and set
+    /// [`SH_DIRTY_NAME`]. The payload bytes stay untouched. `None` is an empty
+    /// or one-fk pack: nothing to reserve. The caller writes the payload
+    /// after it drops the scripthash appender.
     #[doc(hidden)]
-    pub fn replace_utxo_checkpoint(
+    pub fn reserve_utxo_pack(
         &self,
         key: &[u8; 32],
+        fks: &[u64],
+    ) -> Result<Option<ReservedUtxo>, StoreError> {
+        let (_, home, prev) = self.utxo_checkpoint_home(key)?;
+        if !utxo_pack_goes_side(&prev, fks.len()) && fks.len() <= 1 {
+            return Ok(None);
+        }
+        if fks.is_empty() {
+            return Ok(None);
+        }
+        let kh = KeyHome::from(home);
+        let ckpt_len = u32::try_from(fks.len())
+            .map_err(|_| StoreError::Corrupt("scripthash utxo pack exceeds class 24"))?;
+        let gen = self.mark_dirty_gen()?;
+        let reserved = if utxo_pack_goes_side(&prev, fks.len()) {
+            self.reserve_side_slot(fks, ckpt_len, gen)
+        } else {
+            self.reserve_body_slot(key, kh, fks, ckpt_len, gen)
+        };
+        if reserved.is_err() {
+            self.dirty.hold();
+        }
+        reserved
+    }
+
+    /// Write the payload into a slot [`Self::reserve_utxo_pack`] already
+    /// synced. Does not take the scripthash appender and does not hold the
+    /// dirty scope.
+    #[doc(hidden)]
+    pub fn write_reserved_utxo(
+        &self,
+        key: &[u8; 32],
+        slot: &ReservedUtxo,
+        fks: &[u64],
+    ) -> Result<(), StoreError> {
+        if u32::try_from(fks.len()).ok() != Some(slot.ckpt_len) {
+            return Err(StoreError::Corrupt("scripthash utxo reserve length"));
+        }
+        let (_, home, _) = self.utxo_checkpoint_home(key)?;
+        let kh = KeyHome::from(home);
+        if slot.side_file {
+            let mut scratch = vec![0u8; fks.len().saturating_mul(10).max(1)];
+            let packed_len = encode_fk_delta_stream_into(&mut scratch, fks)?;
+            let need = slab_bytes(slot.class) as usize;
+            let mut buf = vec![0u8; need];
+            buf[..packed_len].copy_from_slice(&scratch[..packed_len]);
+            return self.with_utxo_side(false, |file, _alloc| {
+                let mut batch = file.batch();
+                batch.write_unnamed(slot.off, &buf)?;
+                batch.sync()?.publish_len()?;
+                file.flush()?;
+                Ok(())
+            });
+        }
+        let mut payload = [0u8; 2048];
+        let packed_len = encode_slab_payload_into(&mut payload, fks)?;
+        let body = self.body_for(key, kh);
+        let need = slab_bytes(slot.class) as usize;
+        let mut buf = vec![0u8; need];
+        buf[..packed_len].copy_from_slice(&payload[..packed_len]);
+        let mut batch = body.batch();
+        batch.write_unnamed(slot.off, &buf)?;
+        batch.sync()?.publish_len()?;
+        body.flush()?;
+        Ok(())
+    }
+
+    /// Put an unpublished slot on the retirement list and clear this reserve's
+    /// dirty generation when it still owns the mark.
+    #[doc(hidden)]
+    pub fn abandon_reserved_utxo(
+        &self,
+        key: &[u8; 32],
+        slot: &ReservedUtxo,
+    ) -> Result<(), StoreError> {
+        let (_, home, _) = self.utxo_checkpoint_home(key)?;
+        let body = std::ptr::from_ref(self.body_for(key, KeyHome::from(home))) as usize;
+        self.retired_utxo.lock().unwrap().push(RetiredUtxoSlab {
+            class: slot.class,
+            off: slot.off,
+            side_file: slot.side_file,
+            body,
+            epoch: None,
+        });
+        self.clear_published(slot.dirty_gen)
+    }
+
+    fn mark_dirty_gen(&self) -> Result<u64, StoreError> {
+        let scope = self.dirty.lock_read();
+        let (res, gen) = self
+            .dirty
+            .mark_and_run(&scope, &self.store_dir, |_mark| Ok(()));
+        res?;
+        Ok(gen)
+    }
+
+    fn reserve_body_slot(
+        &self,
+        key: &[u8; 32],
+        kh: KeyHome,
+        fks: &[u64],
+        ckpt_len: u32,
+        dirty_gen: u64,
+    ) -> Result<Option<ReservedUtxo>, StoreError> {
+        let mut payload = [0u8; 2048];
+        let packed_len = encode_slab_payload_into(&mut payload, fks)?;
+        let class = slab_class_for_packed_len(packed_len).ok_or(StoreError::Corrupt(
+            "scripthash utxo body pack exceeds class 7",
+        ))?;
+        let off = {
+            let body = self.body_for(key, kh);
+            let mut alloc = self.alloc_for(key, kh).lock().unwrap();
+            let mut gaps = Vec::new();
+            let off = alloc_slab_in(body, &mut alloc, class, &mut gaps)?;
+            sync_reserved_header(body, &mut alloc, gaps)?;
+            off
+        };
+        let used = u16::try_from(fks.len())
+            .map_err(|_| StoreError::Corrupt("scripthash utxo body pack exceeds class 7"))?;
+        Ok(Some(ReservedUtxo {
+            class,
+            off,
+            side_file: false,
+            pack8: pack8(&ShHeadValue::slab(class, used, off))?,
+            ckpt_len,
+            dirty_gen,
+        }))
+    }
+
+    fn reserve_side_slot(
+        &self,
+        fks: &[u64],
+        ckpt_len: u32,
+        dirty_gen: u64,
+    ) -> Result<Option<ReservedUtxo>, StoreError> {
+        let mut scratch = vec![0u8; fks.len().saturating_mul(10).max(1)];
+        let packed_len = encode_fk_delta_stream_into(&mut scratch, fks)?;
+        let class = utxo_side_class(packed_len)
+            .ok_or(StoreError::Corrupt("scripthash utxo pack exceeds class 24"))?;
+        let off = self.with_utxo_side(true, |file, alloc| {
+            let mut gaps = Vec::new();
+            let off = alloc_slab_in(file, alloc, class, &mut gaps)?;
+            alloc.live_count = alloc.live_count.saturating_add(1);
+            sync_reserved_header(file, alloc, gaps)?;
+            Ok(off)
+        })?;
+        Ok(Some(ReservedUtxo {
+            class,
+            off,
+            side_file: true,
+            pack8: pack8(&ShHeadValue::slab(class, SH_UTXO_SIDE_USED, off))?,
+            ckpt_len,
+            dirty_gen,
+        }))
+    }
+
+    /// Stamp a reserved pack, or an empty or one-fk word, onto the last page.
+    #[doc(hidden)]
+    pub fn publish_reserved_utxo(
+        &self,
+        key: &[u8; 32],
+        slot: Option<&ReservedUtxo>,
         fks: &[u64],
         ckpt_fk: u64,
         ckpt_height: u32,
@@ -4662,8 +4861,8 @@ impl ScriptHashTable {
         };
         let ckpt_len = u32::try_from(fks.len())
             .map_err(|_| StoreError::Corrupt("scripthash utxo pack exceeds class 24"))?;
-        let pack_word = if utxo_pack_goes_side(&prev, fks.len()) {
-            self.write_utxo_side_pack(fks)?.pack8
+        let pack_word = if let Some(slot) = slot {
+            slot.pack8
         } else if fks.is_empty() {
             0
         } else if fks.len() == 1 {
@@ -4672,10 +4871,7 @@ impl ScriptHashTable {
             }
             pack8(&ShHeadValue::inline_one(Fk(fks[0])))?
         } else {
-            let body = self.body_for(key, kh);
-            let mut alloc = self.alloc_for(key, kh).lock().unwrap();
-            let val = self.write_utxo_body_pack(body, &mut alloc, fks)?;
-            pack8(&val)?
+            return Err(StoreError::Corrupt("scripthash utxo publish has no slot"));
         };
         let body = self.body_for(key, kh);
         let page_off = if ckpt_height == u32::MAX {
@@ -4697,6 +4893,31 @@ impl ScriptHashTable {
             self.retired_utxo.lock().unwrap().push(slab);
         }
         Ok(())
+    }
+
+    /// Pack `fks` into the body or the side file and stamp the last history page.
+    ///
+    /// 256 fks stay a body slab. 257 spills. A side-file pack stays there until
+    /// the set is [`SH_UTXO_SLAB_RETURN`] or smaller. The previous slab is
+    /// queued, not freed: [`Self::reclaim_retired_utxo`] pushes it once every
+    /// reader epoch through the publish's tag is empty.
+    #[doc(hidden)]
+    pub fn replace_utxo_checkpoint(
+        &self,
+        key: &[u8; 32],
+        fks: &[u64],
+        ckpt_fk: u64,
+        ckpt_height: u32,
+        ckpt_rows: u32,
+    ) -> Result<(), StoreError> {
+        let slot = self.reserve_utxo_pack(key, fks)?;
+        if let Some(slot) = &slot {
+            if let Err(err) = self.write_reserved_utxo(key, slot, fks) {
+                self.abandon_reserved_utxo(key, slot)?;
+                return Err(err);
+            }
+        }
+        self.publish_reserved_utxo(key, slot.as_ref(), fks, ckpt_fk, ckpt_height, ckpt_rows)
     }
 
     /// Bind untagged retired slabs to the epoch that was current when the
@@ -4894,36 +5115,6 @@ impl ScriptHashTable {
                 .unwrap(),
         );
         Ok((last_page, home, unpack8(pack_word)?))
-    }
-
-    fn write_utxo_body_pack(
-        &self,
-        body: &TableFile,
-        alloc: &mut AllocState,
-        fks: &[u64],
-    ) -> Result<ShHeadValue, StoreError> {
-        let mut payload = [0u8; 2048];
-        let packed_len = encode_slab_payload_into(&mut payload, fks)?;
-        let class = slab_class_for_packed_len(packed_len).ok_or(StoreError::Corrupt(
-            "scripthash utxo body pack exceeds class 7",
-        ))?;
-        let mut gaps = Vec::new();
-        let off = self.alloc_slab(body, alloc, class, &mut gaps)?;
-        let need = slab_bytes(class) as usize;
-        let mut buf = vec![0u8; need];
-        buf[..packed_len].copy_from_slice(&payload[..packed_len]);
-        let mut batch = body.batch();
-        batch.write_unnamed(off, &buf)?;
-        for (gap_class, gap_off) in gaps {
-            self.free_slab(&mut batch, alloc, gap_class, gap_off)?;
-        }
-        batch.reserve(alloc.bump)?;
-        batch.sync()?.publish_len()?;
-        write_alloc_header_no_links(body, alloc)?;
-        body.flush()?;
-        let used = u16::try_from(fks.len())
-            .map_err(|_| StoreError::Corrupt("scripthash utxo body pack exceeds class 7"))?;
-        Ok(ShHeadValue::slab(class, used, off))
     }
 
     fn stamp_utxo_checkpoint(

@@ -1,7 +1,7 @@
 //! One checkpoint worker. Connect and queries only enqueue.
 //!
-//! Class A runs without the scripthash appender. The commit takes that lock
-//! again, rechecks the pin, and stamps or writes nothing.
+//! Class A runs without the scripthash appender. Reserve and the stamp take
+//! that lock. The payload write stays outside it. A miss retires the slot.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -229,26 +229,47 @@ impl Query {
             .header_at_height(Height(pin))?
             .map(|(_, header)| header.hash);
         let (fks, ckpt_fk, rows) = self.reseed_unspent_at(key, pin)?;
+        let still = |this: &Self| -> Result<bool, QueryError> {
+            if this.sh_degraded() || this.disconnect_gen.load(Ordering::Acquire) != gen {
+                return Ok(false);
+            }
+            let after = this
+                .header_at_height(Height(pin))?
+                .map(|(_, header)| header.hash);
+            if before != after {
+                return Ok(false);
+            }
+            this.store
+                .scripthash
+                .utxo_reseed_ready(key, this.utxo_track_max())
+                .map_err(QueryError::from)
+        };
+        let slot = {
+            let _appender = self.sh.appender.lock().unwrap();
+            if !still(self)? {
+                return Ok(());
+            }
+            self.store.scripthash.reserve_utxo_pack(key, &fks)?
+        };
+        if let Some(slot) = &slot {
+            self.store.scripthash.write_reserved_utxo(key, slot, &fks)?;
+        }
         let _appender = self.sh.appender.lock().unwrap();
-        if self.sh_degraded() || self.disconnect_gen.load(Ordering::Acquire) != gen {
+        if !still(self)? {
+            if let Some(slot) = &slot {
+                self.store.scripthash.abandon_reserved_utxo(key, slot)?;
+                self.finish_utxo_slab_retirement()?;
+            }
             return Ok(());
         }
-        let after = self
-            .header_at_height(Height(pin))?
-            .map(|(_, header)| header.hash);
-        if before != after {
-            return Ok(());
-        }
-        if !self
-            .store
-            .scripthash
-            .utxo_reseed_ready(key, self.utxo_track_max())?
-        {
-            return Ok(());
-        }
-        self.store
-            .scripthash
-            .replace_utxo_checkpoint(key, &fks, ckpt_fk, pin, rows)?;
+        self.store.scripthash.publish_reserved_utxo(
+            key,
+            slot.as_ref(),
+            &fks,
+            ckpt_fk,
+            pin,
+            rows,
+        )?;
         self.finish_utxo_slab_retirement()?;
         Ok(())
     }
@@ -347,34 +368,56 @@ impl Query {
             .map(|(_, header)| header.hash);
         let (fks, ckpt_fk, rows) =
             self.compact_candidates(key, stamp.fk, stamp.page, stamp.rows, pin)?;
-        let _appender = self.sh.appender.lock().unwrap();
-        if self.sh_degraded() || self.disconnect_gen.load(Ordering::Acquire) != gen {
-            return Ok(());
-        }
-        let after = self
-            .header_at_height(Height(pin))?
-            .map(|(_, header)| header.hash);
-        if before != after {
-            return Ok(());
-        }
-        let Some(stats) = self.store.scripthash.history_stats(key)? else {
-            return Ok(());
+        let still = |this: &Self| -> Result<bool, QueryError> {
+            if this.sh_degraded() || this.disconnect_gen.load(Ordering::Acquire) != gen {
+                return Ok(false);
+            }
+            let after = this
+                .header_at_height(Height(pin))?
+                .map(|(_, header)| header.hash);
+            if before != after {
+                return Ok(false);
+            }
+            let Some(stats) = this.store.scripthash.history_stats(key)? else {
+                return Ok(false);
+            };
+            let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
+            if !rbitcoin_store::scripthash::utxo_track_keeps_pack(
+                true,
+                live,
+                stats.tx_count,
+                this.utxo_track_max(),
+            ) {
+                return Ok(false);
+            }
+            Ok(pin > this.store.scripthash.utxo_ckpt_height(key)?)
         };
-        let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
-        if !rbitcoin_store::scripthash::utxo_track_keeps_pack(
-            true,
-            live,
-            stats.tx_count,
-            self.utxo_track_max(),
-        ) {
+        let slot = {
+            let _appender = self.sh.appender.lock().unwrap();
+            if !still(self)? {
+                return Ok(());
+            }
+            self.store.scripthash.reserve_utxo_pack(key, &fks)?
+        };
+        if let Some(slot) = &slot {
+            self.store.scripthash.write_reserved_utxo(key, slot, &fks)?;
+        }
+        let _appender = self.sh.appender.lock().unwrap();
+        if !still(self)? {
+            if let Some(slot) = &slot {
+                self.store.scripthash.abandon_reserved_utxo(key, slot)?;
+                self.finish_utxo_slab_retirement()?;
+            }
             return Ok(());
         }
-        if pin <= self.store.scripthash.utxo_ckpt_height(key)? {
-            return Ok(());
-        }
-        self.store
-            .scripthash
-            .replace_utxo_checkpoint(key, &fks, ckpt_fk, pin, rows)?;
+        self.store.scripthash.publish_reserved_utxo(
+            key,
+            slot.as_ref(),
+            &fks,
+            ckpt_fk,
+            pin,
+            rows,
+        )?;
         self.finish_utxo_slab_retirement()?;
         Ok(())
     }

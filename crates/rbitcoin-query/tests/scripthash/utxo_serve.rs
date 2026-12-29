@@ -499,6 +499,95 @@ fn checkpoint_listunspent_includes_a_create_above_the_watermark() {
     assert_eq!(coins.len(), 3);
 }
 
+/// The slot is named by the allocator header, and `scripthash.dirty` is set,
+/// before any pack byte is written. The payload write runs while the caller
+/// holds `sh.appender`, so that write cannot be taking the same lock.
+#[test]
+fn reserve_marks_dirty_before_the_pack_bytes() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-reserve");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x51];
+    let sh = script_hash(&script);
+    connect_heights(&q, 2, |_| (script.clone(), 1));
+    let mut live = [fk_of(&q, 0).0, fk_of(&q, 1).0];
+    live.sort_unstable();
+    install_padded(
+        &q,
+        &sh,
+        &[
+            rbitcoin_primitives::Fk(live[0]),
+            rbitcoin_primitives::Fk(live[1]),
+        ],
+        2,
+    );
+    let _appender = q.sh.appender.lock().unwrap();
+    let slot = q
+        .store
+        .scripthash
+        .reserve_utxo_pack(&sh, &live)
+        .unwrap()
+        .expect("two fks reserve a body slab");
+    assert!(
+        rbitcoin_store::scripthash::sh_dirty_marked(&q.store.scripthash.store_dir),
+        "reserve sets scripthash.dirty"
+    );
+    let (_, home) = q.store.scripthash.locate_head(&sh).unwrap().unwrap();
+    let kh = rbitcoin_store::scripthash::KeyHome::from(home);
+    let body = q.store.scripthash.body_for(&sh, kh);
+    let mut raw = vec![0u8; rbitcoin_store::scripthash_layout::slab_bytes(slot.class) as usize];
+    body.read_at(slot.off, &mut raw).unwrap();
+    let mut packed = vec![0u8; raw.len()];
+    let n = rbitcoin_store::scripthash_slabs::encode_slab_payload_into(&mut packed, &live).unwrap();
+    assert_ne!(
+        &raw[..n],
+        &packed[..n],
+        "reserve has not written the pack bytes"
+    );
+    let (hdr, _) = rbitcoin_store::scripthash::read_alloc_header(body).unwrap();
+    assert!(
+        hdr.bump >= slot.off + raw.len() as u64,
+        "the synced allocator header covers the slot"
+    );
+    assert_eq!(
+        q.store.scripthash.utxo_ckpt_height(&sh).unwrap(),
+        u32::MAX,
+        "reserve does not publish the header"
+    );
+    drop(_appender);
+    let _appender = q.sh.appender.lock().unwrap();
+    q.store
+        .scripthash
+        .write_reserved_utxo(&sh, &slot, &live)
+        .unwrap();
+    drop(_appender);
+    let (_, home) = q.store.scripthash.locate_head(&sh).unwrap().unwrap();
+    let kh = rbitcoin_store::scripthash::KeyHome::from(home);
+    let body = q.store.scripthash.body_for(&sh, kh);
+    assert_eq!(
+        q.store
+            .scripthash
+            .read_slab(body, slot.class, slot.off)
+            .unwrap(),
+        vec![Fk(live[0]), Fk(live[1])],
+        "the payload write filled the reserved slot"
+    );
+    assert!(
+        rbitcoin_store::scripthash::sh_dirty_marked(&q.store.scripthash.store_dir),
+        "the payload write leaves the reserve mark"
+    );
+    q.store
+        .scripthash
+        .publish_reserved_utxo(&sh, Some(&slot), &live, live[1], 1, 2)
+        .unwrap();
+    let packed = q.store.scripthash.read_utxo_checkpoint(&sh).unwrap();
+    assert_eq!(packed.fks, vec![Fk(live[0]), Fk(live[1])]);
+    assert!(
+        !rbitcoin_store::scripthash::sh_dirty_marked(&q.store.scripthash.store_dir),
+        "publish clears scripthash.dirty"
+    );
+}
+
 /// A reader that took its guard before the publish can still decode the
 /// previous slab. That slab joins the freelist only after the guard's epoch
 /// is empty.
