@@ -2018,6 +2018,10 @@ impl ScriptHashTable {
             let g = oa.lock().unwrap();
             write_alloc_header_no_links(ovf, &g)?;
         }
+        let side = self.utxo_side.lock().unwrap();
+        if let Some(side) = side.as_ref() {
+            write_alloc_header_no_links(&side.file, &side.alloc)?;
+        }
         Ok(())
     }
 
@@ -2076,6 +2080,9 @@ impl ScriptHashTable {
         if let Some(ovf) = &self.ovf_body {
             ovf.flush()?;
         }
+        if let Some(side) = self.utxo_side.lock().unwrap().as_ref() {
+            side.file.flush()?;
+        }
         Ok(())
     }
 
@@ -2086,6 +2093,9 @@ impl ScriptHashTable {
         }
         if let Some(ovf) = &self.ovf_body {
             ovf.flush_async()?;
+        }
+        if let Some(side) = self.utxo_side.lock().unwrap().as_ref() {
+            side.file.flush_async()?;
         }
         Ok(())
     }
@@ -2483,12 +2493,15 @@ impl ScriptHashTable {
         if self.history_marked() {
             return Ok(());
         }
-        // The empty side file is durable before the mark. A crash between
-        // them leaves an unused file, not a mark that names a missing file.
-        let utxo = self.store_dir.join(SH_UTXO_FILE);
-        if !utxo.exists() {
-            let f = std::fs::File::create(&utxo).map_err(|e| StoreError::io(&utxo, e))?;
-            f.durable_sync_all().map_err(|e| StoreError::io(&utxo, e))?;
+        // A real SHAL file is durable before the mark. A crash between them
+        // leaves an unused file, not a mark that names a missing file. A
+        // 0-byte placeholder is replaced here; `load_utxo_side` unlinks it.
+        {
+            let mut slot = self.utxo_side.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(self.load_utxo_side(true)?);
+            }
+            slot.as_ref().unwrap().file.flush()?;
             fsync_parent_dir(&self.store_dir).map_err(|e| StoreError::io(&self.store_dir, e))?;
             crate::scripthash_dirty::fsync_sh_dirs(&self.store_dir)?;
         }

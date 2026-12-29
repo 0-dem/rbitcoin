@@ -414,7 +414,7 @@ fn rebuild_drops_the_utxo_side_file_and_the_history_mark() {
         .install_history(&[0x42; 32], &rows, n, &stats)
         .unwrap();
     assert!(store.scripthash.history_marked());
-    assert_eq!(std::fs::metadata(dir.join(SH_UTXO_FILE)).unwrap().len(), 0);
+    assert_synced_utxo_side(&dir);
     assert!(dir.join(SH_HISTORY_MARK).is_file());
     drop(store);
 
@@ -428,6 +428,67 @@ fn rebuild_drops_the_utxo_side_file_and_the_history_mark() {
     assert!(!rebuild.join(SH_UTXO_FILE).exists());
     assert!(!rebuild.join(SH_HISTORY_MARK).exists());
     assert!(!store.scripthash.history_marked());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn assert_synced_utxo_side(dir: &std::path::Path) {
+    use rbitcoin_store::scripthash::SH_UTXO_FILE;
+    use rbitcoin_store::scripthash_layout::SH_PREFIX_PAGE;
+    let len = std::fs::metadata(dir.join(SH_UTXO_FILE)).unwrap().len();
+    assert!(
+        len >= SH_PREFIX_PAGE as u64,
+        "the history mark is preceded by a SHAL scripthash.utxo, len {len}"
+    );
+}
+
+/// The history mark is created only after `scripthash.utxo` has a synced
+/// allocator header. `persist_all_allocs` rewrites that header from the
+/// in-process allocator, and `flush_all_bodies` includes the file.
+#[test]
+fn history_mark_persists_the_utxo_side_allocator() {
+    use rbitcoin_primitives::Fk;
+    use rbitcoin_store::scripthash::SH_UTXO_FILE;
+    use rbitcoin_store::scripthash_pages::ShHistoryStats;
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    use std::io::{Seek, SeekFrom, Write};
+
+    let dir = rbitcoin_store::testutil::fresh_path("sh-utxo-side-persist");
+    let store = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let n = SH_MEGAKEY_MIN_FKS;
+    let rows: Vec<Fk> = (1..=u64::from(n)).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n,
+        funded_txo_count: 1,
+        funded_txo_sum: 1,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    store
+        .scripthash
+        .install_history(&[0x61; 32], &rows, n, &stats)
+        .unwrap();
+    assert_synced_utxo_side(&dir);
+    let band: Vec<u64> = (1..=200).collect();
+    store.scripthash.write_utxo_side_pack(&band).unwrap();
+    let path = dir.join(SH_UTXO_FILE);
+    let before = std::fs::read(&path).unwrap();
+    // Alloc bump sits 16 bytes into the SHAL region, which itself starts
+    // after the 16-byte file header.
+    const BUMP_AT: usize = 32;
+    assert_ne!(&before[BUMP_AT..BUMP_AT + 8], &1u64.to_le_bytes());
+    let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(BUMP_AT as u64)).unwrap();
+    file.write_all(&1u64.to_le_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    store.scripthash.persist_all_allocs().unwrap();
+    store.scripthash.flush_all_bodies().unwrap();
+    let after = std::fs::read(&path).unwrap();
+    assert_eq!(
+        &after[BUMP_AT..BUMP_AT + 8],
+        &before[BUMP_AT..BUMP_AT + 8],
+        "persist rewrites the side-file allocator header"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -460,7 +521,8 @@ fn utxo_storage_band_spills_at_257_and_returns_at_128() {
     let creates = store.scripthash.entry_count();
     let body_at_history = store.scripthash.ovf_file().logical_len();
     let utxo = dir.join(SH_UTXO_FILE);
-    assert_eq!(std::fs::metadata(&utxo).unwrap().len(), 0);
+    assert_synced_utxo_side(&dir);
+    let side_at_history = std::fs::metadata(&utxo).unwrap().len();
 
     let packed = |store: &rbitcoin_store::Store, n_fks: u64| {
         let fks: Vec<u64> = (1..=n_fks).collect();
@@ -489,7 +551,11 @@ fn utxo_storage_band_spills_at_257_and_returns_at_128() {
         }
         other => panic!("256 fks must be a body slab, got {other:?}"),
     }
-    assert_eq!(std::fs::metadata(&utxo).unwrap().len(), 0);
+    assert_eq!(
+        std::fs::metadata(&utxo).unwrap().len(),
+        side_at_history,
+        "a body pack does not extend scripthash.utxo"
+    );
     let body_at_256 = store.scripthash.ovf_file().logical_len();
     assert!(body_at_256 > body_at_history);
     let mut prefix = [0u8; 2];
