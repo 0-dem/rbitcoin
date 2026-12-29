@@ -93,42 +93,28 @@ pub struct MempoolShStats {
     pub spent_txo_sum: i64,
 }
 
-///
 /// A pooled tx is indexed under the scripts of its outputs and of the coins
 /// it spends, so a script with no pooled tx has no pooled spend either: the
-/// stats are zero and the confirmed join is not read. Otherwise the join is
-/// read at `read`'s pinned view, so a `slot` the caller filled at that view
-/// is reused.
+/// stats are zero and no confirmed coin is read. A confirmed coin a pooled
+/// tx spends is one Class A output read, not a listunspent walk. `slot` is
+/// unused; the chain-stats caller may still pass the join it filled.
 pub fn scripthash_mempool_stats_slot(
     read: &JoinedRead<'_>,
     sh: &[u8; 32],
     slot: &mut Option<Arc<ShJoinSlot>>,
 ) -> Result<MempoolShStats, QueryError> {
+    let _ = slot;
     let query = read.query();
     let items = read.pool_script_txs(sh);
     let mut stats = MempoolShStats::default();
     if items.is_empty() {
         return Ok(stats);
     }
-    let confirmed = match read.view() {
-        Some(view) => query.scripthash_listunspent_slot_in(sh, slot, &view)?,
-        None => query.scripthash_listunspent_slot(sh, slot)?,
-    };
-    for u in confirmed {
-        let op = OutPoint {
-            txid: bitcoin::Txid::from_byte_array(u.tx_hash),
-            vout: u.tx_pos,
-        };
-        if read.pool_spender(&op).is_some() {
-            stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
-            stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(u.value);
-        }
-    }
     let visible = query.sh_visible_through_height();
     // Pooled txs of `sh` the view does not cover. A coin one of them pays is
-    // not in the confirmed listunspent above, so its pooled spend counts here.
-    // Each body is dropped once its coins of `sh` and its input outpoints are
-    // taken: the spend pass needs nothing else.
+    // counted here. A pooled input that spends a confirmed coin of `sh` is
+    // one Class A read. Each body is dropped once its coins of `sh` and its
+    // input outpoints are taken.
     let mut coins = HashMap::new();
     let mut inputs = Vec::new();
     for item in items {
@@ -155,10 +141,37 @@ pub fn scripthash_mempool_stats_slot(
         inputs.extend(tx.input.iter().map(|input| input.previous_output));
     }
     for prev in &inputs {
-        if let Some(&value) = coins.get(prev) {
-            stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
-            stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
-        }
+        let value = if let Some(&value) = coins.get(prev) {
+            Some(value)
+        } else {
+            confirmed_prevout_value(query, sh, prev)?
+        };
+        let Some(value) = value else {
+            continue;
+        };
+        stats.spent_txo_count = stats.spent_txo_count.saturating_add(1);
+        stats.spent_txo_sum = stats.spent_txo_sum.saturating_add(value);
     }
     Ok(stats)
+}
+
+/// Value of a confirmed prevout that pays `sh`. `None` when the outpoint is
+/// not on the best chain or pays something else. One Class A output read.
+fn confirmed_prevout_value(
+    query: &rbitcoin_query::Query,
+    sh: &[u8; 32],
+    op: &OutPoint,
+) -> Result<Option<i64>, QueryError> {
+    let Some((_fk, _height, outs)) =
+        query.connected_tx_outputs_at(&op.txid.to_byte_array(), &[op.vout])?
+    else {
+        return Ok(None);
+    };
+    let Some((_, out)) = outs.into_iter().find(|(vout, _)| *vout == op.vout) else {
+        return Ok(None);
+    };
+    if script_hash(&out.script) != *sh || rbitcoin_consensus::policy::is_unspendable(&out.script) {
+        return Ok(None);
+    }
+    Ok(Some(i64::try_from(out.value).unwrap_or(i64::MAX)))
 }

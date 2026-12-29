@@ -1874,3 +1874,25 @@ async fn checkpoint_proofs_over_tcp() {
     drop(v16);
     handle.shutdown().await;
 }
+
+/// `mempool_stats` reads pooled prevouts from Class A. A confirmed set past
+/// `--max-sh-creates` does not refuse it.
+#[test]
+fn mempool_stats_ignores_the_confirmed_create_cap() {
+    let (dir, q) = tmp_store();
+    q.set_spend_index(true);
+    q.set_max_sh_creates(2);
+    let script = vec![0x51];
+    connect_script_block(&q, 0, Fk::NULL, [0u8; 32], vec![pay_outputs(1, 3, &script)]);
+    let sh = rbitcoin_store::script_hash(&script);
+    assert!(
+        q.scripthash_listunspent(&sh).is_err(),
+        "three creates are over the cap"
+    );
+    let q = Arc::new(q);
+    let hub = open_relay_hub(&dir, &q);
+    let stats = mempool_stats(&q, &hub, &sh);
+    assert_eq!(stats.tx_count, 0);
+    assert_eq!(stats.spent_txo_count, 0);
+    assert_eq!(stats.funded_txo_count, 0);
+}
