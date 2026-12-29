@@ -839,6 +839,7 @@ This row covers stats + `/utxo` + `/txs` + `/txs/mempool` + `/txs/chain[/:last_s
 `?after_txid=` on `/txs` and `/txs/summary` skips through that tx (mempool then chain).
 Without `limit`, `/txs` answers at most 50 rows in all, its mempool rows first and confirmed rows after them up to that total, as mempool/electrs `e55bd2a` answers its `max_txs` default (`--rest-default-max-mempool-txs` 50, `src/config.rs:253-257`, `src/rest.rs:1011-1020`): 50 mempool rows leave no confirmed row, and a confirmed cursor or `order=asc` gives 50 confirmed rows. Blockstream/electrs `a5e1bd6` answers up to 50 mempool rows plus 25 confirmed rows (`src/rest.rs:1428-1436`). `/txs/chain` stays 25 rows.
 Unknown or unparseable → **422** `after_txid not found`.
+On `/txs/chain`, whose cursor is in the path, a non-empty `after_txid` is **400** `after_txid is not a parameter of /txs/chain; use /txs/chain/:last_seen_txid`.
 A mempool-only cursor past the first 50 mempool rows returns the confirmed page.
 `?limit=N` and `?order=asc|desc` (an extension; not in Esplora) on `/txs`, `/txs/chain[/:last_seen_txid]` and `/txs/summary[/:last_seen_txid]` of `/address/:address` and `/scripthash/:hash` set the confirmed page's length and direction.
 `limit` is 1 to **1000** on `/txs` and `/txs/chain` and 1 to **5000** on `/txs/summary`; without it a page is 25 rows on `/txs/chain`, 50 in all on `/txs`, mempool rows included, and 5000 on `/txs/summary`.
