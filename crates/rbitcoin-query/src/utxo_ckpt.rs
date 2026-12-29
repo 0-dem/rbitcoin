@@ -151,6 +151,12 @@ impl Query {
         if self.utxo_ckpt.pause.load(Ordering::Acquire) {
             return Ok(false);
         }
+        // Rebuild drains readers before it takes `exec` and the appender.
+        // This guard is taken before the appender, and dropped before the
+        // reclaim below, so a slab this job just retired can be freed.
+        let Some(_reader) = self.sh_read_enter() else {
+            return Ok(false);
+        };
         let Some((key, op)) = self.utxo_ckpt.pop() else {
             return Ok(false);
         };
@@ -159,10 +165,13 @@ impl Query {
             UtxoCkptOp::Compact => self.compact_utxo_key(&key),
             UtxoCkptOp::Repack => self.repack_utxo_key(&key),
         };
+        drop(_reader);
+        let finished = self.finish_utxo_slab_retirement();
         if let Err(e) = &result {
             rbitcoin_log::warn!("scripthash utxo checkpoint: {e}");
         }
         result?;
+        finished?;
         Ok(true)
     }
 
@@ -258,22 +267,24 @@ impl Query {
         if let Some(slot) = &slot {
             self.store.scripthash.write_reserved_utxo(key, slot, &fks)?;
         }
-        let _appender = self.sh.appender.lock().unwrap();
-        if !still(self)? {
-            if let Some(slot) = &slot {
-                self.store.scripthash.abandon_reserved_utxo(key, slot)?;
-                self.finish_utxo_slab_retirement()?;
+        {
+            let _appender = self.sh.appender.lock().unwrap();
+            if !still(self)? {
+                if let Some(slot) = &slot {
+                    self.store.scripthash.abandon_reserved_utxo(key, slot)?;
+                }
+            } else {
+                let _seq = self.enter_sh_publish();
+                self.store.scripthash.publish_reserved_utxo(
+                    key,
+                    slot.as_ref(),
+                    &fks,
+                    ckpt_fk,
+                    pin,
+                    rows,
+                )?;
             }
-            return Ok(());
         }
-        self.store.scripthash.publish_reserved_utxo(
-            key,
-            slot.as_ref(),
-            &fks,
-            ckpt_fk,
-            pin,
-            rows,
-        )?;
         self.finish_utxo_slab_retirement()?;
         Ok(())
     }
@@ -327,6 +338,7 @@ impl Query {
         else {
             return self.reseed_unspent_at(key, pin);
         };
+        let tail = tail.fks;
         let pack = self.store.scripthash.read_utxo_checkpoint(key)?;
         let mut kept = Vec::new();
         for fk in pack.fks {
@@ -359,6 +371,14 @@ impl Query {
     }
 
     fn compact_utxo_key(&self, key: &[u8; 32]) -> Result<(), QueryError> {
+        let gen = self.disconnect_gen.load(Ordering::Acquire);
+        let tip = self.tip_height();
+        let tip_hash = match tip {
+            Some(height) => self
+                .header_at_height(height)?
+                .map(|(_, header)| header.hash),
+            None => None,
+        };
         let Some(pin) = self.compact_cutoff(key)? else {
             return Ok(());
         };
@@ -366,10 +386,12 @@ impl Query {
         if stamp.height == u32::MAX || pin <= stamp.height {
             return Ok(());
         }
-        let gen = self.disconnect_gen.load(Ordering::Acquire);
-        let before = self
-            .header_at_height(Height(pin))?
-            .map(|(_, header)| header.hash);
+        let before = if tip.is_some_and(|height| height.0 == pin) {
+            tip_hash
+        } else {
+            self.header_at_height(Height(pin))?
+                .map(|(_, header)| header.hash)
+        };
         let (fks, ckpt_fk, rows) =
             self.compact_candidates(key, stamp.fk, stamp.page, stamp.rows, pin)?;
         let still = |this: &Self| -> Result<bool, QueryError> {
@@ -406,22 +428,24 @@ impl Query {
         if let Some(slot) = &slot {
             self.store.scripthash.write_reserved_utxo(key, slot, &fks)?;
         }
-        let _appender = self.sh.appender.lock().unwrap();
-        if !still(self)? {
-            if let Some(slot) = &slot {
-                self.store.scripthash.abandon_reserved_utxo(key, slot)?;
-                self.finish_utxo_slab_retirement()?;
+        {
+            let _appender = self.sh.appender.lock().unwrap();
+            if !still(self)? {
+                if let Some(slot) = &slot {
+                    self.store.scripthash.abandon_reserved_utxo(key, slot)?;
+                }
+            } else {
+                let _seq = self.enter_sh_publish();
+                self.store.scripthash.publish_reserved_utxo(
+                    key,
+                    slot.as_ref(),
+                    &fks,
+                    ckpt_fk,
+                    pin,
+                    rows,
+                )?;
             }
-            return Ok(());
         }
-        self.store.scripthash.publish_reserved_utxo(
-            key,
-            slot.as_ref(),
-            &fks,
-            ckpt_fk,
-            pin,
-            rows,
-        )?;
         self.finish_utxo_slab_retirement()?;
         Ok(())
     }
@@ -444,6 +468,7 @@ impl Query {
         if now.fk != stamp.fk || now.height == u32::MAX || now.page == page {
             return Ok(());
         }
+        let _seq = self.enter_sh_publish();
         self.store.scripthash.set_utxo_ckpt_page(key, page)?;
         Ok(())
     }

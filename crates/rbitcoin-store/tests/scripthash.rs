@@ -5433,6 +5433,65 @@ fn history_full_unlink_on_the_disconnect_path_waits_for_the_tip_shrink() {
     assert!(t.create_fks(&sh).unwrap().is_empty());
 }
 
+/// A full unlink of a packed history key retires the pack and the pages.
+/// It does not overwrite the page the header just stopped naming.
+#[test]
+fn history_drop_all_retires_the_pack_and_the_pages() {
+    use rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    let dir = tmp();
+    let t = ScriptHashTable::create_tiny(&dir).unwrap();
+    let sh = script_hash(&[0x46]);
+    let n = u64::from(SH_MEGAKEY_MIN_FKS);
+    let rows: Vec<Fk> = (1..=n).map(Fk).collect();
+    let stats = ShHistoryStats {
+        tx_count: n as u32,
+        funded_txo_count: n as u32,
+        funded_txo_sum: n as i64,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.install_history(&sh, &rows, n as u32, &stats, None)
+        .unwrap();
+    let packed: Vec<u64> = (1..=n).collect();
+    t.replace_utxo_checkpoint(&sh, &packed, n, 1, n as u32)
+        .unwrap();
+    let pack = t.read_utxo_checkpoint(&sh).unwrap();
+    assert!(pack.side_file, "257 fks spill");
+    let ShHeadValue::Extent { last_page } = t.head_value(&sh).unwrap().unwrap() else {
+        panic!("history stays an extent");
+    };
+    let home = t.key_home(&sh).unwrap();
+    let body = t.body_for(&sh, home);
+    let funded = ShStatDelta {
+        funded_txo_count: -i64::from(stats.funded_txo_count),
+        funded_txo_sum: -stats.funded_txo_sum,
+        spent_txo_count: 0,
+        spent_txo_sum: 0,
+    };
+    t.unlink_creates_batch_delta(&[(sh, rows, funded, None)])
+        .unwrap();
+    t.commit_deferred_empty_heads().unwrap();
+    assert!(t.create_fks(&sh).unwrap().is_empty());
+    let mut page = [0u8; SH_PAGE_SIZE];
+    body.read_at(last_page, &mut page).unwrap();
+    assert_eq!(
+        page[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER,
+        "the unlinked history page stays readable until its epoch is empty"
+    );
+    assert!(
+        t.tag_retired_utxo(1) > 0,
+        "the pack and the pages are on the retirement list"
+    );
+    t.reclaim_retired_utxo(|_| true).unwrap();
+    let side = TableFile::open(
+        dir.join(rbitcoin_store::scripthash::SH_UTXO_FILE),
+        TableKind::ScriptHash,
+    )
+    .unwrap();
+    let (alloc, _) = rbitcoin_store::scripthash::read_alloc_header(&side).unwrap();
+    assert_eq!(alloc.live_count, 0, "reclaim drops the side-file pack");
+}
+
 #[test]
 fn history_append_rejects_a_bad_delta_before_allocating() {
     let n = SH_PAGE_HISTORY_STREAM_MAX as u64;

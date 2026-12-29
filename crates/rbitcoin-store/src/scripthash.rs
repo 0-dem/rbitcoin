@@ -1051,11 +1051,89 @@ fn ckpt_page_on_new_chain(fks: &[Fk], ckpt_fk: u64, last: u64) -> Result<u64, St
 /// Last-page checkpoint words. `height == u32::MAX` is `NONE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UtxoCkptStamp {
+    pub pack8: u64,
     pub height: u32,
     pub fk: u64,
     pub page: u64,
     pub rows: u32,
     pub len: u32,
+}
+
+/// History fks strictly above `ckpt_fk`. `stale_page` means the stored page
+/// word did not hold that fk, so the walk started at the first page.
+#[derive(Clone, Debug)]
+pub struct UtxoTailRead {
+    pub fks: Vec<Fk>,
+    pub stale_page: bool,
+}
+
+/// Wraps the one head-word write inside `install_history`.
+type AroundHead<'a> = dyn FnMut(&mut dyn FnMut() -> Result<(), StoreError>) -> Result<(), StoreError>
+    + 'a;
+
+/// Rows with `fk > ckpt_fk` from `start` through `last_page`.
+///
+/// `None` when `require_contains` and the first page's fk range does not
+/// hold `ckpt_fk`, or when `start` is not a history page. A later page
+/// error is `Corrupt` once the walk has started.
+fn collect_tail_from(
+    body: &TableFile,
+    start: u64,
+    last_page: u64,
+    ckpt_fk: u64,
+    require_contains: bool,
+) -> Result<Option<Vec<Fk>>, StoreError> {
+    let mut out = Vec::new();
+    let mut off = start;
+    let mut saw = false;
+    for _ in 0..SH_PAGE_CHAIN_MAX {
+        if off == 0 {
+            break;
+        }
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        if let Err(e) = read_sh_page_bytes(body, off, &mut buf) {
+            if saw {
+                return Err(e);
+            }
+            return Ok(None);
+        }
+        let Ok(page) = sh_page_as_array(&buf) else {
+            if saw {
+                return Err(StoreError::Corrupt("scripthash utxo tail page"));
+            }
+            return Ok(None);
+        };
+        let mut fks = Vec::new();
+        if let Err(e) = sh_page_entries_into(page, &mut fks) {
+            if saw {
+                return Err(e);
+            }
+            return Ok(None);
+        }
+        if !saw {
+            let contains = match (fks.first(), fks.last()) {
+                (Some(first), Some(last)) => first.0 <= ckpt_fk && ckpt_fk <= last.0,
+                _ => false,
+            };
+            if require_contains && !contains {
+                return Ok(None);
+            }
+            saw = true;
+        }
+        out.extend(fks.into_iter().filter(|fk| fk.0 > ckpt_fk));
+        if off == last_page {
+            break;
+        }
+        let next = sh_page_next(page)?;
+        if next == 0 || next == off {
+            break;
+        }
+        off = next;
+    }
+    if !saw {
+        return Ok(None);
+    }
+    Ok(Some(out))
 }
 
 pub struct StoredUtxoPack {
@@ -3288,6 +3366,19 @@ impl ScriptHashTable {
         batch: &IngestBatch<'_>,
         flush_each: bool,
     ) -> Result<u64, StoreError> {
+        self.commit_staged_batch_around(scope, batch, flush_each, &mut |publish| publish())
+    }
+
+    /// Like [`Self::commit_staged_batch`]. `around_head` wraps only the head
+    /// upsert, after the new page bytes are durable and before the old slabs
+    /// are freed. The caller uses that to bracket `publish_seq`.
+    fn commit_staged_batch_around(
+        &self,
+        scope: &ShScope<'_>,
+        batch: &IngestBatch<'_>,
+        flush_each: bool,
+        around_head: &mut AroundHead<'_>,
+    ) -> Result<u64, StoreError> {
         // `started` is set only after the mark is up. A failure before that
         // wrote nothing, so the old allocator can return. After it, heads
         // and the new header may already be durable: copying the snapshot
@@ -3295,7 +3386,7 @@ impl ScriptHashTable {
         let mut started = false;
         let (result, gen) = self.dirty.mark_and_run(scope, &self.store_dir, |mark| {
             started = true;
-            self.land_staged_batch(mark, batch, flush_each)?;
+            self.land_staged_batch(mark, batch, flush_each, around_head)?;
             self.maybe_seal_ingest()
         });
         match result {
@@ -3314,6 +3405,7 @@ impl ScriptHashTable {
         mark: &ShMarked<'_>,
         batch: &IngestBatch<'_>,
         flush_each: bool,
+        around_head: &mut AroundHead<'_>,
     ) -> Result<(), StoreError> {
         for stage in batch.stages.values() {
             publish_bump(stage.body, &stage.alloc.lock().unwrap())?;
@@ -3340,9 +3432,16 @@ impl ScriptHashTable {
                 writes.sync()
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let ingest =
-            self.apply_head_upserts(mark, &headers, &popped, &batch.head_final, flush_each)?;
-        let heads = self.sync_upserted_heads(&ingest, &batch.head_final)?;
+        let mut landed_heads = None;
+        around_head(&mut || {
+            let ingest =
+                self.apply_head_upserts(mark, &headers, &popped, &batch.head_final, flush_each)?;
+            landed_heads = Some(self.sync_upserted_heads(&ingest, &batch.head_final)?);
+            Ok(())
+        })?;
+        let Some(heads) = landed_heads else {
+            return Err(StoreError::Corrupt("scripthash head publish skipped"));
+        };
         self.free_replaced_slabs(&heads, &batch.stages)
     }
 
@@ -4265,6 +4364,21 @@ impl ScriptHashTable {
         stats: &ShHistoryStats,
         ckpt: Option<&UtxoInstallCkpt>,
     ) -> Result<(), StoreError> {
+        self.install_history_around(key, fks, creates, stats, ckpt, &mut |publish| publish())
+    }
+
+    /// [`Self::install_history`]. `around_head` runs only while the new head
+    /// word becomes visible.
+    #[doc(hidden)]
+    pub fn install_history_around(
+        &self,
+        key: &[u8; 32],
+        fks: &[Fk],
+        creates: u32,
+        stats: &ShHistoryStats,
+        ckpt: Option<&UtxoInstallCkpt>,
+        around_head: &mut AroundHead<'_>,
+    ) -> Result<(), StoreError> {
         check_history_rows(fks, stats, creates)?;
         // The floor is who gets a history list. A key that already has one
         // stays one when a reorg leaves fewer rows than the floor. The next
@@ -4349,7 +4463,7 @@ impl ScriptHashTable {
         stage.popped |= alloc.free_head != free_before;
         drop(alloc);
         batch.head_final.push((*key, ShHeadValue::extent(last), kh));
-        let gen = self.commit_staged_batch(&scope, &batch, false)?;
+        let gen = self.commit_staged_batch_around(&scope, &batch, false, around_head)?;
         self.history_live.store(true, Ordering::Release);
         drop(scope);
         self.clear_published(gen)?;
@@ -4749,6 +4863,7 @@ impl ScriptHashTable {
         let word = |off: usize| u64::from_le_bytes(page[off..off + 8].try_into().unwrap());
         let word32 = |off: usize| u32::from_le_bytes(page[off..off + 4].try_into().unwrap());
         Ok(UtxoCkptStamp {
+            pack8: word(SH_PAGE_OFF_UTXO_PACK8),
             height: word32(SH_PAGE_OFF_UTXO_CKPT_HEIGHT),
             fk: word(SH_PAGE_OFF_UTXO_CKPT_FK),
             page: word(SH_PAGE_OFF_UTXO_CKPT_PAGE),
@@ -4757,71 +4872,53 @@ impl ScriptHashTable {
         })
     }
 
-    /// History fks strictly above `ckpt_fk`, from the page that contains it.
+    /// History fks strictly above `ckpt_fk`.
     ///
-    /// `page_off == 0` means that page is the last page. `None` when the named
-    /// page's fk range does not contain `ckpt_fk`.
+    /// `page_off == 0` means the last page. A non-`NONE` checkpoint whose
+    /// `ckpt_fk` is 0, or whose stored page does not contain `ckpt_fk`, walks
+    /// from the first page and sets `stale_page`. `None` when no page contains
+    /// a non-zero `ckpt_fk`.
     #[doc(hidden)]
     pub fn utxo_tail_fks(
         &self,
         key: &[u8; 32],
         ckpt_fk: u64,
         page_off: u64,
-    ) -> Result<Option<Vec<Fk>>, StoreError> {
+    ) -> Result<Option<UtxoTailRead>, StoreError> {
         let (last_page, home, _) = self.utxo_checkpoint_home(key)?;
-        let start = if page_off == 0 { last_page } else { page_off };
         let body = self.body_for(key, KeyHome::from(home));
-        let mut out = Vec::new();
-        let mut off = start;
-        let mut saw = false;
-        for _ in 0..SH_PAGE_CHAIN_MAX {
-            if off == 0 {
-                break;
-            }
-            let mut buf = [0u8; SH_PAGE_SIZE];
-            if let Err(e) = read_sh_page_bytes(body, off, &mut buf) {
-                if !saw && page_off != 0 {
-                    return Ok(None);
-                }
-                return Err(e);
-            }
-            let Ok(page) = sh_page_as_array(&buf) else {
-                if !saw && page_off != 0 {
-                    return Ok(None);
-                }
-                return Err(StoreError::Corrupt("scripthash utxo tail page"));
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        read_sh_page_bytes(body, last_page, &mut buf)?;
+        let last = sh_page_as_array(&buf)?;
+        let first = sh_page_first_off(last).unwrap_or(0);
+        let chain_start = if first == 0 { last_page } else { first };
+        if ckpt_fk == 0 {
+            let fks =
+                collect_tail_from(body, chain_start, last_page, 0, false)?.unwrap_or_default();
+            let expected = if chain_start == last_page {
+                0
+            } else {
+                chain_start
             };
-            let mut fks = Vec::new();
-            if let Err(e) = sh_page_entries_into(page, &mut fks) {
-                if !saw && page_off != 0 {
-                    return Ok(None);
-                }
-                return Err(e);
-            }
-            if !saw {
-                let contains = match (fks.first(), fks.last()) {
-                    (Some(first), Some(last)) => first.0 <= ckpt_fk && ckpt_fk <= last.0,
-                    _ => false,
-                };
-                if !contains {
-                    return Ok(None);
-                }
-                saw = true;
-            }
-            out.extend(fks.into_iter().filter(|fk| fk.0 > ckpt_fk));
-            if off == last_page {
-                break;
-            }
-            let next = sh_page_next(page)?;
-            if next == 0 {
-                break;
-            }
-            off = next;
+            return Ok(Some(UtxoTailRead {
+                fks,
+                stale_page: page_off != expected,
+            }));
         }
-        if !saw {
-            return Ok(None);
+        let named = if page_off == 0 { last_page } else { page_off };
+        if let Some(fks) = collect_tail_from(body, named, last_page, ckpt_fk, true)? {
+            return Ok(Some(UtxoTailRead {
+                fks,
+                stale_page: false,
+            }));
         }
-        Ok(Some(out))
+        if let Some(fks) = collect_tail_from(body, chain_start, last_page, ckpt_fk, true)? {
+            return Ok(Some(UtxoTailRead {
+                fks,
+                stale_page: true,
+            }));
+        }
+        Ok(None)
     }
 
     /// `NONE` and inside the enter band. The caller queues a re-seed.
@@ -5231,61 +5328,66 @@ impl ScriptHashTable {
                 .try_into()
                 .unwrap(),
         );
+        let fks = self.read_utxo_pack_word(key, pack_word, ckpt_len)?;
+        let head = unpack8(pack_word)?;
+        let (off, class, side_file) = match head {
+            ShHeadValue::Empty | ShHeadValue::Inline { .. } => (0, None, false),
+            ShHeadValue::Slab { class, off, .. } => (off, Some(class), class >= SH_PAGE_SLAB_CLASS),
+            ShHeadValue::Extent { .. } => {
+                return Err(StoreError::Corrupt("scripthash utxo pack is an extent"));
+            }
+        };
+        Ok(StoredUtxoPack {
+            pack8: pack_word,
+            off,
+            ckpt_len,
+            class,
+            side_file,
+            fks,
+        })
+    }
+
+    /// Decode the pack named by `pack_word` and `ckpt_len`. Does not read the
+    /// history header. The caller copied those words under `publish_seq`.
+    #[doc(hidden)]
+    pub fn read_utxo_pack_word(
+        &self,
+        key: &[u8; 32],
+        pack_word: u64,
+        ckpt_len: u32,
+    ) -> Result<Vec<Fk>, StoreError> {
         let head = unpack8(pack_word)?;
         match head {
             ShHeadValue::Empty => {
                 if ckpt_len != 0 {
                     return Err(StoreError::Corrupt("scripthash utxo decoded count"));
                 }
-                Ok(StoredUtxoPack {
-                    pack8: pack_word,
-                    off: 0,
-                    ckpt_len,
-                    class: None,
-                    side_file: false,
-                    fks: Vec::new(),
-                })
+                Ok(Vec::new())
             }
             ShHeadValue::Inline { entries, used } => {
                 if ckpt_len != u32::from(used) {
                     return Err(StoreError::Corrupt("scripthash utxo decoded count"));
                 }
-                Ok(StoredUtxoPack {
-                    pack8: pack_word,
-                    off: 0,
-                    ckpt_len,
-                    class: None,
-                    side_file: false,
-                    fks: entries[..used as usize].to_vec(),
-                })
+                Ok(entries[..used as usize].to_vec())
             }
             ShHeadValue::Slab { class, used, off } if class >= SH_PAGE_SLAB_CLASS => {
                 if used != SH_UTXO_SIDE_USED {
                     return Err(StoreError::Corrupt("scripthash utxo side used"));
                 }
-                let fks = self.read_utxo_side_pack(class, off, ckpt_len)?;
-                Ok(StoredUtxoPack {
-                    pack8: pack_word,
-                    off,
-                    ckpt_len,
-                    class: Some(class),
-                    side_file: true,
-                    fks,
-                })
+                self.read_utxo_side_pack(class, off, ckpt_len)
             }
             ShHeadValue::Slab { class, off, .. } => {
+                let Some((_, home)) = self.locate_head(key)? else {
+                    return Err(StoreError::Corrupt(
+                        "scripthash utxo checkpoint on a missing key",
+                    ));
+                };
+                let body = self.body_for(key, KeyHome::from(home));
                 let fks = self.read_slab(body, class, off)?;
                 if fks.len() != ckpt_len as usize {
                     return Err(StoreError::Corrupt("scripthash utxo decoded count"));
                 }
-                Ok(StoredUtxoPack {
-                    pack8: pack_word,
-                    off,
-                    ckpt_len,
-                    class: Some(class),
-                    side_file: false,
-                    fks,
-                })
+                Ok(fks)
             }
             ShHeadValue::Extent { .. } => {
                 Err(StoreError::Corrupt("scripthash utxo pack is an extent"))
@@ -5387,6 +5489,9 @@ impl ScriptHashTable {
         let last = sh_page_as_array(&buf)?;
         let first = sh_page_first_off(last).unwrap_or(0);
         let mut off = if first == 0 { last_page } else { first };
+        if ckpt_fk == 0 {
+            return Ok(Some(if off == last_page { 0 } else { off }));
+        }
         for _ in 0..SH_PAGE_CHAIN_MAX {
             if off == 0 {
                 break;

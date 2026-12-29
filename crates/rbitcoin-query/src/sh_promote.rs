@@ -601,18 +601,28 @@ impl Query {
         } else {
             None
         };
-        if let Err(e) =
-            self.store
-                .scripthash
-                .install_history(&key, &fks, creates, &stats, ckpt.as_ref())
-        {
+        if let Err(e) = self.store.scripthash.install_history_around(
+            &key,
+            &fks,
+            creates,
+            &stats,
+            ckpt.as_ref(),
+            &mut |publish| {
+                let _seq = self.enter_sh_publish();
+                publish()
+            },
+        ) {
             self.abandon_promoted(&key, slot.as_ref())?;
+            drop(_appender);
+            self.finish_utxo_slab_retirement()?;
             return Err(e);
         }
         if !*published {
             self.store.publish_sh_history_schema()?;
             *published = true;
         }
+        drop(_appender);
+        self.finish_utxo_slab_retirement()?;
         Ok(PromoStep::Next)
     }
 

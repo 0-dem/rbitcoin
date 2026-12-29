@@ -656,3 +656,104 @@ fn replaced_slab_stays_until_its_epoch_is_empty() {
     );
     assert_ne!(live_pack.off, old.off);
 }
+
+/// A packed key whose `tx_count` exceeds `--max-sh-creates` is still served
+/// when the create count does not. A stale page word and a checkpoint fk of 0
+/// both read the pack plus the tail. A watermark that replays rows already on
+/// the list does not apply the create cap to that shortcut.
+#[test]
+fn packed_key_serves_on_the_create_count_when_the_page_is_stale() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-stale-cap");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x51];
+    let other = vec![0x52];
+    let sh = script_hash(&script);
+    connect_heights(&q, 8, |h| {
+        if h <= 1 {
+            (script.clone(), 1)
+        } else {
+            (other.clone(), 1)
+        }
+    });
+    let live = [fk_of(&q, 0), fk_of(&q, 1)];
+    install_padded(&q, &sh, &live, 2);
+    let mut pack = [live[0].0, live[1].0];
+    pack.sort_unstable();
+    q.store
+        .scripthash
+        .replace_utxo_checkpoint(&sh, &pack, pack[1], 1, 2)
+        .unwrap();
+    q.set_max_sh_creates(10);
+    q.store.scripthash.set_utxo_ckpt_page(&sh, 1).unwrap();
+    let coins = q.scripthash_listunspent(&sh).unwrap();
+    assert_eq!(coins.len(), 2, "a stale page still serves the pack");
+    assert!(
+        q.utxo_ckpt_queued(&sh, rbitcoin_query::utxo_ckpt::UtxoCkptOp::Repack),
+        "the stale page queues repack"
+    );
+
+    q.store
+        .scripthash
+        .replace_utxo_checkpoint(&sh, &pack, 0, 1, 2)
+        .unwrap();
+    let coins = q.scripthash_listunspent(&sh).unwrap();
+    assert_eq!(
+        coins.len(),
+        2,
+        "ckpt_fk 0 still serves the pack and the tail"
+    );
+
+    q.store
+        .scripthash
+        .replace_utxo_checkpoint(&sh, &pack, pack[1], 1, 2)
+        .unwrap();
+    q.set_sh_indexed_through_height(Some(0));
+    let coins = q.scripthash_listunspent_in(&sh, &view_at(&q, 7)).unwrap();
+    assert_eq!(
+        coins.len(),
+        2,
+        "a replaying watermark does not refuse the covered shortcut"
+    );
+}
+
+/// A clean stop tags and reclaims a pack the header stopped naming.
+#[test]
+fn shutdown_reclaims_a_retired_pack_when_no_reader_remains() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-shutdown");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x51];
+    let sh = script_hash(&script);
+    connect_heights(&q, 2, |_| (script.clone(), 1));
+    let mut live = [fk_of(&q, 0).0, fk_of(&q, 1).0];
+    live.sort_unstable();
+    install_padded(
+        &q,
+        &sh,
+        &[
+            rbitcoin_primitives::Fk(live[0]),
+            rbitcoin_primitives::Fk(live[1]),
+        ],
+        2,
+    );
+    q.store
+        .scripthash
+        .replace_utxo_checkpoint(&sh, &live, live[1], 1, 2)
+        .unwrap();
+    let old = q.store.scripthash.read_utxo_checkpoint(&sh).unwrap();
+    let class = old.class.expect("two fks are a body slab");
+    let second = [live[0], live[1].saturating_add(1)];
+    q.store
+        .scripthash
+        .replace_utxo_checkpoint(&sh, &second, live[1], 1, 2)
+        .unwrap();
+    q.flush_for_shutdown().unwrap();
+    let (_, home) = q.store.scripthash.locate_head(&sh).unwrap().unwrap();
+    let kh = rbitcoin_store::scripthash::KeyHome::from(home);
+    let alloc = q.store.scripthash.alloc_for(&sh, kh).lock().unwrap();
+    assert_eq!(
+        alloc.free_head[class as usize], old.off,
+        "shutdown drains the retirement list"
+    );
+}

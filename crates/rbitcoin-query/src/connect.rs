@@ -26,7 +26,7 @@ pub fn index_sh_ram_head(head: &mut HashMap<[u8; 32], Vec<Fk>>, job: &ShPendingJ
     }
 }
 
-struct ShPublishGuard<'a>(&'a std::sync::atomic::AtomicU64);
+pub(crate) struct ShPublishGuard<'a>(&'a std::sync::atomic::AtomicU64);
 
 impl<'a> ShPublishGuard<'a> {
     fn enter(seq: &'a std::sync::atomic::AtomicU64) -> Self {
@@ -40,6 +40,13 @@ impl Drop for ShPublishGuard<'_> {
     fn drop(&mut self) {
         std::sync::atomic::fence(Ordering::Release);
         self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Query {
+    /// Odd `publish_seq` for one header write. Drop turns it even again.
+    pub(crate) fn enter_sh_publish(&self) -> ShPublishGuard<'_> {
+        ShPublishGuard::enter(&self.sh.publish_seq)
     }
 }
 
@@ -1502,22 +1509,28 @@ impl Query {
     /// returned for the write-behind loop to requeue and halt on.
     #[doc(hidden)]
     pub fn apply_sh_job_inner(&self, job: &ShPendingJob) -> Result<bool, QueryError> {
-        let _appender = self.sh.appender.lock().unwrap();
-        if !self.enqueues_sh_writebehind() {
-            return Ok(false);
+        let appended = {
+            let _appender = self.sh.appender.lock().unwrap();
+            if !self.enqueues_sh_writebehind() {
+                return Ok(false);
+            }
+            if self
+                .sh_indexed_through_height()
+                .is_some_and(|t| job.height.0 <= t)
+            {
+                return Ok(false);
+            }
+            if self.store.confirmed.get(job.height)? != Some(job.header_fk) {
+                return Ok(false);
+            }
+            self.append_sh_job(job)
+        };
+        // Reclaim takes the side-file mutex. It stays outside the appender
+        // and outside the odd sequence this job already holds.
+        if appended.is_ok() {
+            self.finish_utxo_slab_retirement()?;
         }
-        if self
-            .sh_indexed_through_height()
-            .is_some_and(|t| job.height.0 <= t)
-        {
-            return Ok(false);
-        }
-        if self.store.confirmed.get(job.height)? != Some(job.header_fk) {
-            return Ok(false);
-        }
-
-        let r = self.append_sh_job(job);
-        self.settle_sh_apply(job.height, r)
+        self.settle_sh_apply(job.height, appended)
     }
 
     /// The scripthash half of a write-behind job: append the creates, move the
@@ -1829,7 +1842,6 @@ impl Query {
         self.store
             .scripthash
             .sync_utxo_track(sh, self.utxo_track_max())?;
-        self.finish_utxo_slab_retirement()?;
         self.note_utxo_reseed(sh)?;
         self.note_utxo_compact(sh)?;
         Ok(())
@@ -2521,6 +2533,8 @@ impl Query {
         if !self.sh_degraded() {
             if let Err(e) = self.store.scripthash.commit_deferred_empty_heads() {
                 self.mark_sh_degraded(&format!("disconnect h={} empty heads: {e}", height.0));
+            } else if let Err(e) = self.finish_utxo_slab_retirement() {
+                self.mark_sh_degraded(&format!("disconnect h={} retire pages: {e}", height.0));
             }
         }
         if sh_active && !self.sh_degraded() {

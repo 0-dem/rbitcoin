@@ -833,6 +833,9 @@ impl ScriptHashTable {
             }
         };
         let mut pages = job.pages_left.take().unwrap_or_default();
+        if self.unlinked_pages_are_history(body, &pages)? {
+            return self.retire_unlinked_history(job, body, pages);
+        }
         let alloc_mu = self.alloc_for(&job.scripthash, super::KeyHome::from(job.home));
         let mut alloc = alloc_mu.lock().unwrap();
         let mut links = body.batch();
@@ -851,6 +854,49 @@ impl ScriptHashTable {
             job.live_applied = true;
         }
         write_alloc_header(&links.sync()?, &alloc)
+    }
+
+    fn unlinked_pages_are_history(
+        &self,
+        body: &TableFile,
+        pages: &[(u8, u64)],
+    ) -> Result<bool, StoreError> {
+        let Some((_, off)) = pages.iter().find(|(class, _)| *class == SH_PAGE_SLAB_CLASS) else {
+            return Ok(false);
+        };
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        super::read_sh_page_bytes(body, *off, &mut buf)?;
+        Ok(buf[SH_PAGE_OFF_VER] == SH_PAGE_HISTORY_VER)
+    }
+
+    /// The head is already empty. Keep the history pages and the pack until
+    /// the reader epoch that saw them is empty, instead of tearing byte 0.
+    fn retire_unlinked_history(
+        &self,
+        job: &mut PendingEmpty,
+        body: &TableFile,
+        pages: Vec<(u8, u64)>,
+    ) -> Result<(), StoreError> {
+        let pack = self.checkpoint_slab_at(body, &job.old)?;
+        let alloc_mu = self.alloc_for(&job.scripthash, super::KeyHome::from(job.home));
+        let mut alloc = alloc_mu.lock().unwrap();
+        if !job.live_applied {
+            alloc.live_count = alloc.live_count.saturating_sub(job.removed);
+            job.live_applied = true;
+        }
+        let links = body.batch();
+        if let Err(e) = write_alloc_header(&links.sync()?, &alloc) {
+            job.pages_left = Some(pages);
+            return Err(e);
+        }
+        drop(alloc);
+        let body_id = std::ptr::from_ref(body) as usize;
+        if let Some(pack) = pack {
+            self.retired_utxo.lock().unwrap().push(pack);
+        }
+        self.enqueue_retired(body_id, false, &pages);
+        job.pages_left = Some(Vec::new());
+        Ok(())
     }
 
     /// Page offsets, read before any freelist write. A later free error

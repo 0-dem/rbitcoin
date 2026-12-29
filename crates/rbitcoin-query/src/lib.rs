@@ -3811,9 +3811,11 @@ impl Query {
             rbitcoin_log::warn!("store: shutdown flush — the tip is not sealable: {e}");
         }
         let pins = self.persist_dirty_seqsigwit_pins();
+        let retired = self.finish_utxo_slab_retirement();
         let flushed = self.store.flush_for_shutdown(sealable.is_ok());
         sealable?;
         pins?;
+        retired?;
         flushed?;
         match self.trim_side_indexes_prealloc(false) {
             Ok(0) => {}
