@@ -668,8 +668,12 @@ fn assert_block_headers_hex_and_list() {
     assert!(cur.get("hex").is_none(), "{cur}");
 }
 
+/// `cp_height` proofs: `branch` and `root` over block hashes `0..=cp_height`,
+/// display hex, deepest pairing first. `headers` proves its last returned
+/// header and answers plainly when it returns none.
 fn assert_block_header_cp_height() {
     use rbitcoin_consensus::Milestone;
+    use rbitcoin_primitives::{merkle_branch, merkle_root_from_txids, parse_display_hash32};
     use rbitcoin_query::accept_and_connect_block;
 
     let (_dir, q) = tmp_store();
@@ -682,14 +686,28 @@ fn assert_block_header_cp_height() {
         genesis.block_hash(),
         genesis.header.time,
         1,
-        3,
+        12,
         0,
     );
+    let hashes: Vec<[u8; 32]> = (0..=12)
+        .map(|h| {
+            let hdr = q.wire_header_at_height(Height(h)).unwrap();
+            bitcoin::hashes::Hash::to_byte_array(hdr.block_hash())
+        })
+        .collect();
+    let proof_of = |cp: usize, height: usize| {
+        let leaves = &hashes[..=cp];
+        json!({
+            "branch": merkle_branch(leaves, height).iter().map(hash_hex_rev).collect::<Vec<_>>(),
+            "root": hash_hex_rev(&merkle_root_from_txids(leaves)),
+        })
+    };
     let cfg = local_cfg(&params);
     let mut conn = ElectrumConn::new();
     let mut call = |method: &str, args: Value| {
         dispatch_with_join(method, &args, &q, &cfg, &params, None, &mut conn)
     };
+
     let header = call("blockchain.block.header", json!([2])).unwrap();
     assert_eq!(header.as_str().map(str::len), Some(160), "{header}");
     assert_eq!(call("blockchain.block.header", json!([2, 0])), Ok(header));
@@ -697,15 +715,75 @@ fn assert_block_header_cp_height() {
     assert_eq!(headers["count"], 3, "{headers}");
     assert_eq!(
         call("blockchain.block.headers", json!([1, 3, 0])),
-        Ok(headers)
+        Ok(headers.clone())
     );
-    for (method, args) in [
-        ("blockchain.block.header", json!([2, 5])),
-        ("blockchain.block.headers", json!([1, 3, 5])),
+
+    let at5 = call("blockchain.block.header", json!([5, 8])).unwrap();
+    assert_eq!(
+        at5["header"],
+        call("blockchain.block.header", json!([5])).unwrap()
+    );
+    let mut want = proof_of(8, 5);
+    want["header"] = at5["header"].clone();
+    assert_eq!(at5, want);
+    assert_eq!(at5["branch"].as_array().map(Vec::len), Some(4), "{at5}");
+    assert_eq!(
+        parse_display_hash32(at5["branch"][0].as_str().unwrap()).unwrap(),
+        hashes[4],
+        "deepest pairing first, display order"
+    );
+    let at_cp = call("blockchain.block.header", json!([12, 12])).unwrap();
+    assert_eq!(at_cp["root"], proof_of(12, 12)["root"]);
+    assert_eq!(at_cp["branch"], proof_of(12, 12)["branch"]);
+
+    let mut proved = headers;
+    let p = proof_of(8, 3);
+    proved["branch"] = p["branch"].clone();
+    proved["root"] = p["root"].clone();
+    assert_eq!(
+        call("blockchain.block.headers", json!([1, 3, 8])),
+        Ok(proved)
+    );
+    let clamped = call("blockchain.block.headers", json!([10, 5, 12])).unwrap();
+    assert_eq!(clamped["count"], 3, "{clamped}");
+    assert_eq!(
+        clamped["branch"],
+        proof_of(12, 12)["branch"],
+        "last returned"
+    );
+    for (args, plain) in [
+        (json!([1, 0, 8]), json!([1, 0])),
+        (json!([20, 3, 8]), json!([20, 3])),
     ] {
-        let err = call(method, args).unwrap_err();
-        assert!(err.contains("cp_height"), "{method}: {err}");
+        assert_eq!(
+            call("blockchain.block.headers", args.clone()),
+            call("blockchain.block.headers", plain),
+            "{args}: no header returned, no proof"
+        );
     }
+
+    for (method, args) in [
+        ("blockchain.block.header", json!([9, 8])),
+        ("blockchain.block.header", json!([5, 13])),
+        ("blockchain.block.headers", json!([1, 3, 2])),
+        ("blockchain.block.headers", json!([10, 5, 11])),
+    ] {
+        let err = call(method, args.clone()).unwrap_err();
+        assert!(
+            err.contains("cp_height") && err.contains("chain height 12"),
+            "{method} {args}: {err}"
+        );
+    }
+
+    let mut v16 = ElectrumConn::new();
+    let mut call16 = |method: &str, args: Value| {
+        dispatch_with_join(method, &args, &q, &cfg, &params, None, &mut v16)
+    };
+    call16("server.version", json!(["c", "1.6"])).unwrap();
+    let list = call16("blockchain.block.headers", json!([1, 3, 8])).unwrap();
+    assert_eq!(list["headers"].as_array().map(Vec::len), Some(3), "{list}");
+    assert_eq!(list["root"], proof_of(8, 3)["root"]);
+    assert_eq!(list["branch"], proof_of(8, 3)["branch"]);
 }
 
 /// One line, one byte at a time. A `BufReader` can pull the next server line
@@ -4248,8 +4326,6 @@ async fn param_type_edges_and_subscribe_cap() {
         ("blockchain.block.header", json!([]), "expected number"),
         ("blockchain.block.header", json!([true]), "expected number"),
         ("blockchain.block.headers", json!([]), "expected number"),
-        ("blockchain.block.header", json!([0, 5]), "cp_height"),
-        ("blockchain.block.headers", json!([0, 1, 5]), "cp_height"),
         (
             "blockchain.block.header",
             json!([0, true]),
