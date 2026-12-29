@@ -829,6 +829,30 @@ fn operator_conf_and_argv() {
         replaced.listen.p2p_extra,
         ["127.0.0.1:18449".parse().unwrap()]
     );
+
+    // `rpc=0` turns off every RPC listener of its file, above it or below. A
+    // flag still overrides the file.
+    let rpc = |body: &str, extra: &[&str]| {
+        let rpc = ready_conf(replace_dir.path(), "rpc.conf", body, extra).rpc;
+        (rpc.socket, rpc.listen.map(|addr| addr.port()))
+    };
+    for body in [
+        "rpc=0\nrpc_listen=127.0.0.1:18331\n",
+        "rpc_listen=127.0.0.1:18331\nrpc=0\n",
+        "rpc_listen=\nrpc=0\n",
+        "rpc=0\nrpc_socket=/run/rbitcoin/rpc.sock\n",
+    ] {
+        assert_eq!(rpc(body, &[]), (false, None), "{body}");
+        assert_eq!(rpc(body, &["--rpc"]), (true, None), "{body}");
+        assert_eq!(
+            rpc(body, &["--rpc-listen=127.0.0.1:18332"]),
+            (true, Some(18332)),
+            "{body}"
+        );
+    }
+    let listening = "rpc=0\nrpc=1\nrpc_listen=127.0.0.1:18331\n";
+    assert_eq!(rpc(listening, &[]), (true, Some(18331)));
+    assert_eq!(rpc(listening, &["--rpc=0"]), (false, None));
 }
 
 /// Numeric, overlay, meta-flag, and `store_read_budget` CLI/conf bounds and
