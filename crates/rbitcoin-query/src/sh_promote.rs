@@ -363,6 +363,7 @@ impl Query {
                     .scripthash
                     .install_history(key, &fks, creates, &stats)?;
                 if !published {
+                    self.store.publish_sh_history_schema()?;
                     published = true;
                 }
             }
@@ -421,6 +422,7 @@ impl Query {
         };
         if self.witnessed_history_remains(keys, packed)? {
             self.store.scripthash.note_history_live();
+            self.store.publish_sh_history_schema()?;
         }
         Ok(())
     }

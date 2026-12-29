@@ -345,8 +345,8 @@ fn sample_stats() -> ShHistoryStats {
 #[test]
 fn sh_page_ver3_history_roundtrip_keeps_ver2() {
     assert_eq!(SH_PAGE_HISTORY_VER, 3);
-    assert_eq!(SH_PAGE_HISTORY_HEADER_LEN, 52);
-    assert_eq!(SH_PAGE_HISTORY_STREAM_MAX, SH_PAGE_SIZE - 52);
+    assert_eq!(SH_PAGE_HISTORY_HEADER_LEN, 88);
+    assert_eq!(SH_PAGE_HISTORY_STREAM_MAX, SH_PAGE_SIZE - 88);
 
     let ents: Vec<_> = (1u64..=3).map(Fk).collect();
     let stats = sample_stats();
@@ -354,6 +354,7 @@ fn sh_page_ver3_history_roundtrip_keeps_ver2() {
     sh_page_pack_history_last_fks(&mut page, &raw(&ents), 4096, 2, 0, &stats).unwrap();
     assert_eq!(page[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
     assert_eq!(sh_page_stream_off(&page), SH_PAGE_HISTORY_HEADER_LEN);
+    assert!(sh_page_checkpoint_is_none(&page));
     assert_eq!(sh_page_extent(&page).unwrap(), Some((4096, 2)));
     assert_eq!(sh_page_entries(&page).unwrap(), ents);
     assert_eq!(sh_page_history_stats(&page), Some(stats));
@@ -369,6 +370,7 @@ fn sh_page_ver3_history_roundtrip_keeps_ver2() {
     sh_page_pack_history_last_fks(&mut tailed, &raw(&ents), 4096, 2, 12288, &stats).unwrap();
     assert_eq!(sh_page_next(&tailed).unwrap(), 12288);
     assert_eq!(sh_page_history_stats(&tailed), Some(stats));
+    assert!(sh_page_checkpoint_is_none(&tailed));
 
     let mut plain = [0u8; SH_PAGE_SIZE];
     sh_page_pack_extent_last_fks(&mut plain, &raw(&ents), 4096, 1, 0).unwrap();
@@ -376,6 +378,32 @@ fn sh_page_ver3_history_roundtrip_keeps_ver2() {
     sh_page_set_extent_creates(&mut plain, 9);
     assert_eq!(plain[SH_PAGE_OFF_VER], SH_PAGE_EXTENT_VER);
     assert_eq!(sh_page_extent_creates(&plain), 9);
+}
+
+#[test]
+fn sh_page_carry_checkpoint_names_the_old_last_page() {
+    let stats = sample_stats();
+    let ents: Vec<_> = (1u64..=2).map(Fk).collect();
+    let mut from = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut from, &raw(&ents), 4096, 1, 0, &stats).unwrap();
+    let mut none_dest = [0u8; SH_PAGE_SIZE];
+    sh_page_carry_checkpoint(&mut none_dest, &from, 4096);
+    assert!(sh_page_checkpoint_is_none(&none_dest));
+
+    from[SH_PAGE_OFF_UTXO_CKPT_HEIGHT..SH_PAGE_OFF_UTXO_CKPT_HEIGHT + 4]
+        .copy_from_slice(&7u32.to_le_bytes());
+    from[SH_PAGE_OFF_UTXO_CKPT_FK..SH_PAGE_OFF_UTXO_CKPT_FK + 8]
+        .copy_from_slice(&99u64.to_le_bytes());
+    let mut spilled = [0u8; SH_PAGE_SIZE];
+    sh_page_pack_history_last_fks(&mut spilled, &raw(&ents), 8192, 2, 0, &stats).unwrap();
+    sh_page_carry_checkpoint(&mut spilled, &from, 4096);
+    assert_eq!(
+        u64::from_le_bytes(spilled[80..88].try_into().unwrap()),
+        4096
+    );
+    assert_eq!(u64::from_le_bytes(spilled[60..68].try_into().unwrap()), 99);
+    assert_eq!(u32::from_le_bytes(spilled[68..72].try_into().unwrap()), 7);
+    assert_eq!(sh_page_entries(&spilled).unwrap(), ents);
 }
 
 #[test]
@@ -390,6 +418,7 @@ fn sh_page_ver3_relocates_ver2_stream_and_refuses_a_tight_page() {
     assert_eq!(extent[SH_PAGE_OFF_VER], SH_PAGE_HISTORY_VER);
     assert_eq!(sh_page_entries(&extent).unwrap(), ents);
     assert_eq!(sh_page_history_stats(&extent), Some(stats));
+    assert!(sh_page_checkpoint_is_none(&extent));
     assert_eq!(sh_page_extent(&extent).unwrap(), Some((8192, 4)));
     assert_ne!(extent, before);
 

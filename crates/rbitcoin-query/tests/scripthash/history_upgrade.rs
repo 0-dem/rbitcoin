@@ -242,9 +242,9 @@ fn assert_promoted(q: &rbitcoin_query::Query, built: &Built, extra: &[Fk]) {
     assert_eq!(chain.tx_count, stats.tx_count);
     assert_eq!(chain.funded_txo_sum, stats.funded_txo_sum);
     assert_eq!(chain.spent_txo_sum, stats.spent_txo_sum);
-    assert_eq!(meta_ver(q), 31, "a 52-byte history header does not publish schema 32");
+    assert_eq!(meta_ver(q), 32, "the first ver=3 page advances the schema");
     rbitcoin_store::store::write_meta(q.store.path()).expect("rewrite meta");
-    assert_eq!(meta_ver(q), 31, "meta stays 31 while the history header is 52 bytes");
+    assert_eq!(meta_ver(q), 32, "a schema rewrite keeps the history meta");
     for sh in [&built.sh_b, &built.sh_d, &built.sh_f, &built.sh_skip] {
         assert!(
             q.store.scripthash.history_stats(sh).unwrap().is_none(),
@@ -402,7 +402,7 @@ fn history_upgrade_publishes_when_no_candidate_is_installed() {
 
     q.index_sh_spends()
         .expect("promotion publishes the existing page");
-    assert_eq!(meta_ver(&q), 31, "a 52-byte history header does not publish schema 32");
+    assert_eq!(meta_ver(&q), 32);
     assert!(
         q.store.scripthash.history_stats(&sh_c).unwrap().is_none(),
         "256 history rows stay create-only"
@@ -623,8 +623,8 @@ fn history_publish_keeps_a_packed_spend_only_tail() {
         .expect("resume publishes the packed page");
     assert_eq!(
         meta_ver(&q),
-        31,
-        "a 52-byte header does not publish schema 32 for a packed tail"
+        32,
+        "a packed spend-only tail still publishes schema 32"
     );
 }
 
@@ -714,8 +714,8 @@ fn history_publish_runs_when_a_candidate_has_no_watermark() {
         .expect("no watermark still publishes the existing page");
     assert_eq!(
         meta_ver(&q),
-        31,
-        "a 52-byte header does not publish schema 32 before the scan"
+        32,
+        "an existing history page is published before the scan is skipped"
     );
     assert!(
         q.store

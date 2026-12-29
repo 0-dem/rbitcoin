@@ -24,13 +24,14 @@ use crate::scripthash_layout::{
 use crate::scripthash_mphf::MphfHead;
 use crate::scripthash_overflow::wipe_legacy_fullsize_overflow;
 use crate::scripthash_pages::{
-    sh_history_apply, sh_page_apply_delta, sh_page_as_array, sh_page_chunk_ranges,
-    sh_page_chunk_ranges_history, sh_page_decode_slice_into, sh_page_entries_into, sh_page_extent,
-    sh_page_extent_creates, sh_page_first_off, sh_page_history_stats, sh_page_is_last,
-    sh_page_last_fk, sh_page_next, sh_page_pack_extent_last_fks, sh_page_pack_fks,
-    sh_page_pack_history_last_fks, sh_page_set_extent_creates, sh_page_set_next,
-    sh_page_try_append, ShHistoryStats, ShStatDelta, SH_FLAG_BIT, SH_HISTORY_APPEND_NEEDS_DELTA,
-    SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_SIZE, SH_PAGE_STREAM_MAX,
+    sh_history_apply, sh_page_apply_delta, sh_page_as_array, sh_page_carry_checkpoint,
+    sh_page_chunk_ranges, sh_page_chunk_ranges_history, sh_page_decode_slice_into,
+    sh_page_entries_into, sh_page_extent, sh_page_extent_creates, sh_page_first_off,
+    sh_page_history_stats, sh_page_is_last, sh_page_last_fk, sh_page_next,
+    sh_page_pack_extent_last_fks, sh_page_pack_fks, sh_page_pack_history_last_fks,
+    sh_page_set_extent_creates, sh_page_set_next, sh_page_try_append, ShHistoryStats, ShStatDelta,
+    SH_FLAG_BIT, SH_HISTORY_APPEND_NEEDS_DELTA, SH_HISTORY_REPACK_NEEDS_DELTA, SH_PAGE_SIZE,
+    SH_PAGE_STREAM_MAX,
 };
 use crate::scripthash_slabs::{
     decode_slab_payload_into, encode_slab_payload_into, slab_class_for_n_fks_with_slack,
@@ -3897,6 +3898,7 @@ impl ScriptHashTable {
         // A full page is unchanged when try_append returns false, so these
         // are the stats the new last page must carry.
         let carried = sh_page_history_stats(&cur.page);
+        let previous = cur.page;
         let new_off = self.alloc_page(body, alloc, &mut staged.gaps)?;
         sh_page_set_next(&mut cur.page, new_off)?;
         staged.write(last, &cur.page);
@@ -3924,6 +3926,7 @@ impl ScriptHashTable {
                 .checked_add(1)
                 .ok_or(StoreError::Corrupt("scripthash history stat overflow"))?;
             sh_page_pack_history_last_fks(&mut cur.page, &[fk.0], cur.base, cur.n, 0, &stats)?;
+            sh_page_carry_checkpoint(&mut cur.page, &previous, last);
         } else {
             sh_page_pack_extent_last_fks(&mut cur.page, &[fk.0], cur.base, cur.n, 0)?;
         }

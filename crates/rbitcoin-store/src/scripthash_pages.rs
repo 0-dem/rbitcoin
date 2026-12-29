@@ -17,9 +17,10 @@
 //! `ver=2` is the extent last page. Bytes 8..24 are `extent_base`, `extent_n`,
 //! and the create count (`0` = unknown). Its stream starts at 24 (max 4072).
 //! `ver=3` is that same prefix plus chain stats at 24..52 (`tx_count`, funded
-//! and spent output counts and sums). Its stream starts at 52 (max 4044) and
-//! is one fk per transaction, create or spend, with no per-entry tag. Bit 63
-//! stays clear on every fk. A `ver=2` page is create-only.
+//! and spent output counts and sums) and an empty UTXO checkpoint at 52..88.
+//! Its stream starts at 88 (max 4008) and is one fk per transaction, create
+//! or spend, with no per-entry tag. Bit 63 stays clear on every fk. A `ver=2`
+//! page is create-only.
 //!
 //! [`SH_PAGE_FK_CAP`] = 511 is the raw-u64 historical fill. Delta pages hold
 //! more when gaps are small (page full when the next uleb does not fit).
@@ -84,8 +85,6 @@ pub const SH_HISTORY_UNLINK_DELTA_MISMATCH: &str =
 /// `dropped_creates` is larger than the suffix the plan removed.
 pub const SH_HISTORY_UNLINK_CREATES: &str =
     "scripthash history unlink create count exceeds the removed rows";
-/// `ver=3` header: the 24 B extent prefix plus 28 B of chain stats.
-pub const SH_PAGE_HISTORY_HEADER_LEN: usize = 52;
 /// `tx_count` (u32 LE). One per history row, not per output.
 pub const SH_PAGE_OFF_TX_COUNT: usize = 24;
 /// Funded output count (u32 LE).
@@ -96,6 +95,20 @@ pub const SH_PAGE_OFF_FUNDED_TXO_SUM: usize = 32;
 pub const SH_PAGE_OFF_SPENT_TXO_COUNT: usize = 40;
 /// Spent output sum in sats (i64 LE).
 pub const SH_PAGE_OFF_SPENT_TXO_SUM: usize = 44;
+/// UTXO pack word (u64 LE). `0` is no pack.
+pub const SH_PAGE_OFF_UTXO_PACK8: usize = 52;
+/// Highest create fk covered by the pack (u64 LE).
+pub const SH_PAGE_OFF_UTXO_CKPT_FK: usize = 60;
+/// Checkpoint height. `u32::MAX` means no checkpoint.
+pub const SH_PAGE_OFF_UTXO_CKPT_HEIGHT: usize = 68;
+/// Rows in the pack (u32 LE).
+pub const SH_PAGE_OFF_UTXO_CKPT_ROWS: usize = 72;
+/// Decoded fk count of the pack (u32 LE).
+pub const SH_PAGE_OFF_UTXO_CKPT_LEN: usize = 76;
+/// Page offset that holds `ckpt_fk`. `0` on an empty checkpoint means none.
+pub const SH_PAGE_OFF_UTXO_CKPT_PAGE: usize = 80;
+/// `ver=3` header: the 24 B extent prefix, 28 B of chain stats, 36 B checkpoint.
+pub const SH_PAGE_HISTORY_HEADER_LEN: usize = 88;
 /// Max stream bytes on a `ver=3` page.
 pub const SH_PAGE_HISTORY_STREAM_MAX: usize = SH_PAGE_SIZE - SH_PAGE_HISTORY_HEADER_LEN;
 
@@ -164,11 +177,11 @@ const _: () = assert!(SH_PAGE_EXTENT_HEADER_LEN == 24);
 #[doc(hidden)]
 const _: () = assert!(SH_PAGE_EXTENT_STREAM_MAX == 4072);
 #[doc(hidden)]
-const _: () = assert!(SH_PAGE_HISTORY_HEADER_LEN == 52);
+const _: () = assert!(SH_PAGE_HISTORY_HEADER_LEN == 88);
 #[doc(hidden)]
-const _: () = assert!(SH_PAGE_OFF_SPENT_TXO_SUM + 8 == SH_PAGE_HISTORY_HEADER_LEN);
+const _: () = assert!(SH_PAGE_OFF_UTXO_CKPT_PAGE + 8 == SH_PAGE_HISTORY_HEADER_LEN);
 #[doc(hidden)]
-const _: () = assert!(SH_PAGE_HISTORY_STREAM_MAX == 4044);
+const _: () = assert!(SH_PAGE_HISTORY_STREAM_MAX == 4008);
 
 /// Require a full 4 KiB page buffer (rejects unaligned / short slices).
 #[inline]
@@ -424,7 +437,7 @@ pub fn sh_page_history_stats(page: &[u8; SH_PAGE_SIZE]) -> Option<ShHistoryStats
     })
 }
 
-/// Stamp `ver=3` and `stats`. A `ver=2` stream is moved from byte 24 to byte 52.
+/// Stamp `ver=3` and `stats`. A `ver=2` stream is moved from byte 24 to byte 88.
 ///
 /// A stream that does not fit in the shorter history cap leaves the page
 /// unchanged. A page that is already `ver=3` keeps its stream and replaces
@@ -455,7 +468,46 @@ pub fn sh_page_set_history(
     page[SH_PAGE_EXTENT_HEADER_LEN..SH_PAGE_HISTORY_HEADER_LEN].fill(0);
     page[SH_PAGE_OFF_VER] = SH_PAGE_HISTORY_VER;
     sh_page_write_history_stats(page, stats);
+    sh_page_write_checkpoint_none(page);
     Ok(())
+}
+
+/// Empty checkpoint: no pack, height `u32::MAX`, page word 0.
+pub fn sh_page_write_checkpoint_none(page: &mut [u8; SH_PAGE_SIZE]) {
+    page[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_HISTORY_HEADER_LEN].fill(0);
+    page[SH_PAGE_OFF_UTXO_CKPT_HEIGHT..SH_PAGE_OFF_UTXO_CKPT_HEIGHT + 4]
+        .copy_from_slice(&u32::MAX.to_le_bytes());
+}
+
+/// True when the checkpoint fields are the empty sentinel.
+pub fn sh_page_checkpoint_is_none(page: &[u8; SH_PAGE_SIZE]) -> bool {
+    le_u64!(page, 52) == 0
+        && le_u64!(page, 60) == 0
+        && le_u32!(page, 68) == u32::MAX
+        && le_u32!(page, 72) == 0
+        && le_u32!(page, 76) == 0
+        && le_u64!(page, 80) == 0
+}
+
+/// Copy a checkpoint onto a new last page.
+///
+/// A checkpoint that is not empty and still has page word 0 lived on
+/// `old_last`. The new page must not keep 0.
+pub fn sh_page_carry_checkpoint(
+    page: &mut [u8; SH_PAGE_SIZE],
+    from: &[u8; SH_PAGE_SIZE],
+    old_last: u64,
+) {
+    if sh_page_checkpoint_is_none(from) {
+        sh_page_write_checkpoint_none(page);
+        return;
+    }
+    page[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_HISTORY_HEADER_LEN]
+        .copy_from_slice(&from[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_HISTORY_HEADER_LEN]);
+    if le_u64!(page, 80) == 0 {
+        page[SH_PAGE_OFF_UTXO_CKPT_PAGE..SH_PAGE_OFF_UTXO_CKPT_PAGE + 8]
+            .copy_from_slice(&old_last.to_le_bytes());
+    }
 }
 
 /// Add funded and spent counts and sums. `delta.tx_count` is ignored.

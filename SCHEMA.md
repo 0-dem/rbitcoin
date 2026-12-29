@@ -875,8 +875,11 @@ compact still merges **heads only** — all ovf keys share
   `extent_n:u32` + create count u32 (`0` = unknown; stream starts at 24, max
   4072 B). `ver=3` is that same 24 B prefix plus 28 B of chain stats at byte 24:
   `tx_count:u32`, `funded_txo_count:u32`, `funded_txo_sum:i64`,
-  `spent_txo_count:u32`, `spent_txo_sum:i64`. Its stream starts at 52 (max
-  4044 B) and is one fk per transaction, create or spend, with no per-entry
+  `spent_txo_count:u32`, `spent_txo_sum:i64`, then an empty UTXO checkpoint
+  at 52..88 (`utxo_pack8:u64`, `utxo_ckpt_fk:u64`, `utxo_ckpt_height:u32`
+  with `u32::MAX` meaning none, `utxo_ckpt_rows:u32`, `utxo_ckpt_len:u32`,
+  `utxo_ckpt_page:u64`). Its stream starts at 88 (max
+  4008 B) and is one fk per transaction, create or spend, with no per-entry
   tag. Bit 63 stays clear. A `ver=3` page is history; `ver=2` stays create-only.
   Connect and bulk pack still emit `ver=2`. An out-of-order create that would
   repack a `ver=3` tail refuses
@@ -894,7 +897,7 @@ compact still merges **heads only** — all ovf keys share
   the store schema: the change that first writes a `ver=3` page bumps it in
   that same change, so an older binary refuses the directory instead of reading
   the history stream at the `ver=1` offset. Last-page chunks
-  use the ver=2 cap; a history chain uses the 4044 B cap. `ver=1` intermediates still fill 4088 B. Mode 11 pack8 stores **last**
+  use the ver=2 cap; a history chain uses the 4008 B cap. `ver=1` intermediates still fill 4088 B. Mode 11 pack8 stores **last**
   page off; that page holds `(extent_base, extent_n)`. Query span-reads `extent_n`
   pages then linked-walks a 4 KiB tail. Span pread is capped at 64 MiB; a larger
   or past-EOF `extent_n` falls back to the linked walk so disconnect/unlink can
