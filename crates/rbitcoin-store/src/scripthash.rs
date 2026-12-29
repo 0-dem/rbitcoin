@@ -2779,7 +2779,10 @@ impl ScriptHashTable {
             if slot.is_none() {
                 *slot = Some(self.load_utxo_side(true)?);
             }
-            slot.as_ref().unwrap().file.flush()?;
+            let Some(side) = slot.as_ref() else {
+                return Err(StoreError::Corrupt("scripthash utxo side file missing"));
+            };
+            side.file.flush()?;
             fsync_parent_dir(&self.store_dir).map_err(|e| StoreError::io(&self.store_dir, e))?;
             crate::scripthash_dirty::fsync_sh_dirs(&self.store_dir)?;
         }
@@ -4888,7 +4891,9 @@ impl ScriptHashTable {
         if slot.is_none() {
             *slot = Some(self.load_utxo_side(create)?);
         }
-        let side = slot.as_mut().unwrap();
+        let Some(side) = slot.as_mut() else {
+            return Err(StoreError::Corrupt("scripthash utxo side file missing"));
+        };
         f(&side.file, &mut side.alloc)
     }
 
