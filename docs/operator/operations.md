@@ -566,6 +566,18 @@ with an empty mount point, refuses to start and changes no file in
 `--datadir` has the same identity as the original, so give the copy its own
 copy of the cold directory: the record cannot tell the two apart.
 
+An existing cold directory without `cold.owner` is adopted on its first start
+when `txstat.body` matches the hot `txid.body` count, when an unpruned
+`seqsigwit.loc` matches `txid.body` after an interrupted append, or for a
+pre-schema-25 pruned store with no `txstat.body`. An unclean stop of
+`v0.10.x` (schema 31, where `txstat.body` exists) can leave the two counts
+different: 0.11 refuses if `txstat.body` is ahead of `txid.body`, or if it is
+behind and `seqsigwit.loc` does not match `txid.body` (including when
+`--prune-seqsigwit` keeps `seqsigwit.loc` empty). First check that
+`--datadir-cold` is the directory this datadir was created with: `v0.10.x`
+can truncate a wrong one. Then start the previous release, stop it cleanly,
+and start 0.11.
+
 `--prune-seqsigwit` is not this split. It writes `{store}/seqsigwit.prune` (the
 pruneheight) and keeps the configured keep window
 (`--prune-seqsigwit-keep-heights`, default 288) plus pinned heights at
