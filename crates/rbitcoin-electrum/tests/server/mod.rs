@@ -512,6 +512,25 @@ async fn tcp_unsub_fees_package_and_shutdown() {
     .await
     .expect_err("26 members are over the package count");
     assert!(err.contains("package too large"), "{err}");
+    // The count is checked before any member is decoded: 26 members that
+    // are not hex get the count refusal, not a hex error.
+    let not_hex: Vec<_> = (0..26).map(|_| json!("zz")).collect();
+    for (method, want) in [
+        ("broadcast_package", "package too large count=26"),
+        (
+            "testmempoolaccept",
+            "testmempoolaccept takes 1 to 25 transactions",
+        ),
+    ] {
+        let err = electrum_tcp_call(
+            &mut stream,
+            &format!("blockchain.transaction.{method}"),
+            json!([not_hex.clone()]),
+        )
+        .await
+        .expect_err("26 members are over the package count");
+        assert_eq!(err, want, "{method}");
+    }
     let err = electrum_tcp_call(
         &mut stream,
         "blockchain.transaction.testmempoolaccept",

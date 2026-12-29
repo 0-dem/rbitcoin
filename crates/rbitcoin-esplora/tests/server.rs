@@ -1657,6 +1657,68 @@ async fn assert_block_meters_and_proofs(
     assert_merkleblock_and_headers(addr, q, &h1, &coinbase_txids[0]).await;
 }
 
+/// `/block-height/:h` and `/block/:hash/header` read the store off the async
+/// worker, through `spawn_join`: with the one Esplora store permit held, each
+/// waits for it, and answers once it is free.
+#[cfg(debug_assertions)]
+async fn header_reads_wait_for_the_store_budget(q: Arc<Query>, h1: &[u8; 32]) {
+    use axum::extract::{Extension, Path};
+    use rbitcoin_query::{ApiReadBudget, ApiSurface};
+    use std::sync::atomic::AtomicUsize;
+
+    let view = q.pin_chain_view().unwrap().expect("a tip");
+    let st = test_app_state(Arc::clone(&q));
+    let budget = ApiReadBudget::new(1, &[ApiSurface::Esplora]);
+    let hex = block_hash_hex(h1);
+    let want_header = encode_header_hex(&q.wire_header_at_height(Height(1)).unwrap()).unwrap();
+    for route in ["block-height", "header"] {
+        let held = budget
+            .try_acquire(ApiSurface::Esplora)
+            .expect("the one permit");
+        let waiters = Arc::new(AtomicUsize::new(0));
+        let reply: std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> =
+            match route {
+                "block-height" => Box::pin(block_height(
+                    State(st.clone()),
+                    Some(Extension(view)),
+                    Path(1),
+                )),
+                _ => Box::pin(block_header(State(st.clone()), Path(hex.clone()))),
+            };
+        let task = tokio::spawn(rbitcoin_net::with_store_budget_waiters(
+            Arc::clone(&waiters),
+            rbitcoin_net::with_store_budget(Arc::clone(&budget), ApiSurface::Esplora, reply),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while waiters.load(Ordering::SeqCst) == 0 {
+            assert!(
+                !task.is_finished(),
+                "{route} answered with the store permit held"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "{route} did not wait for the store permit"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(held);
+        let resp = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("answers once the permit is free")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{route}");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let want = if route == "header" {
+            &want_header
+        } else {
+            &hex
+        };
+        assert_eq!(std::str::from_utf8(&body).unwrap(), want, "{route}");
+    }
+}
+
 /// No-hub Esplora routes: empty mempool/fee-estimates (regtest 200 + TTL,
 /// mainnet 503 without Cache-Control), 404 mempool.space paths, POST /tx 503,
 /// reconstruct meters, merkleblock proof, headers, status, and `/txs/{start}` bounds.
@@ -1683,6 +1745,8 @@ async fn no_hub_block_and_mempool_routes() {
 
     assert_no_hub_mempool_and_fees(addr, Arc::clone(&q)).await;
     assert_block_meters_and_proofs(addr, &q, &hashes, &coinbase_txids).await;
+    #[cfg(debug_assertions)]
+    header_reads_wait_for_the_store_budget(Arc::clone(&q), &hashes[1]).await;
 
     let h0 = block_hash_hex(&hashes[0]);
     let (st, body) = http_get(addr, &format!("/block/{h0}/txs/0")).await;
