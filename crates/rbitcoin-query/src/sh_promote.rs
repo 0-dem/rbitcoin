@@ -366,16 +366,6 @@ impl Query {
                     published = true;
                 }
             }
-            // The early publish can have been skipped: the page was wiped,
-            // then this pass installed nobody. Do not walk the packed index
-            // again when meta already moved.
-            if already
-                && !published
-                && !self.store.sh_history_schema_published()?
-                && self.witnessed_history_remains(&witnessed, &packed_hist)?
-            {
-                self.store.scripthash.note_history_live();
-            }
             Ok(())
         })();
         freeze.release();

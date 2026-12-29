@@ -2318,19 +2318,58 @@ impl ScriptHashTable {
 
     /// The packed tail page recorded earlier is still `ver=3`.
     ///
-    /// A short read means the body was wiped. This does not follow a head
-    /// that has since moved to another page.
+    /// A wipe lowers the logical length and drops the head. A later
+    /// create-only page at the same offset is not this tail. A real read
+    /// error is returned.
     pub fn packed_page_is_history(&self, ext: &PackedExtent) -> Result<bool, StoreError> {
         let Some(body) = self.body_by_ptr(ext.body) else {
             return Ok(false);
         };
-        let mut buf = [0u8; SH_PAGE_SIZE];
-        match body.read_at(ext.last_page, &mut buf) {
-            Ok(()) => {}
-            Err(StoreError::Io { .. }) => return Ok(false),
-            Err(e) => return Err(e),
+        let end = ext.last_page.saturating_add(SH_PAGE_SIZE as u64);
+        if end > body.logical_len() || !self.packed_head_names(ext)? {
+            return Ok(false);
         }
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        body.read_at(ext.last_page, &mut buf)?;
         Ok(sh_page_history_stats(sh_page_as_array(&buf)?).is_some())
+    }
+
+    /// A packed head on this body still names `ext.last_page`.
+    fn packed_head_names(&self, ext: &PackedExtent) -> Result<bool, StoreError> {
+        for (si, slot) in self.sorted_main.iter().enumerate() {
+            if std::ptr::from_ref(&self.bodies[si]) as usize != ext.body {
+                continue;
+            }
+            let g = slot.read().unwrap();
+            let Some(h) = g.as_ref() else {
+                continue;
+            };
+            let mut named = false;
+            h.for_each_occupied(|_key, val| {
+                if matches!(val, ShHeadValue::Extent { last_page } if last_page == ext.last_page) {
+                    named = true;
+                }
+                Ok(())
+            })?;
+            if named {
+                return Ok(true);
+            }
+        }
+        if std::ptr::from_ref(self.ovf_file()) as usize != ext.body {
+            return Ok(false);
+        }
+        let g = self.ovf_l1.lock().unwrap();
+        let Some(l1) = g.as_ref() else {
+            return Ok(false);
+        };
+        let mut named = false;
+        l1.head.for_each_occupied(|_key, val| {
+            if matches!(val, ShHeadValue::Extent { last_page } if last_page == ext.last_page) {
+                named = true;
+            }
+            Ok(())
+        })?;
+        Ok(named)
     }
 
     fn body_by_ptr(&self, ptr: usize) -> Option<&TableFile> {
