@@ -1713,7 +1713,11 @@ pub fn params_for_log(method: &str, params: &Value) -> String {
                     }
                     write_str(head, k, redact_hex64);
                     let _ = head.write_all(b":");
-                    write_json_head(head, v, redact_hex64, false);
+                    if redact_hex64 {
+                        let _ = head.write_all(br#""<redacted>""#);
+                    } else {
+                        write_json_head(head, v, redact_hex64, false);
+                    }
                 }
                 let _ = head.write_all(b"}");
             }

@@ -1536,3 +1536,51 @@ async fn template_target_follows_a_regtest_retarget() {
 
     tp.shutdown().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn undecodable_submit_solution_coinbase_uses_solution_slot() {
+    let tc = shared_regtest(0);
+    let FirstTemplate {
+        tp,
+        mut c,
+        template_id,
+        version,
+        header,
+        ..
+    } = first_template(&tc).await;
+    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::Sv2BadFrame);
+    rbitcoin_log::reset_repeated_info_slot(rbitcoin_log::RepeatedInfo::Sv2SolutionReject);
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    c.conn.send(0xfe, 0u8).await.unwrap();
+    c.submit_solution(template_id, version, header.time, header.nonce, &[0xff; 4])
+        .await
+        .unwrap();
+    c.request_transaction_data(999).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let frame = tokio::time::timeout_at(deadline, c.recv())
+            .await
+            .expect("reply before deadline")
+            .expect("frame");
+        if frame.msg_type == template_distribution_sv2::MESSAGE_TYPE_REQUEST_TRANSACTION_DATA_ERROR
+        {
+            break;
+        }
+    }
+    let lines = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    tp.shutdown().await;
+    assert!(
+        lines
+            .iter()
+            .any(|(_, l)| l.contains("sv2: ignoring message 0xfe")),
+        "missing bad-frame line: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|(_, l)| l.contains("sv2: undecodable SubmitSolution coinbase")),
+        "Sv2BadFrame suppressed undecodable SubmitSolution coinbase: {lines:?}"
+    );
+}

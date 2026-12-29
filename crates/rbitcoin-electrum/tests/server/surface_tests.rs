@@ -33,14 +33,16 @@ fn silent_payment_log_drops_the_scan_secret() {
         assert!(line.contains("<redacted>"), "{method}: {line}");
     }
 
+    let prefixed = format!("0x{val_secret}");
     let obj = params_for_log(
         "blockchain.silentpayments.unsubscribe",
-        &json!({ key_secret.clone(): val_secret.clone(), "ok": "short" }),
+        &json!({ key_secret.clone(): prefixed.clone(), "ok": "short" }),
     );
     assert!(!obj.contains(&key_secret), "{obj}");
     assert!(!obj.contains(&val_secret), "{obj}");
+    assert!(!obj.contains("short"), "{obj}");
     assert!(obj.contains(r#""<redacted>":"<redacted>""#), "{obj}");
-    assert!(obj.contains(r#""ok":"short""#), "{obj}");
+    assert!(obj.contains(r#""ok":"<redacted>""#), "{obj}");
 
     let big_tail = "z".repeat(200_000);
     let capped = params_for_log(
