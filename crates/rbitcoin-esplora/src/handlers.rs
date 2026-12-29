@@ -44,6 +44,13 @@ pub const MULTI_ADDRESS_LIMIT: usize = 300;
 /// Esplora mempool history on `/txs` and `/txs/mempool`.
 #[doc(hidden)]
 pub const MEMPOOL_TX_PAGE: usize = 50;
+/// Rows of one `/txs` page in all without `limit`, mempool rows first and
+/// confirmed rows after them up to that total: mempool/electrs `e55bd2a`
+/// `max_txs`, whose default is `--rest-default-max-mempool-txs`, 50
+/// (`src/config.rs:253-257`, read at `src/rest.rs:978` for one script and
+/// `:1077` for `POST /scripthashes/txs`).
+#[doc(hidden)]
+pub const TXS_PAGE: usize = 50;
 
 #[doc(hidden)]
 pub type JoinBag = HashMap<[u8; 32], Arc<ShJoinSlot>>;
@@ -2137,7 +2144,10 @@ pub fn summary_page_sh(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    let filter = spec.filter(after);
+    let mut filter = spec.filter(after);
+    if spec.limit.is_none() {
+        filter.limit = Some(HISTORY_SUMMARY_MAX_LIMIT);
+    }
     // Only a cursor can be a pooled tx.
     let pool = after.and(st.mempool.as_deref());
     let read = joined_with(st, pool, ChainViewKind::ScriptHash, asof, |read| {
@@ -2227,20 +2237,49 @@ pub fn chain_page_sh(
     asof: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    let filter = spec.filter(after);
+    confirmed_page(st, sh, &spec.filter(after), spec.limit, asof, client)
+}
+
+/// The script's confirmed page of `filter`, no mempool rows. `limit` is the
+/// client's own.
+fn confirmed_page(
+    st: &AppState,
+    sh: &[u8; 32],
+    filter: &HistoryFilter,
+    limit: Option<usize>,
+    asof: Option<[u8; 32]>,
+    client: Option<&str>,
+) -> Response {
     let read = joined_with(st, None, ChainViewKind::ScriptHash, asof, |read| {
-        history_page(st, read, sh, &filter, &[], client)
+        history_page(st, read, sh, filter, limit, &[], client)
     });
     history_reply(read)
 }
 
+/// The confirmed rows of a page without `limit`, answered whatever their
+/// size: rendered in runs that [`history_items_to_tx_json`] does not count.
+fn default_page_json(
+    st: &AppState,
+    items: &[rbitcoin_query::ScriptHashHistoryItem],
+    view: &ChainView,
+) -> Result<Vec<Value>, rbitcoin_query::QueryError> {
+    let mut rows = Vec::with_capacity(items.len());
+    for run in items.chunks(crate::tx_json::HISTORY_TXS_PAGE) {
+        let run = history_items_to_tx_json(&st.query, &[], run, st.network, view)?;
+        rows.extend(run.unwrap_or_default());
+    }
+    Ok(rows)
+}
+
 /// The script's confirmed page of `filter` after the `pooled` rows, rendered
-/// on the view `read` pins.
+/// on the view `read` pins. Only a page the client gave a `limit` can be too
+/// large.
 fn history_page(
     st: &AppState,
     read: &JoinedRead<'_>,
     sh: &[u8; 32],
     filter: &HistoryFilter,
+    limit: Option<usize>,
     pooled: &[([u8; 32], i64)],
     client: Option<&str>,
 ) -> Result<HistoryPage, rbitcoin_query::QueryError> {
@@ -2262,15 +2301,17 @@ fn history_page(
     let Some(view) = read.view() else {
         return Ok(HistoryPage::Rows(out, None));
     };
-    Ok(
-        match history_items_to_tx_json(&st.query, &out, &items, st.network, &view)? {
-            Some(chain) => {
-                out.extend(chain);
-                HistoryPage::Rows(out, Some(view))
-            }
-            None => HistoryPage::TooLarge,
-        },
-    )
+    let chain = match limit {
+        None => Some(default_page_json(st, &items, &view)?),
+        Some(_) => history_items_to_tx_json(&st.query, &out, &items, st.network, &view)?,
+    };
+    Ok(match chain {
+        Some(chain) => {
+            out.extend(chain);
+            HistoryPage::Rows(out, Some(view))
+        }
+        None => HistoryPage::TooLarge,
+    })
 }
 
 enum HistoryPage {
@@ -2301,7 +2342,9 @@ pub fn combined_txs(
     // Oldest first pages the confirmed history only: the mempool is the
     // newest end, on `/txs/mempool`.
     if spec.asc {
-        return chain_page_sh(st, sh, after, spec, asof, client);
+        let mut filter = spec.filter(after);
+        filter.limit = Some(spec.limit.unwrap_or(TXS_PAGE));
+        return confirmed_page(st, sh, &filter, spec.limit, asof, client);
     }
     let read = joined(st, ChainViewKind::ScriptHash, asof, |read| {
         if !cursor_is_known(read, after)? {
@@ -2320,7 +2363,19 @@ pub fn combined_txs(
             },
             MempoolPage::Absent => (Vec::new(), after),
         };
-        history_page(st, read, sh, &spec.filter(chain_after), &pooled, client)
+        let mut filter = spec.filter(chain_after);
+        if spec.limit.is_none() {
+            let rest = TXS_PAGE.saturating_sub(pooled.len());
+            if rest == 0 {
+                // The mempool rows fill the page, so no chain is read.
+                return Ok(HistoryPage::Rows(
+                    mempool_rows_json(st, read, &pooled)?,
+                    None,
+                ));
+            }
+            filter.limit = Some(rest);
+        }
+        history_page(st, read, sh, &filter, spec.limit, &pooled, client)
     });
     history_reply(read)
 }
@@ -2682,7 +2737,18 @@ pub fn multi_txs(
             (None, Some(id)) if tx_confirmed_at_view(&st.query, &id, view)? => Some(id),
             _ => None,
         };
-        let filter = multi_page_filter(chain_after, scripts.len());
+        let mut filter = multi_page_filter(chain_after, scripts.len());
+        let pooled = if chain_after.is_none() {
+            mempool.entries.len()
+        } else {
+            0
+        };
+        let rest = TXS_PAGE.saturating_sub(pooled);
+        if rest == 0 {
+            // The mempool rows fill the page, so no chain is read.
+            return build_multi_mempool_rows(st, read, &mempool.entries).map(BulkPage::Rows);
+        }
+        filter.limit = Some(rest);
         let chain_items =
             match collect_bulk_pages(&st.query, &scripts, &filter, bag, view, |q, sh, slot, v| {
                 q.scripthash_history_filtered_slot_in(sh, &filter, slot, v)
@@ -2696,10 +2762,7 @@ pub fn multi_txs(
         } else {
             Vec::new()
         };
-        // At most 25 rows, which are never too large a page.
-        let chain = history_items_to_tx_json(&st.query, &rows, &chain_items, st.network, view)?
-            .unwrap_or_default();
-        rows.extend(chain);
+        rows.extend(default_page_json(st, &chain_items, view)?);
         Ok(BulkPage::Rows(rows))
     })
 }
@@ -2711,7 +2774,8 @@ pub fn multi_summary(
     after: Option<[u8; 32]>,
     client: Option<&str>,
 ) -> Response {
-    let filter = multi_page_filter(after, scripts.len());
+    let mut filter = multi_page_filter(after, scripts.len());
+    filter.limit = Some(HISTORY_SUMMARY_MAX_LIMIT);
     // Only a cursor can be a pooled tx.
     let pool = after.and(st.mempool.as_deref());
     sh_bulk_at_view(st, pool, client, |read, bag, view| {
@@ -3372,7 +3436,8 @@ pub fn mempool_txs_for_sh(st: &AppState, sh: &[u8; 32]) -> Response {
 }
 
 /// `limit` and `order` of the paged address and scripthash history
-/// routes. Without either the page is Esplora's: 25 rows, newest first.
+/// routes. Without `order` a page is newest first, without `limit` as long
+/// as [`PageSpec::limit`] says.
 #[derive(Deserialize, Default, Clone)]
 pub struct PageParams {
     pub limit: Option<String>,
@@ -3397,15 +3462,20 @@ fn page_too_large() -> Response {
         .into_response()
 }
 
-/// Largest `limit` of `/txs/summary`: mempool/electrs' summary length,
-/// `--rest-default-max-address-summary-txs` (default 5000).
+/// Rows of one `/txs/summary` page without `limit`, single-script and
+/// merged, and the largest `limit`: mempool/electrs `e55bd2a`
+/// `--rest-default-max-address-summary-txs`, default 5000
+/// (`src/config.rs:259-263`, read at `src/rest.rs:1205-1206` and
+/// `:1281-1282`).
 pub const HISTORY_SUMMARY_MAX_LIMIT: usize = 5000;
 
 /// Rows (`limit`) and direction of one history page. A cursor is keyset:
 /// the page holds the rows after that txid in the page's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PageSpec {
-    /// `None` is Esplora's 25.
+    /// `None` is Esplora's 25, on `/txs` what [`TXS_PAGE`] leaves after
+    /// the mempool rows, and on `/txs/summary`
+    /// [`HISTORY_SUMMARY_MAX_LIMIT`].
     pub limit: Option<usize>,
     /// Oldest first (height, then position in the block): the exact reverse of
     /// the default newest first.
