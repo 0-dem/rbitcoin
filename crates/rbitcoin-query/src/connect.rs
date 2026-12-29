@@ -1812,6 +1812,9 @@ impl Query {
         self.store
             .scripthash
             .append_history(sh, &fks, new_creates, &delta)?;
+        self.store
+            .scripthash
+            .sync_utxo_track(sh, rbitcoin_store::scripthash::SH_UTXO_TRACK_MAX_DEFAULT)?;
         Ok(())
     }
 

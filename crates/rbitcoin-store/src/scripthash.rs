@@ -822,6 +822,28 @@ pub const SH_UTXO_FILE: &str = "scripthash.utxo";
 pub const SH_UTXO_SIDE_USED: u16 = 2;
 /// A side-file pack moves back to a body slab at this many fks or fewer.
 pub const SH_UTXO_SLAB_RETURN: usize = 128;
+/// Default `--utxo-track-max`. `0` omits the absolute enter and drop lines.
+pub const SH_UTXO_TRACK_MAX_DEFAULT: u32 = 1024;
+
+/// Whether this key should hold a utxo pack.
+///
+/// Enter (`tracked` false): `U * 4 < N`, and `U <= track_max` when
+/// `track_max > 0`. Drop: `U * 3 >= N`, or `U > 2 * track_max` when
+/// `track_max > 0`. `U` and `N` are multiplied in `u64`.
+pub fn utxo_track_keeps_pack(tracked: bool, live: u32, tx_count: u32, track_max: u32) -> bool {
+    let live = u64::from(live);
+    let tx_count = u64::from(tx_count);
+    if !tracked {
+        if live * 4 >= tx_count {
+            return false;
+        }
+        return track_max == 0 || live <= u64::from(track_max);
+    }
+    if live * 3 >= tx_count {
+        return false;
+    }
+    track_max == 0 || live <= u64::from(track_max) * 2
+}
 
 struct UtxoSideFile {
     file: TableFile,
@@ -4420,6 +4442,34 @@ impl ScriptHashTable {
     /// the set is [`SH_UTXO_SLAB_RETURN`] or smaller. The previous slab is left
     /// in place: a later epoch frees it.
     #[doc(hidden)]
+    /// Drop a pack that has left the track band. A `NONE` key stays `NONE`;
+    /// re-seed is a later walk. Returns whether this call stamped `NONE`.
+    #[doc(hidden)]
+    pub fn sync_utxo_track(&self, key: &[u8; 32], track_max: u32) -> Result<bool, StoreError> {
+        let Some(stats) = self.history_stats(key)? else {
+            return Ok(false);
+        };
+        let (last_page, home, _) = self.utxo_checkpoint_home(key)?;
+        let body = self.body_for(key, KeyHome::from(home));
+        let mut buf = [0u8; SH_PAGE_SIZE];
+        body.read_at(last_page, &mut buf)?;
+        let page = sh_page_as_array(&buf)?;
+        let pack_word = u64::from_le_bytes(
+            page[SH_PAGE_OFF_UTXO_PACK8..SH_PAGE_OFF_UTXO_PACK8 + 8]
+                .try_into()
+                .unwrap(),
+        );
+        if pack_word == 0 {
+            return Ok(false);
+        }
+        let live = stats.funded_txo_count.saturating_sub(stats.spent_txo_count);
+        if utxo_track_keeps_pack(true, live, stats.tx_count, track_max) {
+            return Ok(false);
+        }
+        self.replace_utxo_checkpoint(key, &[], 0, u32::MAX, 0)?;
+        Ok(true)
+    }
+
     pub fn replace_utxo_checkpoint(
         &self,
         key: &[u8; 32],

@@ -563,3 +563,97 @@ fn utxo_storage_band_spills_at_257_and_returns_at_128() {
     assert_eq!(store.scripthash.entry_count(), creates);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Enter and drop are different lines. `track_max == 0` drops only the
+/// absolute clause. `1A1z` stays out because `U * 4` is not below `N`.
+#[test]
+fn utxo_track_band_hysteresis() {
+    use rbitcoin_store::scripthash::{utxo_track_keeps_pack, SH_UTXO_TRACK_MAX_DEFAULT};
+    let max = SH_UTXO_TRACK_MAX_DEFAULT;
+    assert_eq!(max, 1024);
+    // 1A1z: 84086 live outputs, 68090 txs.
+    assert!(!utxo_track_keeps_pack(false, 84_086, 68_090, 0));
+    assert!(!utxo_track_keeps_pack(false, 84_086, 68_090, max));
+    // Already tracked: 1500 stays, 2049 drops on 2 * track_max.
+    assert!(utxo_track_keeps_pack(true, 1_500, 100_000, max));
+    assert!(!utxo_track_keeps_pack(true, 2_049, 100_000, max));
+    // Ratio drop is U * 3 >= N. 510 * 3 = 1530.
+    assert!(utxo_track_keeps_pack(true, 510, 2_000, max));
+    assert!(!utxo_track_keeps_pack(true, 510, 1_500, max));
+    // Re-seed only inside the enter band: U * 4 < N and U <= track_max.
+    assert!(utxo_track_keeps_pack(false, 1_024, 5_000, max));
+    assert!(!utxo_track_keeps_pack(false, 1_025, 5_000, max));
+    // track_max 0 omits the absolute line and still keeps the ratio.
+    assert!(utxo_track_keeps_pack(false, 1_025, 100_000, 0));
+    assert!(utxo_track_keeps_pack(true, 5_000, 100_000, 0));
+    assert!(!utxo_track_keeps_pack(true, 40_000, 100_000, 0));
+
+    let dir = rbitcoin_store::testutil::fresh_path("sh-utxo-track");
+    let store = rbitcoin_store::Store::create_tiny(&dir).unwrap();
+    let n = rbitcoin_store::scripthash_slabs::SH_MEGAKEY_MIN_FKS;
+    let rows: Vec<Fk> = (1..=u64::from(n)).map(Fk).collect();
+    let keep = [0x61u8; 32];
+    let drop = [0x62u8; 32];
+    store
+        .scripthash
+        .install_history(
+            &keep,
+            &rows,
+            n,
+            &rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: 50,
+                funded_txo_sum: 50,
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+        )
+        .unwrap();
+    store
+        .scripthash
+        .install_history(
+            &drop,
+            &rows,
+            n,
+            &rbitcoin_store::scripthash_pages::ShHistoryStats {
+                tx_count: n,
+                funded_txo_count: 2_049,
+                funded_txo_sum: 2_049,
+                spent_txo_count: 0,
+                spent_txo_sum: 0,
+            },
+        )
+        .unwrap();
+    for key in [keep, drop] {
+        store
+            .scripthash
+            .replace_utxo_checkpoint(&key, &[1, 2], 2, 1, 2)
+            .unwrap();
+    }
+    assert!(!store.scripthash.sync_utxo_track(&keep, max).unwrap());
+    assert_eq!(
+        store
+            .scripthash
+            .read_utxo_checkpoint(&keep)
+            .unwrap()
+            .fks
+            .len(),
+        2,
+        "50 live outputs on 257 txs stays inside the drop line"
+    );
+    assert!(store.scripthash.sync_utxo_track(&drop, max).unwrap());
+    assert!(
+        store
+            .scripthash
+            .read_utxo_checkpoint(&drop)
+            .unwrap()
+            .fks
+            .is_empty(),
+        "2049 live outputs drops the pack"
+    );
+    assert!(
+        !store.scripthash.sync_utxo_track(&drop, max).unwrap(),
+        "a NONE key is not re-seeded here"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
