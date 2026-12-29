@@ -4947,16 +4947,55 @@ impl Query {
         self.clear_archived_body_here(hash)
     }
 
+    /// `start` and every header that chains from it. One scan of the header
+    /// table: this runs on a torn-body clear, not on the confirm hot path.
+    fn archived_body_suffix(&self, start: Fk) -> Result<Vec<Fk>, QueryError> {
+        let n = self.store.headers.count();
+        let mut children: std::collections::HashMap<u64, Vec<Fk>> =
+            std::collections::HashMap::new();
+        for id in 1..=n {
+            let fk = Fk(id);
+            let rec = self.store.headers.get(fk)?;
+            if rec.prev_fk.is_null() {
+                continue;
+            }
+            children.entry(rec.prev_fk.0).or_default().push(fk);
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![start];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(fk) = stack.pop() {
+            if !seen.insert(fk.0) {
+                continue;
+            }
+            out.push(fk);
+            if let Some(kids) = children.get(&fk.0) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        Ok(out)
+    }
+
     /// Clear on the calling thread. The confirm-write thread calls this after
     /// it joins the tip flush. With no sender installed (unit tests, before
     /// the engine) [`Self::clear_archived_body`] calls it inline.
+    ///
+    /// The named header and every later header on that prefix lose their
+    /// body in this call. Their create fks were assigned against the old
+    /// parent tail, so leaving one would confirm below the new parent.
     #[doc(hidden)]
     pub fn clear_archived_body_here(&self, hash: &[u8; 32]) -> Result<bool, QueryError> {
         let Some((fk, _)) = self.get_header_by_hash(hash)? else {
             return Ok(false);
         };
+        let suffix = self.archived_body_suffix(fk)?;
         let write = rbitcoin_store::ClassCWrite::new();
-        let cleared = self.store.header_txs.clear_body(&write, fk)?;
+        let mut cleared = false;
+        for header_fk in suffix {
+            if self.store.header_txs.clear_body(&write, header_fk)? {
+                cleared = true;
+            }
+        }
         if cleared {
             // The flush writes every dirty range, not just this one: sync
             // the creates they name first.

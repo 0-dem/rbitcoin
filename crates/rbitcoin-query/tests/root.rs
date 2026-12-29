@@ -1055,6 +1055,35 @@ fn sh_writebehind_recover_requeue_holes_and_clear_archived_body() {
     check_clear_archived_body_sync_and_write_channel();
 }
 
+/// Clearing one archived body also clears every later body on that header
+/// prefix. The parent stays. One call does the whole suffix.
+#[test]
+fn clear_archived_body_drops_the_later_suffix() {
+    let (_dir, q) = temp_query("clear-suffix");
+    let (h0, t0) = coinbase_block(0, Fk::NULL, None);
+    let hash0 = h0.hash;
+    let fk0 = q.connect_block(Height(0), &h0, &[t0]).unwrap();
+    let (h1, t1) = coinbase_block(1, fk0, Some(hash0));
+    let hash1 = h1.hash;
+    let fk1 = q.connect_block(Height(1), &h1, &[t1]).unwrap();
+    let (h2, t2) = coinbase_block(2, fk1, Some(hash1));
+    let fk2 = q.connect_block(Height(2), &h2, &[t2]).unwrap();
+    assert!(q.store().header_txs.has_body(fk0).unwrap());
+    assert!(q.store().header_txs.has_body(fk1).unwrap());
+    assert!(q.store().header_txs.has_body(fk2).unwrap());
+    assert!(q.clear_archived_body(&hash1).unwrap());
+    assert!(
+        q.store().header_txs.has_body(fk0).unwrap(),
+        "the parent is not on the cleared prefix"
+    );
+    assert!(!q.store().header_txs.has_body(fk1).unwrap());
+    assert!(
+        !q.store().header_txs.has_body(fk2).unwrap(),
+        "a later block archived on that prefix clears with it"
+    );
+    assert!(!q.clear_archived_body(&hash1).unwrap());
+}
+
 /// A head with no include mark and no SEAL proves nothing. Recovery must
 /// not walk the chain from height 0. Tip entry deletes that head and
 /// materializes from Class A. A mark written with the head still names the
