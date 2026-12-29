@@ -4,6 +4,7 @@
 //! extent). Body slabs pack ULEB128 fk deltas; vouts expanded from Class A at
 //! query.
 
+use crate::durability::Durable;
 use crate::error::StoreError;
 use crate::file::{
     fsync_parent_dir, BatchSynced, GrowPolicy, Landed, Synced, TableFile, WriteBatch,
@@ -2285,7 +2286,7 @@ impl ScriptHashTable {
         let path = self.store_dir.join(SH_HISTORY_MARK);
         if !path.exists() {
             let f = std::fs::File::create(&path).map_err(|e| StoreError::io(&path, e))?;
-            f.sync_all().map_err(|e| StoreError::io(&path, e))?;
+            f.durable_sync_all().map_err(|e| StoreError::io(&path, e))?;
             fsync_parent_dir(&self.store_dir).map_err(|e| StoreError::io(&self.store_dir, e))?;
         }
         self.history_mark.store(true, Ordering::Release);
