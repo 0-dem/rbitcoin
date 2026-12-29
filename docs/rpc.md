@@ -2,7 +2,11 @@
 
 `params` may be a JSON **array** (positional) or **object** (Core named
 keys such as `blockhash`, `verbosity`, `txid`, `hexstring`). Missing
-required keys are `-32602`; unknown named keys are `-8`.
+required keys are `-32602`; unknown named keys are `-8`. An object may mix
+both, as Core allows: an `args` array is the leading positional list and
+named keys fill the parameters after it. A key naming a parameter the list
+already covers is `-8` `Parameter NAME specified twice both as positional
+and named argument`, for every method.
 
 rbitcoin serves a **documented subset** of Bitcoin Core JSON-RPC over plain HTTP. A new method is documented in this file in the same change. This is **not** full Core parity: no wallet, no `createrawtransaction` / `signrawtransactionwithkey` / `createmultisig` / `sendtoaddress` (those live only on the Core-functional test proxy, backed by Esplora).
 
