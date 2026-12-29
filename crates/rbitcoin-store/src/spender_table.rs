@@ -46,13 +46,13 @@ pub fn spent_ovf_path(dir: &Path) -> Result<std::path::PathBuf, StoreError> {
     let legacy = dir.join(LEGACY_SPENDERS_BODY);
     match (ovf.exists(), legacy.exists()) {
         (true, true) => {
-            eprintln!(
+            rbitcoin_log::info!(
                 "store: dropping leftover {LEGACY_SPENDERS_BODY} (schema 17 uses {SPENT_OVF_NAME})"
             );
             let _ = std::fs::remove_file(&legacy);
         }
         (false, true) => {
-            eprintln!("store: renaming {LEGACY_SPENDERS_BODY} → {SPENT_OVF_NAME}");
+            rbitcoin_log::info!("store: renaming {LEGACY_SPENDERS_BODY} → {SPENT_OVF_NAME}");
             // If a power cut brings the old name back, the next open renames again.
             move_file(&legacy, &ovf)
                 .map_err(|e| StoreError::io(&legacy, e))?

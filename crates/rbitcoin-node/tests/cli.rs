@@ -2315,3 +2315,62 @@ fn print_run_err_names_startup_failures_on_stderr() {
     );
     assert!(!locked.status.success(), "{locked_err}");
 }
+
+#[test]
+fn tor_control_password_warning_respects_log_level_and_future_tip_uses_logger() {
+    let dir_err = TempDir::labeled("node-tor-pw-err").unwrap();
+    let out_err = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir_err.path().to_str().unwrap(),
+            "--no-seeds",
+            "--log-level",
+            "error",
+            "--tor-control-password",
+            "secret",
+        ])
+        .output()
+        .unwrap();
+    let stderr_err = String::from_utf8_lossy(&out_err.stderr);
+    assert!(
+        !stderr_err.contains("tor-control-password"),
+        "warning leaked at --log-level error: {stderr_err}"
+    );
+
+    let dir_warn = TempDir::labeled("node-tor-pw-warn").unwrap();
+    let out_warn = std::process::Command::new(env!("CARGO_BIN_EXE_rbitcoin-node"))
+        .args([
+            "--smoke",
+            "--network",
+            "regtest",
+            "--datadir",
+            dir_warn.path().to_str().unwrap(),
+            "--no-seeds",
+            "--log-level",
+            "warn",
+            "--tor-control-password",
+            "secret",
+        ])
+        .output()
+        .unwrap();
+    let stderr_warn = String::from_utf8_lossy(&out_warn.stderr);
+    assert!(
+        stderr_warn.contains("tor-control-password"),
+        "warning missing at --log-level warn: {stderr_warn}"
+    );
+
+    rbitcoin_log::capture_logs(true);
+    let _ = rbitcoin_log::take_logs();
+    rbitcoin_node::cli::print_run_err(&rbitcoin_node::error::NodeError::FutureTip);
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    assert!(
+        logs.iter().any(|(level, msg)| {
+            *level == rbitcoin_log::Level::Error && msg == rbitcoin_node::error::FUTURE_BLOCK_DB_MSG
+        }),
+        "expected FutureTip via rbitcoin_log::error!, got: {logs:?}"
+    );
+}

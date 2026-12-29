@@ -610,7 +610,7 @@ pub fn misbehaving(ban_score: &mut u32, session: Option<&crate::peers::LivePeer>
     if let Some(s) =
         session.filter(|s| s.conn_type == crate::peers::PeerConnType::Manual && !s.session_noban())
     {
-        rbitcoin_log::info!("Warning: not punishing manually connected peer {}!", s.id);
+        rbitcoin_log::warn!("Warning: not punishing manually connected peer {}!", s.id);
         return;
     }
     punish_disconnect(ban_score, session);
@@ -622,7 +622,7 @@ pub fn misbehaving(ban_score: &mut u32, session: Option<&crate::peers::LivePeer>
 #[doc(hidden)]
 pub fn punish_disconnect(ban_score: &mut u32, session: Option<&crate::peers::LivePeer>) {
     if let Some(s) = session.filter(|s| s.session_noban()) {
-        rbitcoin_log::info!("Warning: not punishing noban peer {}!", s.id);
+        rbitcoin_log::warn!("Warning: not punishing noban peer {}!", s.id);
         return;
     }
     *ban_score = ban_score.saturating_add(BAN_SCORE_THRESHOLD);

@@ -145,7 +145,9 @@ impl TxHeadMphf {
         let mphf = BdzMphf::read_packed_from(&mp)?;
         let rp = rel_path(&base);
         if rp.is_file() {
-            eprintln!("store: dropping leftover tx.head .rel (schema 20 MPHF is value-assigned)");
+            rbitcoin_log::info!(
+                "store: dropping leftover tx.head .rel (schema 20 MPHF is value-assigned)"
+            );
             let _ = std::fs::remove_file(&rp);
         }
         let mlt_file = mlt_path(&base);

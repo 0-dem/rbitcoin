@@ -23,6 +23,7 @@ pub enum OperatorArgs {
     Ready {
         config: NodeConfig,
         log_level_cli: Option<Option<Level>>,
+        warn_tor_control_password_cli: bool,
     },
 }
 
@@ -45,8 +46,21 @@ where
                 }
                 config.conf_path = Some(cp.clone());
             }
+            let warn_tor_control_password_cli =
+                parsed.kvs.iter().any(|(k, _)| k == "tor_control_password");
             apply_operator_kvs(&mut config, parsed.kvs)?;
-            finish_operator_config(config, parsed.smoke, parsed.log_level_cli, env)
+            match finish_operator_config(config, parsed.smoke, parsed.log_level_cli, env)? {
+                OperatorArgs::Ready {
+                    config,
+                    log_level_cli,
+                    ..
+                } => Ok(OperatorArgs::Ready {
+                    config,
+                    log_level_cli,
+                    warn_tor_control_password_cli,
+                }),
+                other => Ok(other),
+            }
         }
     }
 }
@@ -174,15 +188,6 @@ pub fn apply_operator_kvs(
             config.listen.seednodes.clear();
             saw_seednode = true;
         }
-        if key == "tor_control_password" {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                rbitcoin_log::warn!(
-                    "node: --tor-control-password puts the password on the command line"
-                );
-            }
-        }
         match config.apply_kv(&key, &val) {
             Ok(ConfApply::Applied) => {}
             Ok(ConfApply::Unknown(k)) => {
@@ -274,6 +279,7 @@ pub fn finish_operator_config(
     Ok(OperatorArgs::Ready {
         config,
         log_level_cli,
+        warn_tor_control_password_cli: false,
     })
 }
 
@@ -295,14 +301,16 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
-    let (mut config, log_level_cli) = match operator_config_from_args(args, &env) {
-        Ok(OperatorArgs::Help | OperatorArgs::Version) => return ExitCode::SUCCESS,
-        Ok(OperatorArgs::Ready {
-            config,
-            log_level_cli,
-        }) => (config, log_level_cli),
-        Err(c) => return c,
-    };
+    let (mut config, log_level_cli, warn_tor_control_password_cli) =
+        match operator_config_from_args(args, &env) {
+            Ok(OperatorArgs::Help | OperatorArgs::Version) => return ExitCode::SUCCESS,
+            Ok(OperatorArgs::Ready {
+                config,
+                log_level_cli,
+                warn_tor_control_password_cli,
+            }) => (config, log_level_cli, warn_tor_control_password_cli),
+            Err(c) => return c,
+        };
 
     match log_level_cli {
         Some(Some(level)) => rbitcoin_log::init(level),
@@ -318,6 +326,10 @@ where
                 rbitcoin_log::init(Level::Info);
             }
         }
+    }
+
+    if warn_tor_control_password_cli {
+        warn!("node: --tor-control-password puts the password on the command line");
     }
 
     // Before anything else opens a file: `ensure_datadir` makes the datadir
@@ -685,7 +697,7 @@ pub fn parse_cli_flag(
 #[doc(hidden)]
 pub fn print_run_err(e: &crate::error::NodeError) {
     match e {
-        crate::error::NodeError::FutureTip | crate::error::NodeError::Init(_) => eprintln!("{e}"),
+        crate::error::NodeError::Init(_) => eprintln!("{e}"),
         crate::error::NodeError::Locked(_) => eprintln!("Error: {e}"),
         _ => error!("{e}"),
     }
