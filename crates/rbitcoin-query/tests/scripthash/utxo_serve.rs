@@ -189,6 +189,30 @@ fn esplora_utxo_limit_is_not_the_electrum_create_cap() {
     assert!(q.utxo_serve_refusal(&sh, &view).unwrap().is_none());
 }
 
+/// A `ver=3` key with no pack is admitted on its create count. A spend-heavy
+/// `tx_count` does not refuse it.
+#[test]
+fn none_key_listunspent_ignores_tx_count() {
+    let (dir, q) = rbitcoin_query::testutil::tiny_query_labeled("sh-utxo-none-admit");
+    let _keep = dir;
+    q.set_spend_index(true);
+    let script = vec![0x51];
+    let other = vec![0x52];
+    let sh = script_hash(&script);
+    connect_heights(&q, 8, |h| {
+        if h <= 1 {
+            (script.clone(), 1)
+        } else {
+            (other.clone(), 1)
+        }
+    });
+    let live = [fk_of(&q, 0), fk_of(&q, 1)];
+    install_padded(&q, &sh, &live, 2);
+    q.set_max_sh_creates(100);
+    let coins = q.scripthash_listunspent(&sh).unwrap();
+    assert_eq!(coins.len(), 2);
+}
+
 /// A covered checkpoint answers from the pack. The history `tx_count` is not
 /// an admission, and a coin at or below `ckpt_fk` that the pack omitted stays
 /// out.

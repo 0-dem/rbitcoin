@@ -3019,10 +3019,24 @@ impl Query {
         Ok(durable.saturating_add(pending))
     }
 
-    /// Rows a history read may have to walk: the longer of the create count
-    /// and the history `tx_count`. A spend-heavy key is not a one-create key.
+    /// Rows a history read may have to walk.
+    ///
+    /// `ver=2` and a `ver=3` key with no pack are the create count. A pack
+    /// still walks the longer of that count and `tx_count`.
     fn history_admit_count(&self, scripthash: &[u8; 32]) -> Result<u32, QueryError> {
         let creates = self.history_create_count(scripthash)?;
+        let packed = match self.store.scripthash.utxo_ckpt_height(scripthash) {
+            Ok(h) => h != u32::MAX,
+            Err(rbitcoin_store::StoreError::Corrupt(
+                "scripthash utxo checkpoint on a missing key"
+                | "scripthash utxo checkpoint on a key with no extent"
+                | "scripthash utxo checkpoint on a non-history page",
+            )) => false,
+            Err(e) => return Err(e.into()),
+        };
+        if !packed {
+            return Ok(creates);
+        }
         let tx_count = self
             .history_stats_of(scripthash)?
             .map(|stats| stats.tx_count)
