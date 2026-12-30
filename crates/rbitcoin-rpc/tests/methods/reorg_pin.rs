@@ -312,17 +312,20 @@ fn decode_rest_headers_bin(bytes: &[u8]) -> Vec<BlockHeader> {
 fn rest_headers_pins_start_hash_and_chains_prev_blockhash_across_reorgs() {
     let (ctx, dir, _hub) = ctx_regtest_hub();
 
-    // Case 1: reorg replaces start block right after height_of_hash -> 400 Invalid hash.
-    for (idx, ext) in ["bin", "hex", "json"].into_iter().enumerate() {
+    // Case 1: reorg replaces start block right after height_of_hash -> 200 empty reply (#3053).
+    for (idx, (ext, want)) in [("bin", ""), ("hex", "\n"), ("json", "[]\n")]
+        .into_iter()
+        .enumerate()
+    {
         let start_a = mine_one(&ctx, &format!("raw({})", 51 + idx * 2));
         replace_tip_after_hash_lookup(&ctx, &start_a, format!("raw({})", 52 + idx * 2));
         let (st, body) = rest_text(&ctx, &format!("/rest/headers/2/{start_a}.{ext}"), "");
         assert_eq!(
             st,
-            StatusCode::BAD_REQUEST,
-            "rest::headers .{ext} must reject moved start hash, not serve replacement: {body}"
+            StatusCode::OK,
+            "rest::headers .{ext} must return 200 empty for moved start hash, not serve replacement: {body}"
         );
-        assert!(body.contains("Invalid hash"), "{body}");
+        assert_eq!(body, want, "rest::headers .{ext} moved start hash");
     }
 
     // Case 2: mid-loop reorg switches branch A1->A2 to B1->B2 after reading A1.
