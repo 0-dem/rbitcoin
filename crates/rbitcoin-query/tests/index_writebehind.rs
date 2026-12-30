@@ -1116,3 +1116,55 @@ fn catch_up_trim_retries_transient_failure_and_bounds_persistent_failure() {
     }
     assert_eq!(err_calls, CatchUpTrim::MAX_RETRIES);
 }
+
+#[test]
+fn disconnect_below_pass_start_clears_pass_without_underflow() {
+    let (_dir, q) = rbitcoin_query::testutil::tiny_query_labeled("idx-pass-disconnect");
+    q.set_block_filter_index(true).unwrap();
+
+    let (mut prev_fk, mut prev_hash) = (Fk::NULL, None);
+    let pass_from = 2u32;
+    connect_coinbases(&q, 0, pass_from - 1, &mut prev_fk, &mut prev_hash);
+    q.release_index_writebehind(Height(pass_from - 1));
+    build_indexes_released(&q).unwrap();
+    assert_eq!(q.filter_index_next(), Some(pass_from));
+
+    let pass_tip = pass_from + WINDOW_HEIGHTS;
+    connect_coinbases(&q, pass_from, pass_tip, &mut prev_fk, &mut prev_hash);
+    q.release_index_writebehind(Height(pass_tip));
+
+    let stop = AtomicBool::new(false);
+    let resync = AtomicBool::new(false);
+    let disconnected = AtomicBool::new(false);
+    let stages = IndexStageMs::default();
+    let (tx, _rx) = sync_channel(1);
+    rbitcoin_log::capture_logs(false);
+    rbitcoin_log::capture_logs(true);
+    let result = io_loop(
+        &q,
+        &stop,
+        &resync,
+        &stages,
+        &tx,
+        PROGRESS_EVERY,
+        IoHooks {
+            before_send: || {
+                if disconnected.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                while q.tip_height().is_some_and(|h| h.0 > 0) {
+                    q.disconnect_tip().unwrap();
+                }
+            },
+            on_filters_caught_up: || stop.store(true, Ordering::Relaxed),
+        },
+    );
+    let logs = rbitcoin_log::take_logs();
+    rbitcoin_log::capture_logs(false);
+    result.unwrap();
+    assert!(
+        logs.iter()
+            .all(|(_, line)| !line.contains("index: build done")),
+        "disconnect must clear the active build pass: {logs:?}"
+    );
+}

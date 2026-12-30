@@ -807,9 +807,10 @@ pub fn io_loop(
     let mut trim = CatchUpTrim::default();
     while !stop.load(Ordering::Relaxed) {
         let gen = query.disconnect_gen.load(Ordering::Acquire);
-        // A disconnect rewinds the watermarks below the cursor.
+        // A disconnect rewinds the watermarks below the cursor and active pass.
         if resync.swap(false, Ordering::AcqRel) || gen != cursor_gen {
             cursor = None;
+            pass = None;
             cursor_gen = gen;
         }
         let target = query.index_target();
@@ -839,7 +840,7 @@ pub fn io_loop(
             if let Some(p) = pass.take() {
                 rbitcoin_log::info!(
                     "index: build done through={target} heights={} elapsed={:.1}s",
-                    target + 1 - p.from,
+                    target.saturating_add(1).saturating_sub(p.from),
                     p.started.elapsed().as_secs_f64()
                 );
             }
