@@ -1265,7 +1265,7 @@ async fn unconfirmed_until_sh_visible() {
     hub.admit(&child)
         .expect("accept spend of a covered parent that is still in the pool");
     let height_child = height_pay + 1;
-    let _block_child = connect_spend(
+    let block_child = connect_spend(
         block_pay.block_hash(),
         block_pay.header.time,
         height_child,
@@ -1313,6 +1313,49 @@ async fn unconfirmed_until_sh_visible() {
         (stats_child.spent_txo_count, stats_child.spent_txo_sum),
         (2, (SUBSIDY + SUBSIDY - FEE_B) as i64),
         "{stats_child:?}"
+    );
+
+    // Spend `spend_a` (confirmed and covered at `height_a`, still sitting in an
+    // unmaintained pool) directly in a mined block without admitting the spend
+    // to the pool. `connect_spend(..., true)` enqueues the block and backfills
+    // earlier heights into the SH view. `listunspent` must not resurrect
+    // `spend_a` as a height-0 coin.
+    let spend_a_out = tx_spending(
+        bitcoin::Txid::from_byte_array(id_a),
+        SUBSIDY - FEE_A - 5_000,
+        &[0x52],
+    );
+    let height_spend_a = height_child + 1;
+    let block_spend_a = connect_spend(
+        block_child.block_hash(),
+        block_child.header.time,
+        height_spend_a,
+        spend_a_out,
+        true,
+    );
+    assert_eq!(q.sh_visible_through_height(), Some(height_spend_a));
+    assert!(
+        rbitcoin_net::testutil::script_txs(&hub, &sh)
+            .iter()
+            .any(|row| row.txid == id_a),
+        "covered spent tx stays in the unmaintained pool"
+    );
+    let cb_spend_a = block_spend_a.txdata[0].compute_txid().to_string();
+    let unspent_after = electrum_tcp_call(
+        &mut stream,
+        "blockchain.scripthash.listunspent",
+        json!([&sh_hex]),
+    )
+    .await
+    .unwrap();
+    let unspent_s = unspent_after.to_string();
+    assert!(
+        unspent_s.contains(&cb_spend_a),
+        "listunspent must still return the block's coinbase: {unspent_after}"
+    );
+    assert!(
+        !unspent_s.contains(&hex_a),
+        "covered spent tx still in the pool must not reappear as unspent: {unspent_after}"
     );
 
     handle.shutdown().await;
