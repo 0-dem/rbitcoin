@@ -1,11 +1,3 @@
 Fixed
 
-- **Only the IBD engine connects blocks during catch-up.** A tip-follow
-  session (an inbound peer, or a redialed `--connect` hostname),
-  `submitblock`, or a held-body apply could connect blocks on the
-  tip-accept lane while the IBD confirm engine wrote. The engine's plans
-  went stale, it rejected batches with store invariants, and the node
-  synced one block at a time (#2490). Catch-up now holds the chain for
-  its whole run. Other connects return a local fault, follow sessions
-  ask no bodies, the `--connect` redial waits, and `submitblock` answers
-  `RPC_IN_WARMUP` (-28).
+- **Catch-up is the only thing that connects blocks while it runs.** Before, an inbound peer, a redialed `--connect` hostname, `submitblock`, or a block body already being applied could connect a block on the normal tip-accept path while catch-up was writing. Catch-up's plans went stale, it rejected batches on store-invariant checks, and the node synced one block at a time (#2490). Catch-up now holds the chain for its whole run. Other block connects return a local fault, sessions following the tip ask for no bodies, the `--connect` redial waits, and `submitblock` answers `RPC_IN_WARMUP` (-28).

@@ -10,5 +10,3 @@ Fixed
 - **Esplora does not reuse a scripthash read it answered with 503** (#2832).
 - **A scripthash read no longer picks a height one block off** during a reorg
   or while the index catches up with a new block (#2253).
-- **`--max-sh-creates` also covers the first look at a script.** A transaction
-  with more outputs than the cap was decoded before it was refused (#2791).

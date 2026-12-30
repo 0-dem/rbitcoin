@@ -1,5 +1,3 @@
 Changed
 
-- **The Signet block signature check reuses the txids block confirm has.**
-  To build the signed merkle root it hashed every transaction after the
-  coinbase a second time. Signet only.
+- **Signet block signature checks no longer hash transactions twice.** Building the signed merkle root reuses the txids already computed during block confirmation instead of hashing every transaction after the coinbase again. Signet only.

@@ -6,6 +6,6 @@ Fixed
   tip (#2828). Esplora `/block-template` could also answer a request made
   after a block with a template still being built for the tip before it
   (#2792).
-- **A `--blocksonly` node keeps no stale template tip.** After a disconnect,
+- **A `--blocks-only` node keeps no stale template tip.** After a disconnect,
   its mempool named that tip until the next one, however far the chain had
   moved on (#2728).

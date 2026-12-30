@@ -1,7 +1,8 @@
 Fixed
 
-- **Contended `WTx` inv classification offloads off Tokio workers.**
-  When `inner`, `parent_req`, `recent_rejects`, `recent_confirmed`,
-  `local_origin`, or `mempool_sync.backlog` is contended during `inv`
-  handling, classification resumes on the blocking pool instead of
-  stalling the Tokio worker or failing open into `NeedFetch`.
+- **Contended `inv` classification no longer stalls the node.** When the
+  transaction state used to classify an `inv` is busy — cached transaction
+  data, recent reject and reconsiderable lists, recent confirmed set,
+  local-origin tracking, or the mempool sync backlog — classification
+  resumes on the blocking pool instead of stalling the async worker or
+  falling back to fetching the transaction.

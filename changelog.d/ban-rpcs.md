@@ -1,4 +1,5 @@
 Added
+
 - **`setban` / `listbanned` / `clearbanned` RPCs.** An operator can ban an
   IPv4/IPv6 address or subnet, or an onion/I2P identity, by hand: adding a
   ban disconnects matching sessions and refuses new ones until the ban

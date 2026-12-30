@@ -5,7 +5,8 @@ Added
   by `test_activation_height=hashstone@H`, which other networks but mainnet also
   take. `getdeploymentinfo` lists it as a buried deployment where it has a
   height. Where hashstone has a height, the mempool applies the rules at every
-  height, which only tightens what it admits.
+  height, which only tightens what it admits. Networks without a `hashstone`
+  height leave both drafts off in confirm and mempool.
   - **P2MR (BIP 360).** A 32-byte witness v2 program is the Merkle root of a
     script tree, spent like a Taproot script path whose control block has no
     internal key.
@@ -17,6 +18,8 @@ Added
     signature costs 50, 160 (750 when stateless) and 201 of the validation
     weight. Other key lengths stay unknown types, as in BIP342.
   - Leaf version 0xc0 is unchanged.
-- P-521 verification is the libsecp521r1 C library, vendored in the new
-  `rbitcoin-p521` crate.
-- `bcs-harness` takes the flag names `P2MR` and `TAPSCRIPT_C2`.
+  - P-521 verification uses the `libsecp521r1` C library (commit `0b8f672835`),
+    vendored in the new `rbitcoin-p521` crate.
+  - Stack items over 520 bytes in leaf version 0xc2 share their truth value and
+    SHA-256, RIPEMD-160, and SHA-1 digests across copies, and
+    `OP_EQUAL`/`OP_EQUALVERIFY` compare them without re-reading identical copies.
