@@ -1,11 +1,11 @@
 Changed
 
-- **Lower transient heap peak during `tx.head` segment sealing and BDZ builds.**
-  `build_seal_publish` now writes the value-assigned BDZ MPHF before building
-  the binary fuse8 filter so `values` and `mlt` drop before the fuse8 peel runs.
-  `SealedFuse8::write_to` writes its v2 header and fingerprint slice directly
-  without copying the body into a second buffer, `BinaryFuse8::try_from_keys`
-  drops peel scratch before allocating the fingerprint array, `group_assigned_pairs`
-  pre-sizes `keys` and `values` from the unique key count, `PeelScratch::prepare`
-  exact-reserves `q` and `order`, and BDZ `seen`/`assigned` flags use packed
-  bitsets (with `assign_compact` reusing `occ`).
+- **`tx.head` segment sealing and BDZ builds use less transient memory.** The
+  value-assigned BDZ MPHF is written before the binary fuse8 filter, so the
+  value and multi-level tables are freed before the fuse8 peel runs. The v2
+  header and fingerprint slice are written directly without copying the body
+  into a second buffer. Peel scratch is freed before the fingerprint array is
+  allocated, key and value arrays are pre-sized from the unique key count,
+  scratch reservations for `q` and `order` are exact, and BDZ seen and assigned
+  flags use packed bitsets, with compact assignment reusing the occupancy
+  bitset.

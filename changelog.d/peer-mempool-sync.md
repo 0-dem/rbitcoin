@@ -3,8 +3,9 @@ Added
 - **`--peer-mempool-sync` asks `--connect` peers for their mempool.** Off
   by default. When set, the node sends BIP35 `mempool` to each `--connect`
   or `--trust-peer` peer that relays transactions after tx relay turns on,
-  and repeats up to five more times (1, 2, 4, 8, and 16 minutes after the
-  prior request once its backlog drains), resetting after a tx-relay pause.
+  and repeats up to five more times, waiting 1, 2, 4, 8, and 16 minutes after
+  the prior request and only once the backlog has drained, resetting after a
+  tx-relay pause.
   This fetches both transactions announced while this node was down or paused
   and transactions loaded later by a peer still reading `mempool.dat`. A Core
   peer must grant `whitelist=mempool@<address>` to this node, or it
@@ -13,6 +14,6 @@ Added
   that no peer is asked. Announcements from such a peer over the per-peer
   tracker cap wait in a backlog and are requested in the order they arrived;
   any other peer that overruns the cap is still disconnected. The backlog
-  holds as many entries as the peer's mempool can hold transactions, from
+  size matches the maximum number of transactions the peer's mempool can hold, from
   `--peer-mempool-max-mb` (default 300, Core's `-maxmempool` default):
   513,698 entries, at most 16,952,034 bytes per session.

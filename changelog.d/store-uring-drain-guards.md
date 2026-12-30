@@ -1,3 +1,6 @@
 Security
 
-- **`bdz::stream_g_pages` drains in-flight reads before freeing page buffers on panic.** It now holds a `DrainOnDrop` guard declared after its page buffers, so a panic in the `fill` callback with reads still in flight aborts before those buffers are freed instead of unwinding into a use-after-free. Early errors continue to drain explicitly via `drain_all()`.
+- **A panic during an in-flight store read no longer frees page buffers before
+  the reads finish.** The read path now drains in-flight reads before freeing
+  page buffers on panic, avoiding a use-after-free. Early errors still drain
+  explicitly.

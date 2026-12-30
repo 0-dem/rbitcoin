@@ -1,8 +1,8 @@
 Changed
 
 - **The node refuses an SV2 authority key file that other users can read.**
-  `--sv2-tp-authority-sec-file` must not be wider than `0640` (no group write/execute or other-user
-  permissions). Run `chmod 0600` on the file, or make a new key if others could
+  `--sv2-tp-authority-sec-file` must be `0640` or stricter (no group write/execute and no permissions for
+  other users). Run `chmod 0600` on the file, or make a new key if others could
   have read it. A NixOS credential already qualifies (#2900).
 - **`--api-log` refuses a symlink.** The node would create, or change the mode
   of, whatever the link names (#2900).

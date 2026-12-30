@@ -1,6 +1,5 @@
 Changed
 
-- **Store reads share one completion check and one way to walk rows in
-  chunks.** About a dozen places wrote out the same errno and short-read test,
-  and eight the same chunk arithmetic. What a caller sees is unchanged, except
-  the text of three short-read errors, which now all say `short read`.
+- **Three short-read errors now all say `short read`.** Store reads now share one
+  completion check (about a dozen places) and one way to walk rows in chunks
+  (eight places). What a caller sees is otherwise unchanged.

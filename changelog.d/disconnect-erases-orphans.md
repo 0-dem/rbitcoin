@@ -1,3 +1,3 @@
 Fixed
 
-- **A disconnecting peer's orphans are always erased.** When the mempool was locked at the moment a session ended, the erase was skipped and that peer's orphan transactions stayed parked until they expired. A busy lock now hands the erase to `rbtc-off-pool`.
+- **A disconnecting peer's orphans are always erased.** If the mempool is busy when a session ends, the node now hands the erase to `rbtc-off-pool` instead of skipping it, so that peer's orphan transactions no longer stay parked until they expire.

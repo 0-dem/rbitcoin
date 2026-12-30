@@ -1,6 +1,3 @@
 Fixed
 
-- **Avoid blocking disk I/O and height-index rebuilds on the Tokio reactor
-  when requesting missing compact-block transactions.** `on_cmpct_need_txn` now
-  uses the lock-free `published_height_of_hash` snapshot instead of
-  `height_of_hash` (#3094).
+- **Requesting missing compact-block transactions no longer waits on disk I/O or height-index rebuilds.** The node now reads the published height from an in-memory snapshot instead of catching up the height index (#3094).
