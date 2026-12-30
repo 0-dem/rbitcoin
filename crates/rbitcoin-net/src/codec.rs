@@ -92,6 +92,15 @@ impl FramedMessage {
         self.command == *b"block\0\0\0\0\0\0\0"
     }
 
+    /// Block, compact block, and blocktxn still apply on disconnect; other
+    /// queued frames are skipped and aborted instead of awaited.
+    #[inline]
+    pub(crate) fn is_block_body(&self) -> bool {
+        self.is_block()
+            || self.command == *b"cmpctblock\0\0"
+            || self.command == *b"blocktxn\0\0\0\0"
+    }
+
     #[inline]
     pub fn is_tx(&self) -> bool {
         self.command == *b"tx\0\0\0\0\0\0\0\0\0\0"
@@ -221,11 +230,9 @@ impl FramedMessage {
     /// Commands whose decode cost should never run on an async I/O worker.
     #[inline]
     pub fn decode_is_cpu_heavy(&self) -> bool {
-        self.is_block()
+        self.is_block_body()
             || self.is_headers()
             || self.is_notfound()
-            || self.command == *b"cmpctblock\0\0"
-            || self.command == *b"blocktxn\0\0\0\0"
             || ((self.is_inv_like()
                 || self.is_tx()
                 || self.command == *b"addr\0\0\0\0\0\0\0\0"
