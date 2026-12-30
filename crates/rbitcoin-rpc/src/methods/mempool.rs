@@ -1641,32 +1641,110 @@ fn submitpackage_screen(mp: &MempoolHub, txs: &[Transaction]) -> Result<Option<V
         return Err(rpc_error(ERR_INVALID_PARAMS, e.to_string()));
     }
     if package_has_conflicts(txs) {
-        return Ok(Some(submitpackage_conflict_result(txs)));
+        return Ok(Some(submitpackage_refused_result(
+            txs,
+            "conflict-in-package",
+            None,
+        )));
     }
     Ok(None)
 }
 
-#[doc(hidden)]
-pub fn submitpackage_conflict_result(txs: &[Transaction]) -> Value {
+/// Core's reason for a `submitpackage` member over `maxfeerate`.
+pub const SUBMITPACKAGE_OVER_MAX: &str = "max feerate exceeded";
+
+/// Core `submitpackage` object for a package that entered nowhere. `failed`
+/// is the member that was refused and why. No other member was checked.
+pub fn submitpackage_refused_result(
+    txs: &[Transaction],
+    package_msg: &str,
+    failed: Option<(Txid, &str)>,
+) -> Value {
     let mut tx_results = serde_json::Map::new();
     for tx in txs {
+        let txid = tx.compute_txid();
+        let error = match failed {
+            Some((member, error)) if member == txid => error,
+            _ => "package-not-validated",
+        };
         tx_results.insert(
             hash_hex_display(&tx.compute_wtxid().to_byte_array()),
             json!({
-                "txid": hash_hex_display(&tx.compute_txid().to_byte_array()),
-                "error": "package-not-validated",
+                "txid": hash_hex_display(&txid.to_byte_array()),
+                "error": error,
             }),
         );
     }
     json!({
-        "package_msg": "conflict-in-package",
+        "package_msg": package_msg,
         "tx-results": tx_results,
         "replaced-transactions": [],
     })
 }
 
-#[doc(hidden)]
-#[doc(hidden)]
+/// Core `submitpackage` object for a package that
+/// [`MempoolHub::accept_package_async`] admitted as a whole.
+///
+/// Core tries each member alone first. When the members were held to the floor
+/// together, those under it alone, and those that spend one of them, enter at
+/// the rate they pay together.
+pub fn submitpackage_accepted_result(
+    mp: &MempoolHub,
+    txs: &[Transaction],
+    admitted: &rbitcoin_net::PackageAdmitted,
+) -> Value {
+    let accepted = &admitted.members;
+    let mut together: Vec<Txid> = Vec::new();
+    for (tx, ok) in txs.iter().zip(accepted) {
+        let alone = admitted.package_floor_sat_kvb.is_none_or(|floor| {
+            rbitcoin_consensus::policy::meets_min_relay_fee_at(
+                ok.modified_fee_sat,
+                ok.weight,
+                floor,
+            )
+        });
+        let spends = |i: &bitcoin::TxIn| together.contains(&i.previous_output.txid);
+        if !alone || tx.input.iter().any(spends) {
+            together.push(ok.txid);
+        }
+    }
+    let mut tx_results = serde_json::Map::new();
+    let mut replaced = Vec::new();
+    for (tx, ok) in txs.iter().zip(accepted) {
+        replaced.extend(
+            ok.replaced
+                .iter()
+                .map(|old| hash_hex_display(&old.to_byte_array())),
+        );
+        let fee_with = together.contains(&ok.txid).then_some(&together[..]);
+        let (wtxid, row) = submitpackage_accepted_row(mp, tx, ok, fee_with);
+        tx_results.insert(wtxid, row);
+    }
+    json!({
+        "package_msg": "success",
+        "tx-results": tx_results,
+        "replaced-transactions": replaced,
+    })
+}
+
+/// The wtxid and row of a member that entered.
+fn submitpackage_accepted_row(
+    mp: &MempoolHub,
+    tx: &Transaction,
+    ok: &rbitcoin_net::AcceptResult,
+    fee_with: Option<&[Txid]>,
+) -> (String, Value) {
+    let wtxid = hash_hex_display(&tx.compute_wtxid().to_byte_array());
+    let row = json!({
+        "txid": hash_hex_display(&ok.txid.to_byte_array()),
+        "vsize": rbitcoin_consensus::policy::vbytes_ceil(ok.weight),
+        "vsize_adjusted": rbitcoin_consensus::policy::vbytes_ceil(ok.weight),
+        "vsize_bip141": tx.vsize(),
+        "fees": submit_fees_json(mp, &ok.txid, ok.fee_sat, ok.weight, &wtxid, fee_with),
+    });
+    (wtxid, row)
+}
+
 struct PackagePlan {
     tx_results: serde_json::Map<String, Value>,
     replaced: Vec<String>,
@@ -1815,24 +1893,9 @@ fn submitpackage_apply(
                 for old in &ok.replaced {
                     replaced.push(hash_hex_display(&old.to_byte_array()));
                 }
-                let wtxid = hash_hex_display(&tx.compute_wtxid().to_byte_array());
-                tx_results.insert(
-                    wtxid.clone(),
-                    json!({
-                        "txid": hash_hex_display(&ok.txid.to_byte_array()),
-                        "vsize": rbitcoin_consensus::policy::vbytes_ceil(ok.weight),
-                        "vsize_adjusted": rbitcoin_consensus::policy::vbytes_ceil(ok.weight),
-                        "vsize_bip141": tx.vsize(),
-                        "fees": submit_fees_json(
-                            mp,
-                            &ok.txid,
-                            ok.fee_sat,
-                            ok.weight,
-                            &wtxid,
-                            row.fee_with.as_deref(),
-                        ),
-                    }),
-                );
+                let (wtxid, accepted) =
+                    submitpackage_accepted_row(mp, tx, &ok, row.fee_with.as_deref());
+                tx_results.insert(wtxid, accepted);
             }
             Err(e) => {
                 any_fail = true;
@@ -1878,7 +1941,7 @@ fn submitpackage_apply(
             hash_hex_display(&tx.compute_wtxid().to_byte_array()),
             json!({
                 "txid": hash_hex_display(&tx.compute_txid().to_byte_array()),
-                "error": "max feerate exceeded",
+                "error": SUBMITPACKAGE_OVER_MAX,
             }),
         );
     }

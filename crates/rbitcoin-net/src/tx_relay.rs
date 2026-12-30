@@ -1066,6 +1066,16 @@ pub fn package_full_slot(in_rest: bool, slot_err: bool) -> bool {
     in_rest && slot_err
 }
 
+/// A package that entered whole, one result per member.
+#[derive(Debug)]
+pub struct PackageAdmitted {
+    pub members: Vec<AcceptResult>,
+    /// The mempool floor the members were held to together. `None` when each
+    /// was held to it alone. A pool the members fill has a higher floor
+    /// afterwards.
+    pub package_floor_sat_kvb: Option<u64>,
+}
+
 /// A refused package admit. `member` is the tx whose own admit failed; a
 /// refusal of the package as a whole names none.
 #[derive(Debug)]
@@ -7314,15 +7324,15 @@ impl MempoolHub {
     pub async fn accept_package_async(
         self: &Arc<Self>,
         txs: Vec<Transaction>,
-    ) -> Result<Vec<AcceptResult>, PackageReject> {
+    ) -> Result<PackageAdmitted, PackageReject> {
         let hub = Arc::clone(self);
         crate::reactor::spawn_with_store_budget(async move {
             let _lane = hub.api_lane().await;
-            let accepted = hub.admit_package_work(txs).await?;
-            let ids: Vec<Txid> = accepted.iter().map(|r| r.txid).collect();
+            let admitted = hub.admit_package_work(txs).await?;
+            let ids: Vec<Txid> = admitted.members.iter().map(|r| r.txid).collect();
             let hub_k = Arc::clone(&hub);
             crate::reactor::off_pool(move || hub_k.kick_isolated_if_live(&ids)).await;
-            Ok(accepted)
+            Ok(admitted)
         })
         .await
         .expect("package accept")
@@ -7333,22 +7343,20 @@ impl MempoolHub {
     async fn admit_package_work(
         self: &Arc<Self>,
         txs: Vec<Transaction>,
-    ) -> Result<Vec<AcceptResult>, PackageReject> {
+    ) -> Result<PackageAdmitted, PackageReject> {
         let hub = Arc::clone(self);
         let txs_shape = txs.clone();
-        let (member_min, package) = crate::reactor::off_pool_budgeted(move || {
+        let (package_floor_sat_kvb, package) = crate::reactor::off_pool_budgeted(move || {
             Self::check_package_shape(&txs_shape)?;
             let package = PackageMembers::new(&txs_shape)?;
             let utxo = hub.utxo_provider();
             let g = hub.lock_read();
             let sat_kvb = g.mempool_min_fee_sat_kvb();
             let bps = g.graph.bytes_per_sigop();
-            let member_min = if g.package_meets_min_relay(&txs_shape, &utxo, sat_kvb, bps) {
-                Some(0)
-            } else {
-                None
-            };
-            Ok::<_, AcceptError>((member_min, package))
+            let floor = g
+                .package_meets_min_relay(&txs_shape, &utxo, sat_kvb, bps)
+                .then_some(sat_kvb);
+            Ok::<_, AcceptError>((floor, package))
         })
         .await
         .map_err(PackageReject::whole)?;
@@ -7363,7 +7371,7 @@ impl MempoolHub {
                 report_orphans: true,
                 fee_delta: rbitcoin_mempool::IncomingDelta::FromSnapshot,
                 time_prepare_lock: true,
-                min_relay: member_min,
+                min_relay: package_floor_sat_kvb.map(|_| 0),
                 waive: false,
                 sibling_eviction: rbitcoin_mempool::SiblingEviction::for_package(txs.len()),
                 replacement: rbitcoin_mempool::Replacement::Priced,
@@ -7558,7 +7566,10 @@ impl MempoolHub {
                 for r in &accepted {
                     self.promote_orphans_async(r.txid).await;
                 }
-                Ok(accepted)
+                Ok(PackageAdmitted {
+                    members: accepted,
+                    package_floor_sat_kvb,
+                })
             }
             Err(rej) => Err(rej),
         }

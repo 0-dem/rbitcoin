@@ -1695,7 +1695,8 @@ fn live_pool_recent_accepts_and_1p1c_rollback() {
     let second_id = second.compute_txid();
     hub.admit(&child).expect("child");
     let pkg = block_on_test(hub.accept_package_async(vec![second])).expect("package");
-    assert_eq!(pkg.len(), 1);
+    assert_eq!(pkg.members.len(), 1);
+    assert_eq!(pkg.package_floor_sat_kvb, None, "it met the floor alone");
     assert_eq!(hub.live_count(), 3);
     let newest_first: Vec<Txid> = hub.recent_accepts().iter().map(|r| r.txid).collect();
     assert_eq!(
@@ -4911,7 +4912,7 @@ fn hub_package_admits_its_parked_child() {
     );
     let accepted = block_on_test(hub.accept_package_async(vec![parent.clone(), child.clone()]))
         .expect("hub package contains the parked child");
-    assert_eq!(accepted.len(), 2);
+    assert_eq!(accepted.members.len(), 2);
     assert!(hub.try_contains(&parent_id));
     assert!(hub.try_contains(&child_id));
     assert_eq!(
@@ -5357,7 +5358,11 @@ fn a_paying_parent_does_not_carry_a_free_child() {
     let accepted =
         block_on_test(hub.accept_package_async(vec![cheap.clone(), paying.clone(), child(20_000)]))
             .expect("the child pays for its cheap parent");
-    assert_eq!(accepted.len(), 3);
+    assert_eq!(
+        accepted.package_floor_sat_kvb,
+        Some(hub.mempool_min_fee_sat_kvb())
+    );
+    assert_eq!(accepted.members.len(), 3);
 }
 
 /// `submitpackage` admits a 0-fee anchor parent beside the child that spends
@@ -6961,7 +6966,7 @@ fn script_admit_finishes_while_the_blocking_pool_is_parked() {
     let pkg = packaged
         .expect("package timed out while the blocking pool was parked")
         .expect("script package");
-    assert_eq!(pkg.len(), 2);
+    assert_eq!(pkg.members.len(), 2);
     let row = tested
         .expect("test accept timed out while the blocking pool was parked")
         .expect("script test accept");
@@ -7006,7 +7011,7 @@ async fn package_admit_waits_on_the_store_budget() {
         .expect("package finished")
         .expect("package task")
         .expect("package admit");
-    assert_eq!(accepted.len(), 2);
+    assert_eq!(accepted.members.len(), 2);
     assert!(hub.contains(&parent_id));
 }
 
@@ -8008,7 +8013,8 @@ fn cpfp_package_meters_the_chunk_once() {
 
     let (_dir, hub) = open_relay_hub(Arc::clone(&q));
     let accepted = block_on_test(hub.accept_package_async(vec![parent.clone(), child.clone()]))
-        .expect("package");
+        .expect("package")
+        .members;
     assert_eq!(accepted.len(), 2);
     let child_id = child.compute_txid();
     let parent_res = accepted
@@ -12572,7 +12578,7 @@ fn pair_child_is_not_charged_for_parents_replaced_conflict() {
     let c_id = c.compute_txid();
     let admitted = block_on_test(hub.accept_package_async(vec![p, c]))
         .expect("child should not be charged for X replaced by parent");
-    assert_eq!(admitted.len(), 2);
+    assert_eq!(admitted.members.len(), 2);
     assert!(!hub.contains(&x_id));
     assert!(hub.contains(&p_id));
     assert!(hub.contains(&c_id));
