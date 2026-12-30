@@ -164,6 +164,39 @@ fn rest_blockfilter_does_not_stamp_replacement_filter_on_reorg_and_stays_waterma
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `getrawtransaction` with a blockhash: a block that connects late counts,
+/// and a late reorg leaves the block off the chain with no times.
+fn assert_rawtx_in_block_follows_late_moves(ctx: &RpcContext) {
+    let hash_e = mine_one(ctx, "raw(59)");
+    let params = vec![
+        json!(block_coinbase_txid(ctx, &hash_e)),
+        json!(1),
+        json!(hash_e),
+    ];
+    let raw_e = || dispatch(ctx, "getrawtransaction", params.clone()).unwrap();
+    on_next_chain_view(ChainViewHookPoint::BeforeRecheck, |ctx: &RpcContext| {
+        let _ = mine_one(ctx, "raw(60)");
+    });
+    let extended = raw_e();
+    assert_eq!(extended["in_active_chain"], json!(true), "{extended}");
+    assert_eq!(extended["confirmations"], json!(2), "{extended}");
+    assert!(extended["blocktime"].is_u64(), "{extended}");
+    let target = hash_e.clone();
+    on_next_chain_view(
+        ChainViewHookPoint::BeforeRecheck,
+        move |ctx: &RpcContext| {
+            let _ = replace_tip(ctx, &target, "raw(61)");
+        },
+    );
+    let moved = raw_e();
+    assert_eq!(moved["blockhash"], json!(hash_e), "{moved}");
+    assert_eq!(moved["in_active_chain"], json!(false), "{moved}");
+    assert_eq!(moved["confirmations"], json!(0), "{moved}");
+    for field in ["blocktime", "time"] {
+        assert!(moved.get(field).is_none(), "{field}: {moved}");
+    }
+}
+
 #[test]
 fn getblockheader_mid_reorg_answers_for_requested_hash_and_uses_active_finish() {
     let (ctx, dir, _hub) = ctx_regtest_hub();
@@ -231,6 +264,8 @@ fn getblockheader_mid_reorg_answers_for_requested_hash_and_uses_active_finish() 
     assert_eq!(hdr_d["hash"], json!(hash_d), "{hdr_d}");
     assert_eq!(hdr_d["confirmations"], json!(-1), "{hdr_d}");
     assert!(hdr_d.get("nextblockhash").is_none(), "{hdr_d}");
+
+    assert_rawtx_in_block_follows_late_moves(&ctx);
 
     // Unreadable slots_around at ActiveAt::finish is -32603, not a disconnected header.
     let tip = dispatch(&ctx, "getbestblockhash", vec![]).unwrap();

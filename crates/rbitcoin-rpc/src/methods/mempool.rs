@@ -271,8 +271,8 @@ fn raw_tx_blockhash(params: &RpcParams) -> Result<Option<[u8; 32]>, Value> {
 
 struct RawTxBlock {
     header_fk: Fk,
-    active: bool,
-    height: Option<u32>,
+    /// The active chain's hold on the block, checked again before the reply.
+    view: Option<rbitcoin_query::ChainView>,
     timestamp: u32,
     hash: [u8; 32],
     fks: Vec<Fk>,
@@ -297,14 +297,13 @@ fn raw_tx_block(ctx: &RpcContext, hash: [u8; 32]) -> Result<RawTxBlock, Value> {
     if fks.is_empty() {
         return Err(missing());
     }
-    let active_view = q
+    let view = q
         .pin_chain_view_at(&hash)
         .map_err(misc)?
         .filter(|v| v.header_fk == header_fk);
     Ok(RawTxBlock {
         header_fk,
-        active: active_view.is_some(),
-        height: active_view.map(|v| v.height.0),
+        view,
         timestamp: header.timestamp,
         hash,
         fks,
@@ -551,9 +550,9 @@ fn getrawtransaction_in_block(
     hash: [u8; 32],
 ) -> Result<Value, Value> {
     let block = raw_tx_block(ctx, hash)?;
-    if let Some(height) = block.height {
+    if let Some(view) = &block.view {
         ctx.query
-            .require_seqsigwit_at(Height(height))
+            .require_seqsigwit_at(view.height)
             .map_err(|e| map_query(e, ERR_MISC, RAW_TX_BLOCK_UNAVAILABLE))?;
     }
     let Some(fk) = fk_in_block(ctx, &block.fks, &want)? else {
@@ -568,22 +567,26 @@ fn getrawtransaction_in_block(
     }
     let mut extra = serde_json::Map::new();
     extra.insert("in_mempool".into(), json!(false));
-    extra.insert("in_active_chain".into(), json!(block.active));
     extra.insert("blockhash".into(), json!(hash_hex_display(&block.hash)));
+    let mut obj = finish_verbose_tx(ctx, &tx, &want, fk, Some(block.header_fk), verbosity, extra)?;
+    // One sample after every read, so a reorg during the call cannot count
+    // confirmations on another branch.
+    let confirmations = match &block.view {
+        Some(view) => ctx
+            .confirm_active_view(view)
+            .map_err(|e| rpc_error(ERR_INTERNAL, e.to_string()))?
+            .map(|tail| tail.tip.saturating_sub(view.height.0).saturating_add(1)),
+        None => None,
+    };
+    obj["in_active_chain"] = json!(confirmations.is_some());
     // Off the active chain Core reports confirmations 0 and omits both
     // timestamps. getblock uses -1 for that same block.
-    if block.active {
-        let confirmations = match (block.height, ctx.query.tip_height()) {
-            (Some(h), Some(tip)) => i64::from(tip.0.saturating_sub(h).saturating_add(1)),
-            _ => 0,
-        };
-        extra.insert("confirmations".into(), json!(confirmations));
-        extra.insert("blocktime".into(), json!(block.timestamp));
-        extra.insert("time".into(), json!(block.timestamp));
-    } else {
-        extra.insert("confirmations".into(), json!(0));
+    obj["confirmations"] = json!(confirmations.unwrap_or(0));
+    if confirmations.is_some() {
+        obj["blocktime"] = json!(block.timestamp);
+        obj["time"] = json!(block.timestamp);
     }
-    finish_verbose_tx(ctx, &tx, &want, fk, Some(block.header_fk), verbosity, extra)
+    Ok(obj)
 }
 
 /// The active block that holds a transaction, its height, and the tip.
