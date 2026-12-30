@@ -309,6 +309,15 @@ fn rolled_segment_range_and_boundary_truncates() {
     fs::rename(&name, &aside).unwrap();
     fs::create_dir(&name).unwrap();
     assert!(t.truncate_above(Height(0)).is_err());
+    // Windows refuses to unlink an open file, so the pair was closed first.
+    #[cfg(target_os = "linux")]
+    for path in [&aside, &SpTweaksTable::seg_dirs(&dir).body_path(1)] {
+        let open = fs::read_dir("/proc/self/fd").unwrap().any(|fd| {
+            fd.and_then(|fd| fs::read_link(fd.path()))
+                .is_ok_and(|to| to == *path)
+        });
+        assert!(!open, "{} is still open", path.display());
+    }
     fs::remove_dir(&name).unwrap();
     // Half a pair is on disk, so nothing is written or cut until a reopen.
     for _ in 0..2 {
