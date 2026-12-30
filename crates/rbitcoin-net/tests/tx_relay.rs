@@ -2914,6 +2914,75 @@ fn local_and_pooled_child_max_fee_cap_checks() {
     );
 }
 
+/// Re-broadcasting an already-pooled high-fee tx via `broadcast_client_async`
+/// succeeds, and a high-sigop tx whose raw feerate exceeds `maxfeerate` but
+/// whose sigop-adjusted feerate is within `maxfeerate` is admitted (#3042).
+#[test]
+fn broadcast_client_pooled_high_fee_and_sigop_adjusted_max_fee() {
+    use bitcoin::opcodes::all::{OP_CHECKSIG, OP_ENDIF, OP_IF, OP_PUSHNUM_1};
+    use bitcoin::script::Builder;
+
+    let (_store, q, cbs) = pad_cbs(2);
+    let cap = rbitcoin_consensus::policy::DEFAULT_MAX_RAW_TX_FEE_SAT_KVB;
+    let (_dir, hub) = open_relay_hub(q);
+
+    // 1. Pooled high-fee tx re-broadcast returns InPool instead of max_fee.
+    let high = spend_true(cbs[0], 5_000_000, op_true_script());
+    assert!(
+        rbitcoin_consensus::policy::fee_exceeds_max(5_000_000, high.weight().to_wu(), cap),
+        "test tx fee must exceed default maxfeerate"
+    );
+    hub.admit(&high).expect("admit high-fee tx");
+    assert_eq!(
+        block_on(hub.broadcast_client_async(high)).expect("pooled high-fee rebroadcast"),
+        LocalBroadcast::InPool
+    );
+
+    // 2. High-sigop P2WSH spend: raw feerate > cap, sigop-adjusted feerate <= cap.
+    let mut b = Builder::new().push_opcode(OP_IF);
+    for _ in 0..80 {
+        b = b.push_opcode(OP_CHECKSIG);
+    }
+    let witness_script = b
+        .push_opcode(OP_ENDIF)
+        .push_opcode(OP_PUSHNUM_1)
+        .into_script();
+    let p2wsh = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
+    let parent = spend_true(cbs[1], 1_000, p2wsh);
+    let parent_val = parent.output[0].value.to_sat();
+    block_on(hub.accept_tx_from_async(parent.clone(), TxOrigin::Local)).expect("p2wsh parent");
+
+    let mut spend = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint::new(parent.compute_txid(), 0),
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness: bitcoin::Witness::from_slice(&[vec![], witness_script.to_bytes()]),
+        }],
+        output: vec![tx_out(parent_val, op_true_script())],
+    };
+    let raw_w = spend.weight().to_wu();
+    let adj_w = hub.sigops_adjusted_weight(&spend, &parent.output);
+    assert!(
+        adj_w > raw_w * 2,
+        "expected sigops adjustment: raw={raw_w} adj={adj_w}"
+    );
+    let fee_raw_over = (raw_w.div_ceil(4) * cap).div_ceil(1000) + 2_000;
+    let max_adj_fee = (adj_w.div_ceil(4) * cap) / 1000;
+    assert!(
+        fee_raw_over < max_adj_fee,
+        "test fee must sit between raw cap ({fee_raw_over}) and adj cap ({max_adj_fee})"
+    );
+    spend.output[0].value = Amount::from_sat(parent_val - fee_raw_over);
+    assert_eq!(
+        block_on(hub.broadcast_local_async(spend, Some(cap)))
+            .expect("sigop-adjusted feerate within cap must admit"),
+        LocalBroadcast::Admitted
+    );
+}
+
 /// Pricing one mempool input copies that output. It does not copy the
 /// parent's output vector.
 #[test]
@@ -2931,7 +3000,12 @@ fn fee_look_copies_one_output() {
     let watched = std::mem::size_of::<TxOut>() * n;
     let _ = crate::alloc_count::take_largest();
     crate::alloc_count::watch(watched);
-    let _ = rbitcoin_net::tx_fee_exceeds_max(&hub, &child, 10_000_000);
+    let _ = rbitcoin_net::package_tx_fee_exceeds_max(
+        &hub,
+        &child,
+        std::slice::from_ref(&child),
+        10_000_000,
+    );
     let hits = crate::alloc_count::take_hits();
     let largest = crate::alloc_count::take_largest();
     assert_eq!(

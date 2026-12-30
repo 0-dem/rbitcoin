@@ -543,6 +543,64 @@ async fn tcp_unsub_fees_package_and_shutdown() {
     handle.shutdown().await;
     assert_eq!(state.load(Ordering::SeqCst), LISTEN_OFF);
 
+    // Re-broadcasting a package containing an already-pooled high-fee tx must
+    // skip the maxfeerate preflight for that member (#3042).
+    {
+        use bitcoin::hashes::Hash;
+        use rbitcoin_query::TxApply;
+        use rbitcoin_store::{InputParent, InputRecord, OutputRecord, TxRecord};
+
+        let mut pad = pool_pad().await;
+        let mut cb1 = pad_coinbase(1, 0);
+        cb1.outputs = vec![OutputRecord::unspent(5_000_000, vec![0x51])];
+        let cb1_txid = cb1.tx.txid;
+        pad_block(&pad.q, 1, 0, &[cb1]);
+        let cb1_fk = pad.q.block_tx_fks(Height(1)).unwrap()[0];
+        let mut funding_txid = [0u8; 32];
+        funding_txid[0] = 0x6f;
+        let funding = TxApply {
+            tx: TxRecord {
+                txid: funding_txid,
+                version: 2,
+                locktime: 0,
+                input_count: 1,
+                output_count: 1,
+            },
+            inputs: vec![InputRecord {
+                prev_txid: cb1_txid,
+                parent: InputParent::Prevout {
+                    create_fk: cb1_fk,
+                    vout: 0,
+                },
+                sequence: u32::MAX,
+                script_sig: vec![],
+                witness: vec![],
+            }],
+            outputs: vec![OutputRecord::unspent(4_999_000, vec![0x51])],
+        };
+        pad_block(&pad.q, 2, 0, &[pad_coinbase(2, 0), funding]);
+        let funded = bitcoin::OutPoint {
+            txid: bitcoin::Txid::from_byte_array(funding_txid),
+            vout: 0,
+        };
+        let high = pad_spend(funded, 1_000);
+        let high_hex = rbitcoin_primitives::hex_encode(serialize(&high));
+        let high_id = high.compute_txid().to_string();
+        pad.mp.admit(&high).expect("admit high-fee tx");
+        let res = pad
+            .call(
+                1,
+                "blockchain.transaction.broadcast_package",
+                json!([[high_hex]]),
+            )
+            .await;
+        assert!(
+            res["error"].is_null() && res["result"].to_string().contains(&high_id),
+            "expected txid {high_id} in broadcast_package result: {res}"
+        );
+        pad.session.abort();
+    }
+
     let (dir, q) = tmp_store();
     let q = Arc::new(q);
     let mp = MempoolHub::open_with_weight(dir.join("mempool"), Arc::clone(&q), 0).unwrap();

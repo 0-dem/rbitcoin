@@ -4,9 +4,7 @@
 //! and Esplora all need the same answer.
 
 use bitcoin::{OutPoint, Transaction, TxOut};
-use rbitcoin_consensus::policy::{
-    fee_exceeds_max, feerate_exceeds_max, is_unspendable, modified_fee_sat,
-};
+use rbitcoin_consensus::policy::{feerate_exceeds_max, is_unspendable, modified_fee_sat};
 use rbitcoin_mempool::{check_transaction, UtxoProvider};
 
 use crate::MempoolHub;
@@ -60,29 +58,6 @@ fn prevout_txout(hub: &MempoolHub, op: &OutPoint) -> Option<TxOut> {
 /// spend into the fee cap and hides the script reject.
 fn spendable(out: TxOut) -> Option<TxOut> {
     (!is_unspendable(out.script_pubkey.as_bytes())).then_some(out)
-}
-
-fn tx_fee_sat_from_prevouts(hub: &MempoolHub, tx: &Transaction) -> TxFeeLook {
-    fold_tx_fee_sat(
-        tx.input
-            .iter()
-            .map(|inp| prevout_txout(hub, &inp.previous_output).map(|o| o.value.to_sat())),
-        tx_output_sum_sat(tx),
-    )
-}
-
-/// Core `BroadcastTransaction` compares only a valid tx with `max_tx_fee`.
-/// A tx that fails `CheckTransaction` or spends more than it has is left to
-/// admission, which names its real reason.
-#[doc(hidden)]
-pub fn tx_fee_exceeds_max(hub: &MempoolHub, tx: &Transaction, max_sat_kvb: u64) -> bool {
-    if check_transaction(tx, false).is_err() {
-        return false;
-    }
-    match tx_fee_sat_from_prevouts(hub, tx) {
-        TxFeeLook::Fee(fee) => fee_exceeds_max(fee, tx.weight().to_wu(), max_sat_kvb),
-        TxFeeLook::Overflow | TxFeeLook::MissingPrevout => false,
-    }
 }
 
 fn prevout_txout_in_package(

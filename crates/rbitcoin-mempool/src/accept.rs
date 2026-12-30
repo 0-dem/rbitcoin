@@ -832,6 +832,8 @@ pub struct PreparedAdmit {
     pub fee_delta: i64,
     incoming_delta: IncomingDelta,
     pub weight: u64,
+    /// Sigop-adjusted weight (`max(weight, sigop_cost * bytes_per_sigop)`).
+    pub adj_weight: u64,
     /// Full BIP16 + BIP141 sigop cost (Core ATMP `GetTransactionSigOpCost`).
     pub sigop_cost: u64,
     pub prevouts: Vec<TxOut>,
@@ -2166,6 +2168,7 @@ impl ActiveMempool {
             fee_delta,
             incoming_delta,
             weight,
+            adj_weight: adj,
             sigop_cost,
             prevouts,
             chain_coins,

@@ -6483,8 +6483,9 @@ impl MempoolHub {
     }
 
     /// An Electrum or Esplora client's broadcast: Core's `-27` for a tx whose
-    /// outputs are still coins, then the version and default max-fee checks
-    /// `sendrawtransaction` runs, else [`Self::broadcast_local_async`], with a
+    /// outputs are still coins, then the version check `sendrawtransaction`
+    /// runs, else [`Self::broadcast_local_async`] (which applies the default
+    /// max-fee cap after mempool membership and script validation), with a
     /// refusal answered as `sendrawtransaction` answers it. The caller holds a
     /// store budget ([`crate::with_store_budget`]).
     pub async fn broadcast_client_async(
@@ -6500,15 +6501,6 @@ impl MempoolHub {
         }
         if crate::test_accept::submit_tx_version_nonstandard(&tx) {
             return Err(BroadcastReject::version());
-        }
-        let hub = Arc::clone(self);
-        let fee_tx = tx.clone();
-        let over_max = crate::off_pool_budgeted(move || {
-            crate::fee_look::tx_fee_exceeds_max(&hub, &fee_tx, DEFAULT_MAX_RAW_TX_FEE_SAT_KVB)
-        })
-        .await;
-        if over_max {
-            return Err(BroadcastReject::max_fee());
         }
         self.broadcast_local_async(tx, Some(DEFAULT_MAX_RAW_TX_FEE_SAT_KVB))
             .await
@@ -6588,11 +6580,11 @@ impl MempoolHub {
                     .await;
             }
         };
-        // The preflight can miss a parent that is in the pool by the time
-        // prepare resolves it. The cap still applies before commit. A missing
-        // input never reaches here.
+        // Check `maxfeerate` against sigop-adjusted weight after duplicate /
+        // in-mempool detection, prepare, and script verification so already
+        // pooled txs succeed and invalid txs report their real reject reason.
         if let Some(max) = max_fee_sat_kvb {
-            if rbitcoin_consensus::policy::fee_exceeds_max(prep.fee_sat, prep.weight, max) {
+            if rbitcoin_consensus::policy::fee_exceeds_max(prep.fee_sat, prep.adj_weight, max) {
                 let hub = Arc::clone(self);
                 return crate::reactor::off_pool(move || {
                     let us = t0.elapsed().as_micros() as u64;

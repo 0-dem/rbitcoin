@@ -3934,6 +3934,9 @@ async fn admit_broadcast_package(
             txs_fee
                 .iter()
                 .find(|tx| {
+                    if mp_fee.contains(&tx.compute_txid()) {
+                        return false;
+                    }
                     let over = if tx
                         .input
                         .iter()
