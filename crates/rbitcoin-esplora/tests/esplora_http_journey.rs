@@ -749,8 +749,11 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
 
     let (st, mem) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/mempool")).await;
     assert_eq!(st, 200, "{mem}");
-    let mem_rows: Vec<Value> = serde_json::from_str(&mem).unwrap();
-    let first = mem_rows[0]["txid"].as_str().unwrap().to_string();
+    let mut desc: Vec<String> = admitted.iter().map(block_hash_hex).collect();
+    desc.sort_by(|a, b| b.cmp(a));
+    // `POST /scripthashes/txs` sorts display-hex DESC before truncating (#3092),
+    // so pick the top display-hex tx rather than single-script internal-txid order.
+    let first = desc[0].clone();
     let one = serde_json::to_vec(&json!([sh])).unwrap();
     let (st, page) = http_post(pad.addr, "/scripthashes/txs", &one).await;
     assert_eq!(st, 200, "{page}");
@@ -1015,6 +1018,143 @@ async fn multi_mempool_dedups_skips_and_caps_before_json_build() {
         1,
         "confirmed cursor on mixed scripts must skip all 61 mempool txs"
     );
+
+    handle.shutdown().await;
+}
+
+/// A single script with more than `MEMPOOL_TX_PAGE` mempool txs must be sorted
+/// by display-hex descending before truncating, and `?after_txid=` must still
+/// find cursors anywhere in that script's mempool set.
+#[tokio::test(flavor = "current_thread")]
+async fn multi_mempool_single_script_sorts_before_truncating() {
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::hashes::Hash;
+
+    let (dir, q) = temp_query("multi-mempool-single-sort");
+    let q = Arc::new(q);
+    let (hub, handle) = start_relay_esplora(&dir, &q).await;
+    let mut pad = HttpPad {
+        q,
+        hub,
+        addr: handle.local_addr,
+        cbs: Vec::new(),
+        hashes: Vec::new(),
+        tip_fk: Fk::NULL,
+    };
+    let (_, spk_a) = regtest_p2wpkh_sk(31);
+    let (_, spk_b) = regtest_p2wpkh_sk(32);
+    let sh_a = hex_encode(script_hash(spk_a.as_bytes()));
+    let sh_b = hex_encode(script_hash(spk_b.as_bytes()));
+
+    let mut fan_txid = [0u8; 32];
+    fan_txid[0] = 0x50;
+    fan_txid[31] = 0xbb;
+    let fan_tx = TxApply {
+        tx: TxRecord {
+            txid: fan_txid,
+            version: 2,
+            locktime: 0,
+            input_count: 1,
+            output_count: 65,
+        },
+        inputs: vec![InputRecord {
+            prev_txid: [0u8; 32],
+            parent: rbitcoin_store::InputParent::Coinbase,
+            sequence: u32::MAX,
+            script_sig: vec![],
+            witness: vec![],
+        }],
+        outputs: (0..65)
+            .map(|_| OutputRecord::unspent(5_000_000, vec![0x51]))
+            .collect(),
+    };
+    pad.connect(Vec::new());
+    let c_old = two_script_pay(0x51, spk_a.clone());
+    let c_old_id = block_hash_hex(&c_old.tx.txid);
+    pad.connect(vec![fan_tx, c_old]);
+
+    let mut mp_a = Vec::with_capacity(60);
+    for i in 0..60usize {
+        let tx = tx_v2(
+            vec![tx_in_rbf(bitcoin::Txid::from_byte_array(fan_txid), i as u32)],
+            vec![tx_out(5_000_000 - 2_000 - i as u64, spk_a.clone())],
+        );
+        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
+        assert_eq!(st, 200, "POST /tx a[{i}]: {body}");
+        mp_a.push(tx.compute_txid().to_string());
+    }
+    mp_a.sort_by(|a, b| b.cmp(a));
+
+    let single_body = serde_json::to_vec(&json!([&sh_a])).unwrap();
+    let (st, resp) = http_post(pad.addr, "/scripthashes/txs", &single_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(
+        txids_of(&resp),
+        mp_a[..handlers::MEMPOOL_TX_PAGE],
+        "page 1 for a single script with 60 mempool txs must return the top 50 display-hex DESC"
+    );
+
+    let cursor_1 = &mp_a[0];
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/scripthashes/txs?after_txid={cursor_1}"),
+        &single_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(
+        txids_of(&resp),
+        mp_a[1..=handlers::MEMPOOL_TX_PAGE],
+        "after_txid at the top mempool tx must return rows 1..=50"
+    );
+
+    let cursor_50 = &mp_a[handlers::MEMPOOL_TX_PAGE - 1];
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/scripthashes/txs?after_txid={cursor_50}"),
+        &single_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    let mut expected_p2 = mp_a[handlers::MEMPOOL_TX_PAGE..].to_vec();
+    expected_p2.push(c_old_id.clone());
+    assert_eq!(
+        txids_of(&resp),
+        expected_p2,
+        "after_txid at the 50th mempool tx must return the remaining 10 plus confirmed row"
+    );
+
+    // Add 5 mempool txs on a second script and verify merged pagination.
+    let mut all_mp = mp_a.clone();
+    for i in 0..5usize {
+        let tx = tx_v2(
+            vec![tx_in_rbf(
+                bitcoin::Txid::from_byte_array(fan_txid),
+                (60 + i) as u32,
+            )],
+            vec![tx_out(5_000_000 - 2_000 - i as u64, spk_b.clone())],
+        );
+        let (st, body) = http_post(pad.addr, "/tx", serialize_hex(&tx).as_bytes()).await;
+        assert_eq!(st, 200, "POST /tx b[{i}]: {body}");
+        all_mp.push(tx.compute_txid().to_string());
+    }
+    all_mp.sort_by(|a, b| b.cmp(a));
+    let pair_body = serde_json::to_vec(&json!([&sh_a, &sh_b])).unwrap();
+    let (st, resp) = http_post(pad.addr, "/scripthashes/txs", &pair_body).await;
+    assert_eq!(st, 200, "{resp}");
+    assert_eq!(txids_of(&resp), all_mp[..handlers::MEMPOOL_TX_PAGE]);
+
+    let cursor_50_all = &all_mp[handlers::MEMPOOL_TX_PAGE - 1];
+    let (st, resp) = http_post(
+        pad.addr,
+        &format!("/scripthashes/txs?after_txid={cursor_50_all}"),
+        &pair_body,
+    )
+    .await;
+    assert_eq!(st, 200, "{resp}");
+    let mut expected_all_p2 = all_mp[handlers::MEMPOOL_TX_PAGE..].to_vec();
+    expected_all_p2.push(c_old_id);
+    assert_eq!(txids_of(&resp), expected_all_p2);
 
     handle.shutdown().await;
 }

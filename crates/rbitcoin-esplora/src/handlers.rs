@@ -2520,16 +2520,34 @@ fn collect_multi_mempool(
     }
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
+    let cmp_desc =
+        |a: &([u8; 32], i64), b: &([u8; 32], i64)| b.0.iter().rev().cmp(a.0.iter().rev());
     for sh in scripts {
         let mut rows = read.pool_script_fees(sh);
-        rows.truncate(MEMPOOL_TX_PAGE);
+        // `pool_script_fees` is sorted by internal txid ASC; sort display-hex
+        // DESC before truncating so high-display-hex rows and cursors are kept.
+        rows.sort_by(cmp_desc);
+        if let Some(id) = after {
+            let start = rows.partition_point(|(txid, _)| {
+                txid.iter().rev().cmp(id.iter().rev()) == std::cmp::Ordering::Greater
+            });
+            rows.drain(..start);
+            let keep = if rows.first().is_some_and(|(txid, _)| *txid == id) {
+                MEMPOOL_TX_PAGE + 1
+            } else {
+                MEMPOOL_TX_PAGE
+            };
+            rows.truncate(keep);
+        } else {
+            rows.truncate(MEMPOOL_TX_PAGE);
+        }
         for (txid, fee) in rows {
             if seen.insert(txid) {
                 entries.push((txid, fee));
             }
         }
     }
-    entries.sort_by(|a, b| b.0.iter().rev().cmp(a.0.iter().rev()));
+    entries.sort_by(cmp_desc);
     if let Some(id) = after {
         if let Some(pos) = entries.iter().position(|(txid, _)| *txid == id) {
             entries.drain(..=pos);
