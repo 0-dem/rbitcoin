@@ -251,22 +251,25 @@ impl SegDirs {
     /// before the last kept pair is cut: open counts slots across the pairs,
     /// so a later pair left with rows would move onto the cut heights.
     ///
-    /// Each pair is emptied before its files are unlinked, and its names are
-    /// gone from the disk before the next pair's go. A crash or an error
-    /// leaves whole pairs, then at most one that holds no row. After an error
-    /// that pair stays last and poisoned: every write refuses until open has
-    /// looked at what is left of it.
+    /// Each pair is emptied, closed and then unlinked, and its names are gone
+    /// from the disk before the next pair's go. A crash or an error leaves
+    /// whole pairs, then at most one that holds no row. After a failed unlink
+    /// the pair before it is poisoned: every write refuses until open has
+    /// looked at what is left on disk.
     pub fn drop_after(&self, segs: &mut Vec<SegPair>, keep: usize) -> Result<(), StoreError> {
         while segs.len() > keep {
-            let last = segs.len() - 1;
-            let pair = &mut segs[last];
+            let Some(pair) = segs.last_mut() else { break };
             pair.cut_to(0, 0, FILE_HEADER_LEN as u64)?;
-            if let Err(e) = self.unlink(pair.file_id) {
-                pair.idx.poison();
-                pair.body.poison();
+            let file_id = pair.file_id;
+            // Close before unlink: Windows can refuse to remove an open file.
+            segs.pop();
+            if let Err(e) = self.unlink(file_id) {
+                if let Some(kept) = segs.last() {
+                    kept.idx.poison();
+                    kept.body.poison();
+                }
                 return Err(e);
             }
-            segs.pop();
         }
         Ok(())
     }
