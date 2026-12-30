@@ -114,9 +114,7 @@ pub use compact::{
 pub use ephemeral::spawn_isolated_broadcast_loop;
 pub use error::NetError;
 pub use eviction::{select_inbound_eviction, InboundEvictCandidate};
-pub use fee_look::{
-    fold_tx_fee_sat, package_tx_fee_exceeds_max, tx_fee_exceeds_max, tx_output_sum_sat, TxFeeLook,
-};
+pub use fee_look::{fold_tx_fee_sat, package_tx_fee_exceeds_max, tx_output_sum_sat, TxFeeLook};
 pub use i2p_sam::{
     i2p_addr_from_sam_b64, I2pBackoff, I2pKeeper, I2pSam, SAM_RETRY, SAM_RETRY_TEST,
 };

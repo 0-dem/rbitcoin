@@ -4133,12 +4133,36 @@ fn chain_ops_maxfeerate(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     ctx.mempool
         .admit(&spend)
         .expect("P2P/admit path is not capped by RPC maxfeerate");
+    // Re-broadcasting an already-pooled high-fee tx must succeed even with default maxfeerate.
+    let rebroadcast = rpc_ok(ctx, "sendrawtransaction", vec![json!(hex.clone())]);
+    assert_eq!(
+        rebroadcast.as_str(),
+        Some(spend.compute_txid().to_string().as_str()),
+        "re-broadcast of pooled high-fee tx must skip maxfeerate: {rebroadcast}"
+    );
     let ok = rpc_ok(ctx, "sendrawtransaction", vec![json!(hex.clone()), json!(0)]);
     assert!(ok.as_str().is_some(), "{ok}");
     let over = assert_err_code(ctx, "sendrawtransaction", vec![json!(hex), json!(1)], ERR_INVALID_PARAMETER);
     assert_eq!(
         over["message"],
         "Fee rates larger than or equal to 1BTC/kvB are not accepted"
+    );
+
+    // An invalid (non-final) high-fee tx must report its real rejection reason, not maxfeerate.
+    let nonfinal_h = cbs.take();
+    let (_, mut nonfinal_tx) = spend_generated_coinbase(ctx, nonfinal_h, 1_000, true_spk());
+    nonfinal_tx.input[0].sequence = bitcoin::Sequence(0);
+    nonfinal_tx.lock_time = bitcoin::absolute::LockTime::from_height(500_000).unwrap();
+    let nonfinal_hex = bitcoin::consensus::encode::serialize_hex(&nonfinal_tx);
+    let nf_err = assert_err_code(
+        ctx,
+        "sendrawtransaction",
+        vec![json!(nonfinal_hex)],
+        ERR_VERIFY_REJECTED,
+    );
+    assert!(
+        nf_err["message"].as_str().unwrap_or("").contains("non-final"),
+        "expected non-final before maxfeerate, got {nf_err}"
     );
 
     let modest_at = |h: u32| {
@@ -4227,11 +4251,10 @@ fn pin_maxfeerate_core_rounding(ctx: &RpcContext, height: u32) {
     assert_eq!(ok, json!(tx.compute_txid().to_string()));
 }
 
-/// Core sizes the cap three ways. `sendrawtransaction` takes the base fee
-/// over BIP141 vsize, `testmempoolaccept` the base fee over sigop-adjusted
-/// vsize, and `submitpackage` the modified fee over sigop-adjusted vsize.
+/// `sendrawtransaction` and `testmempoolaccept` take the base fee over
+/// sigop-adjusted vsize (`BroadcastTransaction`), and `submitpackage` takes
+/// the modified fee over sigop-adjusted vsize.
 fn pin_maxfeerate_size_and_fee_basis(ctx: &RpcContext, height: u32) {
-    
     let cb = generated_coinbase_value(ctx, height);
     let mut tx = spend_generated_coinbase(ctx, height, 0, true_spk()).1;
     // OP_0 OP_0 OP_0 OP_NOP OP_CHECKMULTISIG OP_1: 20 legacy sigops each,
@@ -4247,8 +4270,13 @@ fn pin_maxfeerate_size_and_fee_basis(ctx: &RpcContext, height: u32) {
     let hex = tx_hex(&tx);
     let txid = tx.compute_txid().to_string();
     let rate = json!("0.00001");
-    let e = dispatch(ctx, "sendrawtransaction", vec![json!(hex), rate.clone()]).unwrap_err();
-    assert_eq!(e["code"], ERR_VERIFY_ERROR, "BIP141 vsize: {e}");
+    let e = dispatch(
+        ctx,
+        "sendrawtransaction",
+        vec![json!(hex), json_num("0.00000999")],
+    )
+    .unwrap_err();
+    assert_eq!(e["code"], ERR_VERIFY_ERROR, "sigop-adjusted vsize: {e}");
     let tma = rpc_ok(ctx, "testmempoolaccept", vec![json!([hex]), rate.clone()]);
     assert_eq!(tma[0]["allowed"], true, "adjusted vsize: {tma}");
     assert_eq!(tma[0]["fees"]["base"], sat_btc_json(4_000), "{tma}");

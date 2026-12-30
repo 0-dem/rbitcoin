@@ -928,7 +928,8 @@ pub async fn sendrawtransaction_async(
         rbitcoin_net::heavy_off_reactor(hex.len(), move || decode_sendraw_tx_hex(&hex)).await?;
     let mp = Arc::clone(&ctx.mempool);
     reject_burn_over_max(&tx, max_burn)?;
-    // Core checks burn, then CoinsTip, then version and max fee.
+    // Core checks burn, then CoinsTip, then version; `maxfeerate` runs inside
+    // admission after mempool membership, prepare, and script verification.
     let ctx_coins = Arc::clone(ctx);
     let tx_coins = tx.clone();
     rbitcoin_net::off_pool_budgeted(move || {
@@ -937,16 +938,6 @@ pub async fn sendrawtransaction_async(
     .await?;
     if submit_tx_version_nonstandard(&tx) {
         let reject = rbitcoin_net::BroadcastReject::version();
-        return Err(rpc_error(reject.code, reject.message));
-    }
-    let mp_fee = Arc::clone(&mp);
-    let tx_fee = tx.clone();
-    if rbitcoin_net::off_pool_budgeted(move || {
-        rbitcoin_net::tx_fee_exceeds_max(&mp_fee, &tx_fee, max_feerate)
-    })
-    .await
-    {
-        let reject = rbitcoin_net::BroadcastReject::max_fee();
         return Err(rpc_error(reject.code, reject.message));
     }
     let ctx_done = Arc::clone(ctx);

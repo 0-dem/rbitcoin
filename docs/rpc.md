@@ -408,7 +408,7 @@ Invalid hex or bytes are `-22`: `TX decode failed. Make sure the tx has at least
 
 Archive-only after invalidate is not already-known. RPC-submit only: `maxfeerate` is Core **BTC/kvB**, a number or string (default **0.10**; `0` unlimited; `>= 1` is `-8`). It and `maxburnamount` parse like Core `AmountFromValue`: exponent forms such as `1e-05` are read, and a bad or negative amount is `-3`.
 
-`sendrawtransaction` caps the base fee at that rate times BIP141 vsize, rounded up to a whole sat (Core `GetFee`). `testmempoolaccept` does the same over sigop-adjusted vsize. `submitpackage` compares each member's modified fee over its sigop-adjusted vsize with the rate, unrounded.
+`sendrawtransaction` and `testmempoolaccept` cap the base fee at that rate times sigop-adjusted vsize, rounded up to a whole sat (Core `GetFee`). `submitpackage` compares each member's modified fee over its sigop-adjusted vsize with the rate, unrounded.
 
 `sendrawtransaction` also takes the pre-0.19 boolean `allowhighfees` in that slot (`true` unlimited, `false` the default). Btcd `rpcclient` sends it because `/rbitcoin:` sorts below its `0.19.0` subversion check. sendraw over-cap is `-25` configured-max text. `testmempoolaccept` reject-reason stays `max-fee-exceeded`.
 
