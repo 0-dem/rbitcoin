@@ -1392,10 +1392,6 @@ pub(crate) fn drop_dead_path(st: &mut IbdWorkState, query: &rbitcoin_query::Quer
     st.clear_path_above(keep);
     let _ = query.block_queue_dequeue_above(keep);
     st.quiesce_plan();
-    st.max_ready_height = st.max_ready_height.min(keep);
-    let next = keep.saturating_add(1);
-    st.densify_scan_lo = st.densify_scan_lo.min(next);
-    st.densify_ready_through = st.densify_ready_through.min(next);
     st.header_walk.reserved = None;
     st.header_walk.walk_quiet.clear();
     st.header_walk.emptied.clear();
@@ -1972,6 +1968,20 @@ fn drop_queue_above(st: &mut IbdWorkState, height: u32, keep: &HashSet<BlockHash
     }
     let drop: Vec<BlockHash> = drop.into_iter().collect();
     forget_queue_hashes(st, &drop);
+    lower_path_marks(st, height, keep);
+}
+
+fn lower_path_marks(st: &mut IbdWorkState, height: u32, keep: &HashSet<BlockHash>) {
+    let ordered_keep = keep
+        .iter()
+        .filter(|h| st.ordered_set.contains(*h))
+        .filter_map(|h| st.hash_height.get(h).copied())
+        .fold(height, u32::max);
+    st.max_ordered_height = st.max_ordered_height.min(ordered_keep);
+    st.max_ready_height = st.max_ready_height.min(height);
+    let next = height.saturating_add(1);
+    st.densify_scan_lo = st.densify_scan_lo.min(next);
+    st.densify_ready_through = st.densify_ready_through.min(next);
 }
 
 /// One header the walk already knows, before the store fallback.

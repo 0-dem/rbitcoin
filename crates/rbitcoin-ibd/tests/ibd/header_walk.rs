@@ -9472,3 +9472,73 @@ fn blocks_inv_skips_header_store_when_height_index_lags() {
         "BlocksInv must not touch the header store when the RAM height index lags"
     );
 }
+
+#[test]
+fn fork_switch_above_tip_lowers_path_marks() {
+    let (_dir, hub, gen) = hw_hub("fork-switch-marks");
+    let a1 = mine(gen, 1);
+    let a2 = mine(a1.block_hash(), 2);
+    let a3 = mine(a2.block_hash(), 3);
+    let a4 = mine(a3.block_hash(), 4);
+    let a5 = mine(a4.block_hash(), 5);
+    let a6 = mine(a5.block_hash(), 6);
+    let b2 = mine(a1.block_hash(), 202);
+    let b3 = mine(b2.block_hash(), 203);
+
+    let (peer, _rx) = slot(0);
+    let mut st = IbdWorkState::new(vec![peer], Some(gen), Some(0));
+    assert!(send_getheaders(&mut st, &hub).unwrap());
+    apply(&mut st, &hub, 0, vec![a1, a2, a3, a4, a5, a6]);
+    st.max_ready_height = 6;
+    st.densify_scan_lo = 7;
+    st.densify_ready_through = 7;
+
+    let mut raw_work = [0u8; 32];
+    raw_work[31] = 20;
+    let heavier = Work::from_be_bytes(raw_work);
+    adopt_heavier(&mut st, &hub, a1.block_hash(), &[b2, b3], heavier, None);
+    assert_eq!(
+        st.max_ready_height, 1,
+        "adopt_heavier lowers max_ready_height"
+    );
+    assert_eq!(
+        st.max_ordered_height, 1,
+        "adopt_heavier lowers max_ordered_height when new branch is not yet ordered"
+    );
+    assert_eq!(st.densify_scan_lo, 2);
+    assert_eq!(st.densify_ready_through, 2);
+    assert!(
+        walk_ahead_of_stored(&st),
+        "walk tip at 3 must remain ahead of lowered max_ordered_height"
+    );
+
+    // When kept headers are already ordered at height 3, max_ordered_height
+    // clamps to 3 while ready/densify marks still clamp to the fork height.
+    st.ordered.push_back(b2.block_hash());
+    st.ordered.push_back(b3.block_hash());
+    st.ordered_set.insert(b2.block_hash());
+    st.ordered_set.insert(b3.block_hash());
+    st.hash_height.insert(b2.block_hash(), 2);
+    st.hash_height.insert(b3.block_hash(), 3);
+    st.max_ordered_height = 6;
+    st.max_ready_height = 6;
+    st.densify_scan_lo = 7;
+    st.densify_ready_through = 7;
+    adopt_heavier(&mut st, &hub, a1.block_hash(), &[b2, b3], heavier, None);
+    assert_eq!(st.max_ordered_height, 3);
+    assert_eq!(st.max_ready_height, 1);
+    assert_eq!(st.densify_scan_lo, 2);
+    assert_eq!(st.densify_ready_through, 2);
+
+    // rewind_to above the confirmed tip lowers all four marks to the retained height.
+    st.max_ordered_height = 6;
+    st.max_ready_height = 6;
+    st.densify_scan_lo = 7;
+    st.densify_ready_through = 7;
+    rewind_to(&mut st, &hub, 1, Some(b3.block_hash()));
+    let keep = st.header_walk.tip_height();
+    assert_eq!(st.max_ordered_height, keep);
+    assert_eq!(st.max_ready_height, keep);
+    assert_eq!(st.densify_scan_lo, keep + 1);
+    assert_eq!(st.densify_ready_through, keep + 1);
+}
