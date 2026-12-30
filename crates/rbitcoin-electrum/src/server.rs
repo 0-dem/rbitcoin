@@ -4084,7 +4084,8 @@ fn read_at_view(
         }
         "blockchain.scripthash.listunspent" => {
             let sh = param_scripthash(params, 0)?;
-            let u = crate::unspent::scripthash_utxos(read, &sh, sh_join).map_err(store_err)?;
+            let u =
+                crate::unspent::scripthash_utxos(read, &sh, sh_join, true).map_err(store_err)?;
             Ok(u.iter()
                 .map(|x| {
                     json!({
