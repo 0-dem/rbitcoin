@@ -851,6 +851,77 @@ fn truc_sibling_eviction() {
     );
 }
 
+/// A reorg can put a version-3 parent back above two children. A new child
+/// then has to replace both: Core stops at the first one it conflicts with
+/// and leaves the parent with two.
+#[test]
+fn truc_child_after_a_reorg_replaces_every_child() {
+    let dir = tmp_dir();
+    let (ops, chain) = chain_coins(&[500_000, 500_000]);
+    let mut mp = ActiveMempool::open_or_create(&dir).unwrap();
+    let mut under_returned_parent = |op, second_spends_first: bool| {
+        let parent = ver_tx(&[op], 3, vec![pay(200_000), pay(200_000)]);
+        let mut confirmed = MapUtxoProvider {
+            map: chain.map.clone(),
+        };
+        for vout in 0..2 {
+            confirmed
+                .map
+                .insert(out_of(&parent, vout), coin(pay(200_000)));
+        }
+        let first = ver_tx(&[out_of(&parent, 0)], 3, vec![pay(190_000)]);
+        let mut spends = vec![out_of(&parent, 1)];
+        if second_spends_first {
+            spends.push(out_of(&first, 0));
+        }
+        let second = ver_tx(&spends, 3, vec![pay(190_000 * spends.len() as u64)]);
+        for child in [&first, &second] {
+            mp.accept_tx(child, &confirmed, TIP_OK).unwrap();
+        }
+        mp.accept_tx(&parent, &chain, TIP_OK)
+            .expect("the disconnected parent returns");
+        let children = |mp: &ActiveMempool| {
+            mp.graph
+                .get(&parent.compute_txid())
+                .unwrap()
+                .children
+                .clone()
+        };
+        let two = BTreeSet::from([first.compute_txid(), second.compute_txid()]);
+        assert_eq!(children(&mp), two);
+
+        let one = ver_tx(&[out_of(&parent, 0)], 3, vec![pay(100_000)]);
+        let admitted = mp.accept_tx(&one, &chain, TIP_OK);
+        if second_spends_first {
+            admitted.expect("the other child goes with the one it spends");
+            assert_eq!(children(&mp), BTreeSet::from([one.compute_txid()]));
+            return;
+        }
+        assert_truc_violation(admitted);
+        assert_eq!(children(&mp), two);
+        // An earlier member of the same package replaces the first child.
+        let mut earlier = TestedMembers::default();
+        earlier.note_replaced([first.compute_txid()]);
+        let staged = PrepareOpts {
+            tested: Some(Arc::new(earlier)),
+            ..prepare_opts(false)
+        };
+        let other = ver_tx(&[out_of(&parent, 1)], 3, vec![pay(100_000)]);
+        mp.prepare_admit(&other, &chain, TIP_OK, staged)
+            .expect("only the child it replaces is left");
+        let both = ver_tx(
+            &[out_of(&parent, 0), out_of(&parent, 1)],
+            3,
+            vec![pay(300_000)],
+        );
+        mp.accept_tx(&both, &chain, TIP_OK)
+            .expect("one child that replaces both");
+        assert_eq!(children(&mp), BTreeSet::from([both.compute_txid()]));
+    };
+    under_returned_parent(ops[0], false);
+    under_returned_parent(ops[1], true);
+}
+
 /// Sibling eviction requires Core's absolute replacement fee (not RBFR), and a
 /// failed package put-back must not re-evict the restored sibling.
 #[test]

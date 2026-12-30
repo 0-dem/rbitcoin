@@ -2847,6 +2847,9 @@ impl ActiveMempool {
     /// sibling can be evicted: the parent's only descendant, with no other
     /// unconfirmed ancestor.
     ///
+    /// Unlike Core, a child of a parent that a reorg left with several
+    /// children must replace all of them, not any one.
+    ///
     /// Runs under the commit lock, so two children staged together cannot
     /// both pass against a parent that has neither yet.
     fn check_truc(
@@ -2892,16 +2895,18 @@ impl ActiveMempool {
         if !entry.parents.is_empty() {
             return Err(VIOLATION);
         }
-        let child_replaced = entry
-            .children
-            .iter()
-            .any(|c| scan.direct_conflicts.contains(c));
-        if entry.children.is_empty() || child_replaced {
+        // Those an earlier member of the package replaces are already gone.
+        let children: BTreeSet<Txid> = &entry.children - &tested.replaced;
+        if children.is_empty() {
+            return Ok(None);
+        }
+        let direct: Vec<Txid> = scan.direct_conflicts.iter().copied().collect();
+        if children.is_subset(&self.graph.conflict_set(&direct)) {
             return Ok(None);
         }
         // Core: the parent's descendant count is 2 and the sibling's
         // ancestor count is 2. More is only possible after a reorg.
-        let mut children = entry.children.iter();
+        let mut children = children.iter();
         let (Some(sibling), None) = (children.next(), children.next()) else {
             return Err(VIOLATION);
         };
