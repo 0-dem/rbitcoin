@@ -6,4 +6,4 @@ Fixed
   refused package answered a JSON-RPC error. It now answers
   `{"success": true}`, or `{"success": false, "errors": [{"txid", "error"}]}`
   naming the member that failed (every member when the package fails as a
-  whole). The `verbose` reply is unchanged.
+  whole).

@@ -1955,10 +1955,17 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         Some("success"),
         "{packed}"
     );
+    let row = &packed["result"]["tx-results"][pkg.compute_wtxid().to_string()];
+    assert_eq!(row["txid"], pkg.compute_txid().to_string(), "{packed}");
+    assert_eq!(row["vsize_bip141"], pkg.vsize(), "{packed}");
+    assert_eq!(row["fees"]["base"].to_string(), "0.00001000", "{packed}");
+    assert_eq!(packed["result"]["replaced-transactions"], json!([]));
     assert!(
         mp.is_local_origin(&pkg.compute_txid()),
         "broadcast_package is a local submit"
     );
+    // With `verbose` a refused package is Core's `submitpackage` object too.
+    let refused_row = |tx: &bitcoin::Transaction, error: &str| json!({"txid": tx.compute_txid().to_string(), "error": error});
     let pkg_out = bitcoin::OutPoint::new(pkg.compute_txid(), 0);
     let child = |value| {
         rbitcoin_consensus::testutil::tx_v2(
@@ -2006,25 +2013,47 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         ]),
     )
     .await;
-    assert_eq!(conflict_verbose["error"]["code"], 2, "{conflict_verbose}");
+    let unvalidated = "package-not-validated";
     assert_eq!(
-        conflict_verbose["error"]["message"], "conflict-in-package",
+        conflict_verbose["result"],
+        json!({
+            "package_msg": "conflict-in-package",
+            "tx-results": {
+                first_child.compute_wtxid().to_string(): refused_row(&first_child, unvalidated),
+                second_child.compute_wtxid().to_string(): refused_row(&second_child, unvalidated),
+            },
+            "replaced-transactions": [],
+        }),
         "{conflict_verbose}"
     );
-    let mut pkg_bad_version = pkg.clone();
-    pkg_bad_version.version = TxVersion::non_standard(4);
-    let bad_version_hex = bitcoin::consensus::encode::serialize_hex(&pkg_bad_version);
-    let pkg_bad_version = rpc(
+    let mut bad_version = pkg.clone();
+    bad_version.version = TxVersion::non_standard(4);
+    bad_version.input[0].witness.push([1]);
+    let bad_version_hex = bitcoin::consensus::encode::serialize_hex(&bad_version);
+    let bad_version_verbose = rpc(
         &mut stream,
         61,
         "blockchain.transaction.broadcast_package",
-        json!([[bad_version_hex], true]),
+        json!([
+            [
+                bad_version_hex,
+                bitcoin::consensus::encode::serialize_hex(&first_child)
+            ],
+            true
+        ]),
     )
     .await;
-    assert_eq!(pkg_bad_version["error"]["code"], 2, "{pkg_bad_version}");
     assert_eq!(
-        pkg_bad_version["error"]["message"], "version",
-        "{pkg_bad_version}"
+        bad_version_verbose["result"],
+        json!({
+            "package_msg": "transaction failed",
+            "tx-results": {
+                bad_version.compute_wtxid().to_string(): refused_row(&bad_version, "version"),
+                first_child.compute_wtxid().to_string(): refused_row(&first_child, unvalidated),
+            },
+            "replaced-transactions": [],
+        }),
+        "{bad_version_verbose}"
     );
     let quiet_bad_version = rpc(
         &mut stream,
@@ -2037,9 +2066,9 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         quiet_bad_version["result"]["errors"][0]["error"], "version",
         "{quiet_bad_version}"
     );
-    let mut pkg_over_max = pkg.clone();
-    pkg_over_max.output[0].value = Amount::from_sat(1);
-    let over_max_hex = bitcoin::consensus::encode::serialize_hex(&pkg_over_max);
+    let mut over_max = pkg.clone();
+    over_max.output[0].value = Amount::from_sat(1);
+    let over_max_hex = bitcoin::consensus::encode::serialize_hex(&over_max);
     let pkg_over_max = rpc(
         &mut stream,
         62,
@@ -2047,10 +2076,9 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         json!([[over_max_hex], true]),
     )
     .await;
-    assert_eq!(pkg_over_max["error"]["code"], 2, "{pkg_over_max}");
     assert_eq!(
-        pkg_over_max["error"]["message"],
-        "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
+        pkg_over_max["result"]["tx-results"][over_max.compute_wtxid().to_string()],
+        refused_row(&over_max, "max feerate exceeded"),
         "{pkg_over_max}"
     );
     let past = rpc(
@@ -2166,6 +2194,60 @@ async fn electrum_leftover_mempool_does_not_double_count() {
         json!({"success": true}),
         "non-verbose package: {packed2}"
     );
+    // A parent that pays no fee enters at the rate of the pair.
+    let paid = pkg2.output[0].value.to_sat();
+    let any = bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+    let mut free = spend_of(&pkg2, paid);
+    free.output[0].script_pubkey = bitcoin::ScriptBuf::new_p2wsh(&any.wscript_hash());
+    let mut payer = spend_of(&free, paid - 5_000);
+    payer.input[0].witness.push(any);
+    let pair = [&free, &payer].map(bitcoin::consensus::encode::serialize_hex);
+    let paid_for = rpc(
+        &mut stream,
+        14,
+        "blockchain.transaction.broadcast_package",
+        json!([pair, true]),
+    )
+    .await;
+    assert_eq!(paid_for["result"]["package_msg"], "success", "{paid_for}");
+    let both = [&free, &payer].map(|tx| tx.compute_wtxid().to_string());
+    let sat_kvb = 5_000 * 1_000 / (free.vsize() + payer.vsize()) as u64;
+    for (tx, fee) in [(&free, "0.00000000"), (&payer, "0.00005000")] {
+        let fees = &paid_for["result"]["tx-results"][tx.compute_wtxid().to_string()]["fees"];
+        assert_eq!(fees["base"].to_string(), fee, "{paid_for}");
+        assert_eq!(fees["effective-includes"], json!(both), "{paid_for}");
+        assert_eq!(
+            fees["effective-feerate"].to_string(),
+            format!("0.{sat_kvb:08}"),
+            "{paid_for}"
+        );
+    }
+
+    // Each of this pair pays the floor alone. Their own entry raises it.
+    let floor = mp.mempool_min_fee_sat_kvb();
+    let at_floor = |parent: &bitcoin::Transaction| {
+        let value = parent.output[0].value.to_sat();
+        let vsize = spend_of(parent, value).vsize() as u64;
+        spend_of(parent, value - (vsize * floor).div_ceil(1_000))
+    };
+    let first = at_floor(&payer);
+    let second = at_floor(&first);
+    let room = bitcoin::policy::MAX_STANDARD_TX_WEIGHT as u64;
+    mp.set_max_weight(mp.weight_above_feerate(0) + room + first.weight().to_wu());
+    let pair = [&first, &second].map(bitcoin::consensus::encode::serialize_hex);
+    let alone = rpc(
+        &mut stream,
+        15,
+        "blockchain.transaction.broadcast_package",
+        json!([pair, true]),
+    )
+    .await;
+    assert!(mp.mempool_min_fee_sat_kvb() > floor);
+    for tx in [&first, &second] {
+        let wtxid = tx.compute_wtxid().to_string();
+        let fees = &alone["result"]["tx-results"][&wtxid]["fees"];
+        assert_eq!(fees["effective-includes"], json!([wtxid]), "{alone}");
+    }
 
     let pkg_txid = pkg.compute_txid().to_string();
     let verbose = rpc(

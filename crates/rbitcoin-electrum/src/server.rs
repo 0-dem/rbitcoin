@@ -9,7 +9,8 @@ use rbitcoin_consensus::ChainParams;
 use rbitcoin_net::RequestMeter;
 use rbitcoin_net::{
     joined_read, joined_read_at, joined_read_once, BlockingRegion, HoldWait, JoinedRead,
-    MempoolAnnounce, MempoolHub, PoolOutpoint, ReadRefused, TestAcceptRow, TestAcceptVerdict,
+    MempoolAnnounce, MempoolHub, PackageAdmitted, PoolOutpoint, ReadRefused, TestAcceptRow,
+    TestAcceptVerdict,
 };
 use rbitcoin_primitives::{Fk, Height};
 
@@ -3802,23 +3803,6 @@ fn broadcast_tx_from_params(
     decode_broadcast_tx(raw_hex)
 }
 
-fn package_broadcast_value(verbose: bool, accepted: &[rbitcoin_net::AcceptResult]) -> Value {
-    if !verbose {
-        return json!({ "success": true });
-    }
-    let mut tx_results = serde_json::Map::new();
-    for r in accepted {
-        tx_results.insert(
-            r.txid.to_string(),
-            json!({"txid": r.txid.to_string(), "allowed": true}),
-        );
-    }
-    json!({
-        "package_msg": "success",
-        "tx-results": tx_results,
-    })
-}
-
 /// Accept one raw tx, with script verify awaited on the connection task. A tx
 /// whose txid is already pooled answers the txid too. A refusal is the
 /// message `sendrawtransaction` gives, which electrs forwards from Core, at
@@ -3845,6 +3829,8 @@ pub(crate) async fn broadcast_raw_tx_async(
 struct PackageRefusal {
     member: Option<bitcoin::Txid>,
     message: String,
+    /// `submitpackage`'s words, where they are not `sendrawtransaction`'s.
+    in_package: Option<&'static str>,
 }
 
 impl PackageRefusal {
@@ -3852,6 +3838,7 @@ impl PackageRefusal {
         Self {
             member: Some(member.compute_txid()),
             message: reject.message,
+            in_package: None,
         }
     }
 }
@@ -3870,9 +3857,28 @@ fn package_refused_value(members: &[bitcoin::Txid], refusal: PackageRefusal) -> 
     json!({ "success": false, "errors": errors })
 }
 
+/// Core's `submitpackage` object, which Electrum 1.6 answers with `verbose`.
+fn package_verbose_value(
+    mp: &MempoolHub,
+    txs: &[bitcoin::Transaction],
+    admitted: &Result<PackageAdmitted, PackageRefusal>,
+) -> Value {
+    use rbitcoin_rpc::methods::mempool as rpc;
+    match admitted {
+        Ok(admitted) => rpc::submitpackage_accepted_result(mp, txs, admitted),
+        Err(refusal) => match refusal.member {
+            Some(member) => {
+                let error = refusal.in_package.unwrap_or(&refusal.message);
+                rpc::submitpackage_refused_result(txs, "transaction failed", Some((member, error)))
+            }
+            None => rpc::submitpackage_refused_result(txs, &refusal.message, None),
+        },
+    }
+}
+
 /// Accept a package, with each member's scripts awaited on the connection task.
-/// A refused package is a result with `success: false` (Electrum 1.6); with
-/// `verbose` it is the daemon error.
+/// A refused package is a result, not an error (Electrum 1.6). `verbose`
+/// picks the shape of the reply only.
 pub(crate) async fn broadcast_package_async(
     params: &Value,
     config: &ElectrumConfig,
@@ -3898,19 +3904,23 @@ pub(crate) async fn broadcast_package_async(
     let mp = mempool
         .ok_or_else(|| "mempool not available".to_string())?
         .clone();
-    let members: Vec<bitcoin::Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
-    match admit_broadcast_package(&mp, txs).await {
-        Ok(accepted) => Ok(package_broadcast_value(verbose, &accepted)),
-        Err(refusal) if verbose => Err(ReplyError::daemon(refusal.message)),
-        Err(refusal) => Ok(package_refused_value(&members, refusal)),
+    if verbose {
+        let admitted = admit_broadcast_package(&mp, txs.clone()).await;
+        let reply = move || package_verbose_value(&mp, &txs, &admitted);
+        return Ok(rbitcoin_net::off_pool(reply).await);
     }
+    let members: Vec<bitcoin::Txid> = txs.iter().map(|tx| tx.compute_txid()).collect();
+    Ok(match admit_broadcast_package(&mp, txs).await {
+        Ok(_) => json!({ "success": true }),
+        Err(refusal) => package_refused_value(&members, refusal),
+    })
 }
 
 /// The version and fee screens, then the atomic package admit.
 async fn admit_broadcast_package(
     mp: &Arc<MempoolHub>,
     txs: Vec<bitcoin::Transaction>,
-) -> Result<Vec<rbitcoin_net::AcceptResult>, PackageRefusal> {
+) -> Result<PackageAdmitted, PackageRefusal> {
     if let Some(tx) = txs
         .iter()
         .find(|tx| rbitcoin_net::submit_tx_version_nonstandard(tx))
@@ -3961,10 +3971,10 @@ async fn admit_broadcast_package(
     )
     .await;
     if let Some(tx) = over_max {
-        return Err(PackageRefusal::of(
-            &tx,
-            rbitcoin_net::BroadcastReject::max_fee(),
-        ));
+        return Err(PackageRefusal {
+            in_package: Some(rbitcoin_rpc::methods::mempool::SUBMITPACKAGE_OVER_MAX),
+            ..PackageRefusal::of(&tx, rbitcoin_net::BroadcastReject::max_fee())
+        });
     }
     let budget = mp.query.api_read_budget();
     rbitcoin_net::with_store_budget(budget, ApiSurface::Electrum, mp.accept_package_async(txs))
@@ -3972,6 +3982,7 @@ async fn admit_broadcast_package(
         .map_err(|r| PackageRefusal {
             member: r.member,
             message: rbitcoin_net::BroadcastReject::of(&r.error).message,
+            in_package: None,
         })
 }
 

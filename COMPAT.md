@@ -532,8 +532,9 @@ The `-27` test needs the tx index, as RPC's does.
 `broadcast_package` wraps `accept_package` (Electrum **1.6**; P2P BIP331 still Q-48).
 Without `verbose`, it answers the 1.6 dictionary: `{"success": true}`, or `{"success": false, "errors": [{"txid", "error"}]}` for a refused package.
 A refusal names the member whose own admit failed, and every member when the package fails as a whole.
+With `verbose`, it answers Core's `submitpackage` object, for a refused package too: `package_msg`, `tx-results` keyed by wtxid, and `replaced-transactions`.
+The package enters whole or not at all, with or without `verbose`, where Core can keep the members that pass alone. So when one member is refused, the others are `package-not-validated`.
 A malformed request, an over-size package, and a node with no mempool are still JSON-RPC errors.
-With `verbose`, a refusal is still the daemon error, and the accepted result is keyed by txid with `allowed`, not Core's `submitpackage` object.
 
 ### transaction.testmempoolaccept
 
@@ -604,7 +605,7 @@ Electrum 4.8 wallets speak 1.4–1.6; ElectrumX advertises 1.7.
 `scriptpubkey.*` still missing — do **not** advertise 1.7 yet.
 
 P2P BIP331 package messages remain **Q-48**. Local Electrum
-`broadcast_package` uses the same `accept_package` as Esplora.
+`broadcast_package` uses `accept_package`.
 
 ### Why `server.version` says electrs
 
