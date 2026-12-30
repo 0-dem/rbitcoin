@@ -64,16 +64,20 @@ impl Kept {
     }
 }
 
-/// A tx whose needs are all kept, ranked by the feerate of its chunk.
+/// A tx whose needs are all kept, ranked by chunk feerate, then pre-join
+/// linearization position, then smaller chunk size, then txid.
 struct Ready {
     rate: FeeFrac,
+    pos: usize,
     txid: Txid,
 }
 
 impl Ord for Ready {
     fn cmp(&self, other: &Self) -> Ordering {
         self.rate
-            .rank(&other.rate)
+            .cmp_rate(&other.rate)
+            .then_with(|| other.pos.cmp(&self.pos))
+            .then_with(|| self.rate.rank(&other.rate))
             .then_with(|| other.txid.cmp(&self.txid))
     }
 }
@@ -93,10 +97,13 @@ impl PartialEq for Ready {
 impl Eq for Ready {}
 
 impl TxGraph {
-    /// Core `TxGraph::Trim`: what to drop from the clusters that returning
-    /// txs joined past the limits, children first. The clusters from before
-    /// the join are merged best chunk first, each in its own mining order, so
-    /// the joined cluster is never linearized. Forgets the joins.
+    /// Drop excess txs from clusters that returning txs joined past the limits,
+    /// children first. Each pre-join cluster's chunks rank its txs (breaking
+    /// equal-feerate ties by that cluster's linearization position, then
+    /// smaller chunk size, then txid), while readiness and cluster merges
+    /// follow real mempool parent edges (rather than Core `TxGraph::Trim`'s
+    /// implicit linearization edges) so independent branches are not dropped
+    /// together. Forgets the joins.
     pub(crate) fn trim_joined(&mut self) -> Vec<Txid> {
         let seeds = std::mem::take(&mut self.over_limit);
         let mut seen = HashSet::new();
@@ -120,20 +127,15 @@ impl TxGraph {
     fn joined_excess(&self, members: &BTreeSet<Txid>) -> Vec<Txid> {
         let delta = |t: Txid| self.fee_delta(t);
         let mut rate = HashMap::new();
-        let mut needs: HashMap<Txid, Vec<Txid>> = HashMap::new();
-        let mut then: HashMap<Txid, Vec<Txid>> = HashMap::new();
-        let mut need = |parent: Txid, child: Txid| {
-            needs.entry(child).or_default().push(parent);
-            then.entry(parent).or_default().push(child);
-        };
+        let mut pos = HashMap::new();
         for t in members {
             if rate.contains_key(t) {
                 continue;
             }
             let part = self.unjoined_members(t);
             let order = self.linearize_delta(&part, &delta);
-            for w in order.windows(2) {
-                need(w[0], w[1]);
+            for (i, &txid) in order.iter().enumerate() {
+                pos.insert(txid, i);
             }
             for ch in self.chunkify_delta(&order, &delta) {
                 let ids = ch.txids.iter().copied().collect();
@@ -141,14 +143,26 @@ impl TxGraph {
                 rate.extend(ids.into_iter().map(|t| (t, FeeFrac::new(fee, ch.weight))));
             }
         }
-        for (parent, child) in &self.joins {
-            if members.contains(parent) && members.contains(child) {
-                need(*parent, *child);
+        // Use real mempool parent edges (which already include `self.joins`)
+        // rather than linearization order so independent branches are not
+        // coupled in readiness or union-find merges.
+        let mut needs: HashMap<Txid, Vec<Txid>> = HashMap::new();
+        let mut then: HashMap<Txid, Vec<Txid>> = HashMap::new();
+        for &child in members {
+            let Some(e) = self.entries.get(&child) else {
+                continue;
+            };
+            for &parent in &e.parents {
+                if members.contains(&parent) {
+                    needs.entry(child).or_default().push(parent);
+                    then.entry(parent).or_default().push(child);
+                }
             }
         }
         let mut left: HashMap<Txid, usize> = needs.iter().map(|(t, n)| (*t, n.len())).collect();
         let ready = |t: &Txid| Ready {
             rate: rate[t],
+            pos: pos[t],
             txid: *t,
         };
         let mut heap: BinaryHeap<Ready> = members

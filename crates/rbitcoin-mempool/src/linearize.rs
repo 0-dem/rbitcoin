@@ -59,6 +59,12 @@ impl FeeFrac {
         a > b
     }
 
+    /// Feerate only; equal rates tie regardless of size.
+    pub(crate) fn cmp_rate(&self, other: &Self) -> Ordering {
+        let (a, b) = self.cross(other);
+        a.cmp(&b)
+    }
+
     /// Core `operator<=>`: feerate first, then the smaller size wins a tie.
     pub fn rank(&self, other: &Self) -> Ordering {
         let (a, b) = self.cross(other);
