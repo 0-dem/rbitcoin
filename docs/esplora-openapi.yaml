@@ -621,7 +621,7 @@ paths:
     get:
       tags: [addresses]
       summary: Up to 50 txs in all, mempool first, then confirmed newest first
-      description: With `?asof=` or `?order=asc`, only the confirmed page (no mempool rows). `limit` sets the confirmed part.
+      description: With `?asof=` or `?order=asc`, only the confirmed page (no mempool rows). `limit` sets the confirmed part. Past 50 mempool rows, pass the 50th as `?after_txid=` for the rest.
       parameters:
         - { $ref: "#/components/parameters/Address" }
         - { $ref: "#/components/parameters/AfterTxid" }
@@ -638,7 +638,7 @@ paths:
     get:
       tags: [addresses]
       summary: Up to 50 txs in all, mempool first, then confirmed newest first
-      description: With `?asof=` or `?order=asc`, only the confirmed page (no mempool rows). `limit` sets the confirmed part.
+      description: With `?asof=` or `?order=asc`, only the confirmed page (no mempool rows). `limit` sets the confirmed part. Past 50 mempool rows, pass the 50th as `?after_txid=` for the rest.
       parameters:
         - { $ref: "#/components/parameters/Scripthash" }
         - { $ref: "#/components/parameters/AfterTxid" }
@@ -821,8 +821,8 @@ paths:
       tags: [addresses]
       summary: Merged tx page for several addresses
       description: |
-        At most 50 rows in all: mempool rows first (up to 50, merged from each
-        script's first 50), then merged confirmed rows, newest first. Continuing
+        At most 50 rows in all: mempool rows first (up to 50, merged across the
+        scripts), then merged confirmed rows, newest first. Continuing
         through mempool rows beyond 50 requires passing the 50th mempool txid as
         `?after_txid=` (a confirmed cursor skips mempool rows). Does **not**
         accept `?asof=` (404).
@@ -851,8 +851,8 @@ paths:
       tags: [addresses]
       summary: Merged tx page for several scripthashes
       description: |
-        At most 50 rows in all: mempool rows first (up to 50, merged from each
-        script's first 50), then merged confirmed rows, newest first. Continuing
+        At most 50 rows in all: mempool rows first (up to 50, merged across the
+        scripts), then merged confirmed rows, newest first. Continuing
         through mempool rows beyond 50 requires passing the 50th mempool txid as
         `?after_txid=` (a confirmed cursor skips mempool rows). Does **not**
         accept `?asof=` (404).
