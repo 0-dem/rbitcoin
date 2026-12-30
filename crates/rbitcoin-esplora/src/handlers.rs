@@ -2371,22 +2371,11 @@ pub fn combined_txs(
         if !cursor_is_known(read, after)? {
             return Ok(HistoryPage::CursorMissing);
         }
-        // A confirmed cursor is absent from this script's mempool index, so the
-        // chain page is read without mempool tx bodies. A cursor inside the first
-        // mempool page keeps only the rows after it. A mempool-only cursor past
-        // that page is not a chain cursor. A tx in the pool for some other script
-        // must not restart this script's first page.
-        let (pooled, chain_after) = match mempool_page(read, sh, after) {
-            MempoolPage::OnPage(rows) => (rows, None),
-            MempoolPage::PastPage => match after {
-                Some(id) if txid_on_chain(&st.query, &id)? => (Vec::new(), after),
-                _ => (Vec::new(), None),
-            },
-            MempoolPage::Absent => (Vec::new(), after),
-        };
-        let mut filter = spec.filter(chain_after);
+        read.pin(ChainViewKind::ScriptHash)?;
+        let mempool = mempool_page(read, &[*sh], after)?;
+        let mut filter = spec.filter(mempool.chain_after);
         filter.limit = Some(spec.limit.unwrap_or(TXS_PAGE));
-        history_page(st, read, sh, &filter, spec.limit, &pooled, client)
+        history_page(st, read, sh, &filter, spec.limit, &mempool.entries, client)
     });
     history_reply(read)
 }
@@ -2500,22 +2489,33 @@ fn accept_script_page<T>(
     Some(page.rows)
 }
 
-struct MultiMempoolPage {
+/// The mempool rows of one `/txs` page.
+struct MempoolPage {
+    /// Txid and fee, display-hex descending, at most [`MEMPOOL_TX_PAGE`].
     entries: Vec<([u8; 32], i64)>,
+    /// `after`, when it is a cursor into the confirmed rows. No mempool row
+    /// goes with it.
     chain_after: Option<[u8; 32]>,
 }
 
-fn collect_multi_mempool(
+/// The scripts' mempool rows after `after`, merged into one page.
+///
+/// A cursor that no script indexes in the pool, or that the pinned view
+/// already confirms, continues in the confirmed rows.
+fn mempool_page(
     read: &JoinedRead<'_>,
     scripts: &[[u8; 32]],
     after: Option<[u8; 32]>,
-) -> Result<MultiMempoolPage, rbitcoin_query::QueryError> {
+) -> Result<MempoolPage, rbitcoin_query::QueryError> {
+    let on_chain = |id| {
+        Ok(MempoolPage {
+            entries: Vec::new(),
+            chain_after: Some(id),
+        })
+    };
     if let Some(id) = after {
         if !scripts.iter().any(|sh| mempool_indexes(read, sh, &id)) {
-            return Ok(MultiMempoolPage {
-                entries: Vec::new(),
-                chain_after: Some(id),
-            });
+            return on_chain(id);
         }
     }
     let mut seen = HashSet::new();
@@ -2549,26 +2549,20 @@ fn collect_multi_mempool(
     }
     entries.sort_by(cmp_desc);
     if let Some(id) = after {
-        if let Some(pos) = entries.iter().position(|(txid, _)| *txid == id) {
-            entries.drain(..=pos);
-            entries.truncate(MEMPOOL_TX_PAGE);
-            return Ok(MultiMempoolPage {
-                entries,
-                chain_after: None,
-            });
-        }
-        let chain_after = if txid_on_chain(read.query(), &id)? {
-            Some(id)
-        } else {
-            None
+        let pos = entries.iter().position(|(txid, _)| *txid == id);
+        let confirmed = match (pos, read.view()) {
+            (Some(_), Some(view)) => tx_confirmed_at_view(read.query(), &id, &view)?,
+            (Some(_), None) => false,
+            // It left the pool since the index check.
+            (None, _) => txid_on_chain(read.query(), &id)?,
         };
-        return Ok(MultiMempoolPage {
-            entries: Vec::new(),
-            chain_after,
-        });
+        if confirmed {
+            return on_chain(id);
+        }
+        entries.drain(..pos.map_or(entries.len(), |pos| pos + 1));
     }
     entries.truncate(MEMPOOL_TX_PAGE);
-    Ok(MultiMempoolPage {
+    Ok(MempoolPage {
         entries,
         chain_after: None,
     })
@@ -2794,7 +2788,7 @@ pub fn multi_txs(
         if !cursor_is_known(read, after)? {
             return Ok(BulkPage::CursorMissing);
         }
-        let mempool = collect_multi_mempool(read, &scripts, after)?;
+        let mempool = mempool_page(read, &scripts, after)?;
         let Some(view) = view else {
             return if mempool.chain_after.is_some() {
                 Ok(BulkPage::CursorMissing)
@@ -2802,18 +2796,9 @@ pub fn multi_txs(
                 build_multi_mempool_rows(st, read, &mempool.entries).map(BulkPage::Rows)
             };
         };
-        let chain_after = match (mempool.chain_after, after) {
-            (Some(id), _) => Some(id),
-            (None, Some(id)) if tx_confirmed_at_view(&st.query, &id, view)? => Some(id),
-            _ => None,
-        };
-        let mut filter = multi_page_filter(chain_after, scripts.len());
+        let mut filter = multi_page_filter(mempool.chain_after, scripts.len());
         filter.limit = Some(TXS_PAGE);
-        let mut rows = if chain_after.is_none() {
-            build_multi_mempool_rows(st, read, &mempool.entries)?
-        } else {
-            Vec::new()
-        };
+        let mut rows = build_multi_mempool_rows(st, read, &mempool.entries)?;
         let rest = TXS_PAGE.saturating_sub(rows.len());
         if rest == 0 {
             // The mempool rows fill the page, so no chain is read.
@@ -3375,26 +3360,10 @@ pub fn mempool_txs_json(
     st: &AppState,
     sh: &[u8; 32],
 ) -> Result<Vec<Value>, rbitcoin_query::QueryError> {
-    joined_read(
-        &st.query,
-        st.mempool.as_deref(),
-        |read| match mempool_page(read, sh, None) {
-            MempoolPage::OnPage(rows) => mempool_rows_json(st, read, &rows),
-            MempoolPage::Absent | MempoolPage::PastPage => Ok(Vec::new()),
-        },
-    )?
-}
-
-/// Where `after` sits in this script's mempool index.
-#[doc(hidden)]
-pub enum MempoolPage {
-    /// Not in the index. The caller keeps `after` as a chain cursor.
-    Absent,
-    /// Txid and fee of the rows that stay on the page. A cursor on the page
-    /// is already dropped.
-    OnPage(Vec<([u8; 32], i64)>),
-    /// In the index, past the first [`MEMPOOL_TX_PAGE`] rows. No body loaded.
-    PastPage,
+    joined_read(&st.query, st.mempool.as_deref(), |read| {
+        let page = mempool_page(read, &[*sh], None)?;
+        mempool_rows_json(st, read, &page.entries)
+    })?
 }
 
 #[doc(hidden)]
@@ -3407,29 +3376,6 @@ pub fn mempool_indexes(read: &JoinedRead<'_>, sh: &[u8; 32], id: &[u8; 32]) -> b
 #[doc(hidden)]
 pub fn txid_on_chain(query: &Query, id: &[u8; 32]) -> Result<bool, rbitcoin_query::QueryError> {
     Ok(query.tx_fk_by_txid(id)?.is_some())
-}
-
-/// Mempool rows that stay on this `/txs` page.
-///
-/// A cursor outside the index loads nothing. A cursor on the first page
-/// keeps the tail. A cursor past that page loads nothing and is [`MempoolPage::PastPage`],
-/// so a mempool-only tx is not mistaken for a chain cursor.
-#[doc(hidden)]
-pub fn mempool_page(read: &JoinedRead<'_>, sh: &[u8; 32], after: Option<[u8; 32]>) -> MempoolPage {
-    if let Some(id) = after {
-        if !mempool_indexes(read, sh, &id) {
-            return MempoolPage::Absent;
-        }
-    }
-    let mut rows = read.pool_script_fees(sh);
-    rows.truncate(MEMPOOL_TX_PAGE);
-    if let Some(id) = after {
-        let Some(i) = rows.iter().position(|(txid, _)| *txid == id) else {
-            return MempoolPage::PastPage;
-        };
-        rows.drain(..=i);
-    }
-    MempoolPage::OnPage(rows)
 }
 
 /// [`push_mempool_tx_json`] for each row, in order.

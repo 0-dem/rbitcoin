@@ -694,10 +694,11 @@ async fn pruned_tail_is_partial_json(pad: &mut HttpPad) {
     assert_eq!((st, body.as_str()), (404, "pruned"), "unstamped pruned block");
 }
 
-/// A mempool-only cursor past the first 50 index rows is not a chain cursor.
-/// The confirmed page comes back, without that mempool tx.
+/// More than 50 mempool txs on one script page in one order, display-hex
+/// descending, on `GET` and `POST`. The 50th is the cursor to the rest, and
+/// the last is the cursor to the confirmed page.
 #[tokio::test(flavor = "current_thread")]
-async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
+async fn mempool_cursors_walk_one_script_past_the_first_page() {
     
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
@@ -726,8 +727,9 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
         assert_eq!(st, 200, "POST /tx {i}: {body}");
         admitted.push(tx.compute_txid().to_byte_array());
     }
-    admitted.sort_unstable();
-    let past = block_hash_hex(admitted.last().unwrap());
+    let mut desc: Vec<String> = admitted.iter().map(block_hash_hex).collect();
+    desc.sort_by(|a, b| b.cmp(a));
+    let past = desc.last().unwrap().clone();
     let (st, chain) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/chain?limit=50")).await;
     assert_eq!(st, 200, "{chain}");
     let (st, combined) =
@@ -735,26 +737,30 @@ async fn mempool_cursor_past_the_page_is_the_confirmed_page() {
     assert_eq!(st, 200, "{combined}");
     assert_eq!(
         combined, chain,
-        "a mempool cursor past the page is the confirmed page"
+        "the last mempool cursor is the confirmed page"
     );
-    let body = serde_json::to_vec(&json!([sh])).unwrap();
-    let (st, posted) = http_post(
-        pad.addr,
-        &format!("/scripthashes/txs?after_txid={past}"),
-        &body,
-    )
-    .await;
-    assert_eq!(st, 200, "{posted}");
-    assert!(!posted.contains(&past), "{posted}");
-
+    let one = serde_json::to_vec(&json!([sh])).unwrap();
+    let (on_page, more) = desc.split_at(handlers::MEMPOOL_TX_PAGE);
     let (st, mem) = http_get(pad.addr, &format!("/scripthash/{sh}/txs/mempool")).await;
     assert_eq!(st, 200, "{mem}");
-    let mut desc: Vec<String> = admitted.iter().map(block_hash_hex).collect();
-    desc.sort_by(|a, b| b.cmp(a));
-    // `POST /scripthashes/txs` sorts display-hex DESC before truncating (#3092),
-    // so pick the top display-hex tx rather than single-script internal-txid order.
+    assert_eq!(txids_of(&mem), on_page);
+    let mut second = more.to_vec();
+    second.extend(txids_of(&chain));
+    second.truncate(handlers::MEMPOOL_TX_PAGE);
+    for (after, want) in [
+        (String::new(), on_page),
+        (format!("?after_txid={}", on_page.last().unwrap()), &second),
+        (format!("?after_txid={past}"), &txids_of(&chain)),
+    ] {
+        let (st, got) = http_get(pad.addr, &format!("/scripthash/{sh}/txs{after}")).await;
+        assert_eq!(st, 200, "{got}");
+        assert_eq!(txids_of(&got), want, "GET {after}");
+        let (st, posted) =
+            http_post(pad.addr, &format!("/scripthashes/txs{after}"), &one).await;
+        assert_eq!(st, 200, "{posted}");
+        assert_eq!(posted, got, "POST {after} is the same page");
+    }
     let first = desc[0].clone();
-    let one = serde_json::to_vec(&json!([sh])).unwrap();
     let (st, page) = http_post(pad.addr, "/scripthashes/txs", &one).await;
     assert_eq!(st, 200, "{page}");
     let page_ids = txids_of(&page);
