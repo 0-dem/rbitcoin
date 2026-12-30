@@ -10,6 +10,9 @@ use rbitcoin_primitives::Height;
 
 #[doc(hidden)]
 pub const MAX_REST_HEADERS: u32 = 2000;
+/// Core `rest_headers` default count when `?count=` is omitted.
+#[doc(hidden)]
+pub const DEFAULT_REST_HEADERS: u32 = 5;
 #[doc(hidden)]
 pub const MAX_GETUTXOS: usize = 15;
 /// Core `MEMPOOL_HEIGHT`.
@@ -210,7 +213,7 @@ pub fn route(
         return blockhash_by_height(ctx, fmt, height);
     }
     if let Some(rest) = param.strip_prefix("headers/") {
-        return headers(ctx, fmt, rest);
+        return headers(ctx, fmt, rest, query);
     }
     if let Some(hash) = param.strip_prefix("block/notxdetails/") {
         return block(ctx, fmt, hash, 1);
@@ -279,13 +282,7 @@ fn rest_internal_err(e: impl std::fmt::Display) -> RestReply {
     )
 }
 
-fn parse_headers_request(rest: &str) -> Result<(u32, [u8; 32], &str), RestReply> {
-    let (count_s, hash) = rest.split_once('/').ok_or_else(|| {
-        err(
-            axum::http::StatusCode::BAD_REQUEST,
-            "Invalid URI format. Expected /rest/headers/<count>/<hash>",
-        )
-    })?;
+fn parse_header_count(count_s: &str) -> Result<u32, RestReply> {
     let count: u32 = count_s.parse().unwrap_or(0);
     if !(1..=MAX_REST_HEADERS).contains(&count) {
         return Err(err(
@@ -295,7 +292,23 @@ fn parse_headers_request(rest: &str) -> Result<(u32, [u8; 32], &str), RestReply>
             ),
         ));
     }
-    Ok((count, parse_hash(hash)?, hash))
+    Ok(count)
+}
+
+pub(crate) fn parse_headers_request(rest: &str, query: &str) -> Result<(u32, [u8; 32]), RestReply> {
+    if let Some((count_s, hash)) = rest.split_once('/') {
+        let count = parse_header_count(count_s)?;
+        return Ok((count, parse_hash(hash)?));
+    }
+    let mut count = DEFAULT_REST_HEADERS;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if k == "count" {
+            count = parse_header_count(v)?;
+            break;
+        }
+    }
+    Ok((count, parse_hash(rest)?))
 }
 
 struct CollectedHeader {
@@ -438,18 +451,20 @@ fn encode_rest_headers(
 }
 
 #[doc(hidden)]
-pub fn headers(ctx: &RpcContext, fmt: RestFmt, rest: &str) -> Result<RestReply, RestReply> {
-    let (count, start, hash) = parse_headers_request(rest)?;
-    let (view, first_rec) = ctx
+pub fn headers(
+    ctx: &RpcContext,
+    fmt: RestFmt,
+    rest: &str,
+    query: &str,
+) -> Result<RestReply, RestReply> {
+    let (count, start) = parse_headers_request(rest, query)?;
+    let Some((view, first_rec)) = ctx
         .query
         .pin_active_header(&start)
         .map_err(rest_internal_err)?
-        .ok_or_else(|| {
-            err(
-                axum::http::StatusCode::BAD_REQUEST,
-                &format!("Invalid hash: {hash}"),
-            )
-        })?;
+    else {
+        return encode_rest_headers(ctx, fmt, &[]);
+    };
     let chain = collect_chained_headers(ctx, view, first_rec, count)?;
     encode_rest_headers(ctx, fmt, &chain)
 }

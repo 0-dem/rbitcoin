@@ -10203,13 +10203,59 @@ fn shipped_rpc_reads_cover_fallback_and_reject_arms() {
     let headers_bin = dispatch_rest(&ctx, &format!("/rest/headers/2/{genesis}.bin"), "", &[]);
     assert_eq!(headers_bin.status, axum::http::StatusCode::OK);
     assert_eq!(headers_bin.body.len(), 160);
-    let (status, body) = rest_text(
+    // Core's current `<hash>.<ext>[?count=<N>]` form (default 5) (#3053).
+    let (status, body) = rest_text(&ctx, &format!("/rest/headers/{genesis}.json"), "");
+    assert_rest_ok(status, &body);
+    let default_arr: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(default_arr.as_array().unwrap().len(), 5, "{body}");
+    assert!(body.contains(&genesis), "{body}");
+    let (status, body) = rest_text(&ctx, &format!("/rest/headers/{genesis}.json"), "count=2");
+    assert_rest_ok(status, &body);
+    let arr: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(arr.as_array().unwrap().len(), 2, "{body}");
+    let (status, body) = rest_text(&ctx, &format!("/rest/headers/{genesis}.hex"), "count=2");
+    assert_rest_ok(status, &body);
+    assert_eq!(body.trim().len(), 320, "{body}");
+    let headers_q_bin = dispatch_rest(
         &ctx,
-        &format!("/rest/headers/1/{}.json", "ab".repeat(32)),
-        "",
+        &format!("/rest/headers/{genesis}.bin"),
+        "count=2",
+        &[],
     );
-    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.contains("Invalid hash"), "{body}");
+    assert_eq!(headers_q_bin.status, axum::http::StatusCode::OK);
+    assert_eq!(headers_q_bin.body.len(), 160);
+    for bad in ["count", "count=", "count=0", "count=2001", "count=nope"] {
+        let (status, body) = rest_text(&ctx, &format!("/rest/headers/{genesis}.json"), bad);
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+    // Valid unknown 64-hex hash returns HTTP 200 with an empty reply; malformed hex returns 400.
+    let unknown = "ab".repeat(32);
+    for path in [
+        format!("/rest/headers/{unknown}.json"),
+        format!("/rest/headers/1/{unknown}.json"),
+    ] {
+        let (status, body) = rest_text(&ctx, &path, "");
+        assert_rest_ok(status, &body);
+        assert_eq!(body, "[]\n", "{path}: {body}");
+    }
+    let (status, body) = rest_text(&ctx, &format!("/rest/headers/{unknown}.hex"), "");
+    assert_rest_ok(status, &body);
+    assert_eq!(body, "\n", "{body}");
+    let unknown_bin = dispatch_rest(&ctx, &format!("/rest/headers/{unknown}.bin"), "", &[]);
+    assert_eq!(unknown_bin.status, axum::http::StatusCode::OK);
+    assert!(unknown_bin.body.is_empty());
+    for bad_path in [
+        "/rest/headers/notahash.json",
+        "/rest/headers/1/notahash.json",
+    ] {
+        let (status, body) = rest_text(&ctx, bad_path, "");
+        assert_eq!(
+            status,
+            axum::http::StatusCode::BAD_REQUEST,
+            "{bad_path}: {body}"
+        );
+        assert!(body.contains("Invalid hash"), "{bad_path}: {body}");
+    }
 
     let (status, body) = rest_text(&ctx, &format!("/rest/block/{tip_hash}.json"), "");
     assert_rest_ok(status, &body);

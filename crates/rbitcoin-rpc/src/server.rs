@@ -437,10 +437,10 @@ pub fn rpc_app(state: AppState) -> Router {
 
 /// Route-level byte estimate that needs no store/mempool lookup, or `None`
 /// when Phase-1 metadata sizing should inspect the pool or store first.
-fn rest_reply_estimate_static(path: &str) -> Option<usize> {
-    use crate::methods::rest::{split_format, RestFmt, MAX_GETUTXOS, MAX_REST_HEADERS};
+fn rest_reply_estimate_static(path: &str, query: &str) -> Option<usize> {
+    use crate::methods::rest::{parse_headers_request, split_format, RestFmt, MAX_GETUTXOS};
     const KIB: usize = 1024;
-    let err_floor = path.len().saturating_add(256);
+    let err_floor = path.len().saturating_add(query.len()).saturating_add(256);
     let path_no_q = path.split('?').next().unwrap_or(path);
     let rest = path_no_q
         .strip_prefix("/rest/")
@@ -451,15 +451,10 @@ fn rest_reply_estimate_static(path: &str) -> Option<usize> {
         return Some((64 * KIB).max(err_floor));
     };
     if let Some(hdr_rest) = param.strip_prefix("headers/") {
-        let Some((count_s, _)) = hdr_rest.split_once('/') else {
+        let Ok((count, _)) = parse_headers_request(hdr_rest, query) else {
             return Some(err_floor);
         };
-        let Ok(count) = count_s.parse::<usize>() else {
-            return Some(err_floor);
-        };
-        if !(1..=MAX_REST_HEADERS as usize).contains(&count) {
-            return Some(err_floor);
-        }
+        let count = count as usize;
         let est = match fmt {
             RestFmt::Bin => count.saturating_mul(80),
             RestFmt::Hex => count.saturating_mul(160).saturating_add(1),
@@ -671,7 +666,7 @@ pub async fn rest_entry(State(state): State<AppState>, req: axum::extract::Reque
         return rest_queue_full();
     };
     let ctx = Arc::clone(&state.ctx);
-    let mut bound = if let Some(est) = rest_reply_estimate_static(&path) {
+    let mut bound = if let Some(est) = rest_reply_estimate_static(&path, &query) {
         est
     } else {
         let meta_store = acquire_store_budget(&ctx, ApiSurface::Rest).await;
