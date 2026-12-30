@@ -73,9 +73,11 @@ running node can pair an older `store/spent.delta/` with a newer
 between that commit and the marker. The copy can accept an invalid block
 and it can reject a valid one.
 
-One stop during catch-up, on a mainnet run near height 875,000, took about
-17 s. Most of that was the spend checkpoint: the stop waits for the one in
-flight, then runs one more. One stop in tip follow took 0.33 s. The
+One stop during catch-up, on a mainnet run near height 875,000, took
+about 17 s. Most of that was the spend checkpoint: the stop waits for the one in
+flight, then runs one more. Since then both leave folding old segments to the
+next run, and that stop has not been timed again. One stop in tip follow took
+0.33 s. The
 `node: shutdown steps` line logs each step of a stop. For the stop budget a
 service manager should allow, see [`setup.md`](setup.md#stop-timeout).
 
