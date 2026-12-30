@@ -615,7 +615,7 @@ fn newer_over(older: &[(u64, Slot)], newer: &[(u64, Slot)]) -> Vec<(u64, Slot)> 
     out
 }
 
-/// `spend_durable` sync thread wakes on this.
+/// `spend_durable` sync thread wakes on this. The flag asks it to stop.
 pub type SpendSyncWake = Arc<(Mutex<bool>, Condvar)>;
 
 /// Make the next commit rename under `store` land and then report an
@@ -1450,14 +1450,22 @@ impl Pace {
         }
     }
 
-    fn arm(&self) {
-        self.early.store(true, Ordering::Release);
-        let wake = self
-            .sync_wake
+    fn wake(&self) -> Option<SpendSyncWake> {
+        self.sync_wake
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let Some(wake) = wake else {
+            .clone()
+    }
+
+    /// The spend-sync thread was asked to stop.
+    fn stopping(&self) -> bool {
+        self.wake()
+            .is_some_and(|wake| *wake.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn arm(&self) {
+        self.early.store(true, Ordering::Release);
+        let Some(wake) = self.wake() else {
             return;
         };
         let (lock, cv) = &*wake;
@@ -2522,8 +2530,9 @@ impl SpendPageLog {
     /// carried as they are: readers already require a best-chain spender,
     /// and [`Self::drop_spends_above`] covers a spender a crash cut.
     /// `durable` is the spend marker's durable height; without one nothing
-    /// is folded. Any error leaves the sealed layer and the RAM directory as
-    /// they were.
+    /// is folded, and nothing more is once a stop is asked for: the node waits
+    /// for this checkpoint to exit, and the next run folds what it left. Any
+    /// error leaves the sealed layer and the RAM directory as they were.
     pub fn checkpoint<B>(
         &self,
         before_freeze: B,
@@ -2697,7 +2706,7 @@ impl SpendPageLog {
                 let mut base = placed_at(&self.lock(), page_off).base();
                 let mut kept = None;
                 if let Some(c) = committed.take(page_off) {
-                    if self.touch_folds(page_off, &c, touch, report) {
+                    if self.touch_folds(page_off, &c, touch, report) && !self.pace.stopping() {
                         base = rounds.push(&self.dir, body, page_off, &c, report)?.base();
                         report.hot_folds += 1;
                         report.hot_fold_record_bytes += c.record.0.len() as u64;
@@ -2836,7 +2845,7 @@ impl SpendPageLog {
     /// records are read, found from the RAM directory; touching ones share a
     /// `pread`. A record whose page is in `sealed` is dropped unread: this
     /// generation rewrites that page. Each other goes one of two ways, and the
-    /// victim is always freed:
+    /// victim is freed, unless a stop leaves some of its records where they are:
     /// - its page is not page 0, is wholly below the published end, and its
     ///   spends cover at least half the slots its base leaves unset (any
     ///   record once the threshold reaches 1000): it is folded, in rounds of
@@ -2866,12 +2875,11 @@ impl SpendPageLog {
         report: &mut CheckpointReport,
     ) -> Result<Folded, StoreError> {
         let mut out = Folded::default();
-        let Some(durable) = durable else {
+        let Some(durable) = durable.filter(|_| !self.pace.stopping()) else {
             return Ok(out);
         };
         let published = body.published_len();
         let victims = self.pick_victims(w, sealed, new_bytes, published, durable);
-        report.reclaim_segments = victims.len() as u64;
         let (mut live, dropped) = self.live_records(&victims, sealed);
         report.dropped = dropped;
         for victim in &victims {
@@ -2883,6 +2891,10 @@ impl SpendPageLog {
                 report.reclaim_read_bytes += buf.len() as u64;
                 report.reclaim_read_ms += ms_since(read);
                 for rec in run {
+                    // The records left keep their segment.
+                    if self.pace.stopping() {
+                        return Ok(out);
+                    }
                     let at = (rec.offset - first.offset) as usize;
                     let c = Committed {
                         record: Record::check(&buf[at..at + rec.len], rec.page_off)?,
@@ -2904,6 +2916,7 @@ impl SpendPageLog {
                     }
                 }
             }
+            report.reclaim_segments += 1;
         }
         Ok(out)
     }

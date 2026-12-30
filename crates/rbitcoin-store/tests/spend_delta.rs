@@ -1,8 +1,8 @@
 use rbitcoin_primitives::Fk;
 use rbitcoin_store::file::{arm_write_trace, take_write_trace, TracedWrite};
 use rbitcoin_store::spend_delta::{
-    idx_name, log_name, segment_name, CheckpointReport, Policy, SpendPageLog, SpentBody,
-    SPEND_DELTA_COMMIT_NAME, SPEND_DELTA_DIR,
+    idx_name, log_name, segment_name, CheckpointReport, Policy, SpendPageLog, SpendSyncWake,
+    SpentBody, SPEND_DELTA_COMMIT_NAME, SPEND_DELTA_DIR,
 };
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -63,6 +63,8 @@ struct MemBody {
     fail_writes: bool,
     /// Page reads, each a random `pread` on a real body.
     reads: std::cell::Cell<usize>,
+    /// Ask for a stop once the first fold round is synced.
+    stop_at_sync: Option<SpendSyncWake>,
 }
 
 impl MemBody {
@@ -72,6 +74,7 @@ impl MemBody {
             syncs: 0,
             fail_writes: false,
             reads: std::cell::Cell::new(0),
+            stop_at_sync: None,
         }
     }
 
@@ -112,6 +115,9 @@ impl SpentBody for MemBody {
 
     fn sync(&mut self) -> Result<(), rbitcoin_store::error::StoreError> {
         self.syncs += 1;
+        if let Some(wake) = &self.stop_at_sync {
+            *wake.0.lock().unwrap() = true;
+        }
         Ok(())
     }
 }
@@ -1991,26 +1997,61 @@ fn past_the_ceiling_everything_folds() {
 /// time, rather than carrying those past a per-checkpoint cap.
 #[test]
 fn reclaim_folds_in_rounds_and_carries_nothing_it_may_fold() {
-    let (d, mut body) = sd_body((PAGES * 4096) as usize);
     let policy = Policy {
         fold_round_pages: 1,
         ..SMALL
     };
-    let log = fill_without_folding(&d, policy, &mut body);
     let last = PAGES - 1;
+    for stopping in [false, true] {
+        let (d, mut body) = sd_body((PAGES * 4096) as usize);
+        let log = fill_without_folding(&d, policy, &mut body);
+        log.bind_sync_wake(Arc::new((Mutex::new(stopping), Condvar::new())));
+        log.note_slots(&[(last * 4096 + 16, page_meta(last, 2))])
+            .unwrap();
+        let r = reporting_commit(
+            &log,
+            PAGES as u32 + 1,
+            |_| Ok(true),
+            &mut body,
+            Some(u32::MAX),
+        )
+        .unwrap();
+        // Segment 1 holds pages 0 and 1: page 0 never folds, so it is carried.
+        // A stop is waiting on this checkpoint: it leaves reclaim to the next run.
+        let done = if stopping { (0, 0, 0) } else { (1, 1, 1) };
+        assert_eq!((r.folded, r.carried, r.fold_rounds), done, "{r:?}");
+        assert_eq!(delta_dir(&d).join(segment_name(1)).exists(), stopping);
+        drop(log);
+        let log = SpendPageLog::load_with(&d, &mut body, policy).unwrap();
+        for page in 0..PAGES {
+            assert_eq!(
+                read_through(&log, &body, page * 4096 + 16),
+                page_meta(page, if page == last { 2 } else { 1 })
+            );
+        }
+    }
+
+    // A stop that arrives inside a victim leaves its other records, and the
+    // segment that holds them.
+    let policy = Policy {
+        segment_cap: 2 * SMALL.segment_cap,
+        ..policy
+    };
+    let (d, mut body) = sd_body((PAGES * 4096) as usize);
+    let log = fill_without_folding(&d, policy, &mut body);
+    let wake = SpendSyncWake::default();
+    log.bind_sync_wake(Arc::clone(&wake));
+    body.stop_at_sync = Some(wake);
     log.note_slots(&[(last * 4096 + 16, page_meta(last, 2))])
         .unwrap();
-    let r = reporting_commit(
-        &log,
-        PAGES as u32 + 1,
-        |_| Ok(true),
-        &mut body,
-        Some(u32::MAX),
-    )
-    .unwrap();
-    // Segment 1 holds pages 0 and 1: page 0 never folds, so it is carried.
-    assert_eq!((r.folded, r.carried, r.fold_rounds), (1, 1, 1), "{r:?}");
-    assert!(!delta_dir(&d).join(segment_name(1)).exists());
+    let tip = PAGES as u32 + 1;
+    let r = reporting_commit(&log, tip, |_| Ok(true), &mut body, Some(u32::MAX)).unwrap();
+    assert_eq!(
+        (r.folded, r.carried, r.reclaim_segments),
+        (1, 1, 0),
+        "{r:?}"
+    );
+    assert!(delta_dir(&d).join(segment_name(1)).exists());
     drop(log);
     let log = SpendPageLog::load_with(&d, &mut body, policy).unwrap();
     for page in 0..last {
@@ -2065,6 +2106,26 @@ fn many_fold_rounds_keep_each_pages_latest_note() {
         assert_eq!(
             read_through(&log, &body, page * 4096 + 16),
             page_meta(page, 2)
+        );
+    }
+
+    // A stop that arrives in the first round ends the folding there. The
+    // checkpoint still publishes every note.
+    let wake = SpendSyncWake::default();
+    log.bind_sync_wake(Arc::clone(&wake));
+    body.stop_at_sync = Some(wake);
+    let notes: Vec<(u64, [u8; 8])> = (0..FOLD_PAGES)
+        .map(|page| (page * 4096 + 16, page_meta(page, 3)))
+        .collect();
+    log.note_slots(&notes).unwrap();
+    let r = reporting_commit(&log, 3, |_| Ok(true), &mut body, Some(u32::MAX)).unwrap();
+    assert_eq!((r.hot_folds, r.fold_rounds), (8, 1), "{r:?}");
+    drop(log);
+    let log = SpendPageLog::load_with(&d, &mut body, policy).unwrap();
+    for page in 0..FOLD_PAGES {
+        assert_eq!(
+            read_through(&log, &body, page * 4096 + 16),
+            page_meta(page, 3)
         );
     }
 }
