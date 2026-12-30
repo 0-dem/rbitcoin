@@ -2028,10 +2028,7 @@ pub async fn run_p2p(config: NodeConfig) -> Result<(), NodeError> {
         h.shutdown().await;
     }
     if let Some(h) = rpc_handle {
-        if h.stop.load(Ordering::SeqCst) {
-            info!("rpc: stop requested via JSON-RPC");
-        }
-        h.shutdown().await;
+        shutdown_rpc_listener(h).await;
     }
     shutdown.request();
     node.hub.query.wake_for_stop();
@@ -3328,16 +3325,6 @@ pub async fn finish_tip_follow_wake(
 ) -> Result<bool, NodeError> {
     if let Some(h) = rpc {
         if h.stop.load(Ordering::SeqCst) {
-            // Core keeps the RPC server up until in-flight handlers
-            // finish (`feature_shutdown.py` waitfornewblock must
-            // return tip height 0, not a proxy -28 on close).
-            for _ in 0..200 {
-                let n = h.active.lock().map(|a| a.len()).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
             info!("rpc: stop — shutting down");
             shutdown.request();
             return Ok(true);
@@ -3345,6 +3332,27 @@ pub async fn finish_tip_follow_wake(
     }
     sync_tx_relay(node, config, mempool).await?;
     Ok(matches!(wake, TipFollowWake::Stop))
+}
+
+/// Drain in-flight RPC handlers (up to 2 s) when stopping via JSON-RPC
+/// `stop`, then shut the listener down.
+///
+/// Core keeps the RPC server up until active calls finish
+/// (`feature_shutdown.py`: `waitfornewblock` must return tip height 0, not a
+/// proxy `-28` on close).
+#[doc(hidden)]
+pub async fn shutdown_rpc_listener(h: RpcHandle) {
+    if h.stop.load(Ordering::SeqCst) {
+        info!("rpc: stop requested via JSON-RPC");
+        for _ in 0..200 {
+            let n = h.active.lock().map(|a| a.len()).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    h.shutdown().await;
 }
 
 /// Turn peer tx relay on or off to match IBD. One place for indexing
