@@ -18,6 +18,8 @@ fn mem_available_parses_proc_meminfo() {
     let text = "MemTotal:       16384000 kB\nMemFree:         1000000 kB\nMemAvailable:    3145728 kB\nBuffers:          200000 kB\n";
     assert_eq!(mem_available_from_meminfo(text), Some(3145728 * 1024));
     assert_eq!(mem_available_from_meminfo("MemTotal: 1 kB\n"), None);
+    assert_eq!(mem_free_from_meminfo(text), Some(1000000 * 1024));
+    assert_eq!(mem_free_from_meminfo("MemAvailable: 1 kB\n"), None);
 }
 
 #[test]
@@ -133,6 +135,11 @@ fn cgroup_file_cache_counts_as_headroom() {
     assert_eq!(
         cgroup_headroom_bytes(&tmp.path, SERVICE),
         Some(5 * GIB + (64 << 20))
+    );
+    assert_eq!(
+        cgroup_hard_headroom_bytes(&tmp.path, SERVICE),
+        Some(64 << 20),
+        "file cache stays charged when the job will reread it"
     );
 }
 

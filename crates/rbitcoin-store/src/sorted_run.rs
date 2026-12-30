@@ -27,6 +27,22 @@ pub fn mem_available_from_meminfo(text: &str) -> Option<u64> {
     None
 }
 
+/// `MemFree` from `/proc/meminfo` text (kB → bytes).
+///
+/// Empty RAM, not `MemAvailable`. File cache is not included.
+#[cfg(any(debug_assertions, target_os = "linux"))]
+#[doc(hidden)]
+pub fn mem_free_from_meminfo(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("MemFree:") else {
+            continue;
+        };
+        let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        return Some(kb.saturating_mul(1024));
+    }
+    None
+}
+
 /// Darwin reclaimable pages (`free_count + inactive_count`) × page size.
 /// Speculative pages are already inside `free_count`.
 #[cfg(any(debug_assertions, target_os = "macos"))]
@@ -146,15 +162,50 @@ pub fn cgroup_headroom_bytes(cgroup_root: &std::path::Path, proc_self_cgroup: &s
     {
         return None;
     }
+    cgroup_room(cgroup_root, proc_self_cgroup, true)
+}
+
+/// Same walk as [`cgroup_headroom_bytes`], but file cache stays charged.
+///
+/// `memory.current` already includes the page cache. Adding that cache back
+/// is right for a job that can drop the files. It is wrong for a job that is
+/// about to read them again: the cache is not spare anonymous RAM.
+#[cfg(any(debug_assertions, target_os = "linux"))]
+#[doc(hidden)]
+pub fn cgroup_hard_headroom_bytes(
+    cgroup_root: &std::path::Path,
+    proc_self_cgroup: &str,
+) -> Option<u64> {
+    cgroup_room(cgroup_root, proc_self_cgroup, false)
+}
+
+#[cfg(any(debug_assertions, target_os = "linux"))]
+fn cgroup_room(
+    cgroup_root: &std::path::Path,
+    proc_self_cgroup: &str,
+    credit_file: bool,
+) -> Option<u64> {
+    let rel = proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .trim()
+        .trim_start_matches('/');
+    let rel = std::path::Path::new(rel);
+    if rel
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
     let leaf = cgroup_root.join(rel);
     leaf.ancestors()
         .take(rel.components().count() + 1)
-        .filter_map(cgroup_level_headroom)
+        .filter_map(|dir| cgroup_level_room(dir, credit_file))
         .min()
 }
 
 #[cfg(any(debug_assertions, target_os = "linux"))]
-fn cgroup_level_headroom(dir: &std::path::Path) -> Option<u64> {
+fn cgroup_level_room(dir: &std::path::Path, credit_file: bool) -> Option<u64> {
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
     let limit = ["memory.max", "memory.high"]
         .into_iter()
@@ -163,14 +214,19 @@ fn cgroup_level_headroom(dir: &std::path::Path) -> Option<u64> {
     let current: u64 = read("memory.current")?.trim().parse().ok()?;
     // `memory.current` counts the page cache, which the kernel reclaims
     // before the OOM killer runs. `file` would also count shmem. No
-    // `memory.stat` counts as nothing to reclaim.
-    let reclaimable: u64 = read("memory.stat").map_or(0, |stat| {
-        stat.lines()
-            .filter_map(|line| line.split_once(' '))
-            .filter(|(key, _)| matches!(*key, "active_file" | "inactive_file"))
-            .filter_map(|(_, v)| v.trim().parse::<u64>().ok())
-            .sum()
-    });
+    // `memory.stat` counts as nothing to reclaim. `credit_file` is false
+    // when the caller will reread that cache and must not treat it as free.
+    let reclaimable: u64 = if credit_file {
+        read("memory.stat").map_or(0, |stat| {
+            stat.lines()
+                .filter_map(|line| line.split_once(' '))
+                .filter(|(key, _)| matches!(*key, "active_file" | "inactive_file"))
+                .filter_map(|(_, v)| v.trim().parse::<u64>().ok())
+                .sum()
+        })
+    } else {
+        0
+    };
     Some(limit.saturating_sub(current.saturating_sub(reclaimable)))
 }
 

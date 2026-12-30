@@ -203,14 +203,174 @@ pub fn unsorted_collect_workers() -> usize {
     sh_extract_workers()
 }
 
-/// `min(nCPU, max(1, free_RAM / 1.5 GiB))`. `RBITCOIN_SH_MERGE_WORKERS` overrides.
+/// Divisor applied to empty RAM before it is split across workers.
+///
+/// The collect keeps the other half for the rest of the machine. File cache
+/// is not part of this number: the collect reads the store it just wrote.
+pub const SH_MAP_BUDGET_DIVISOR: u64 = 2;
+/// Spill and pause when empty RAM (`MemFree`) falls below this.
+pub const SH_MAP_PAUSE_FREE_BYTES: u64 = 2 << 30;
+/// Stay paused until empty RAM is back above the pause line.
+pub const SH_MAP_RESUME_FREE_BYTES: u64 = 3 << 30;
+/// `/proc/pressure/memory` `some` avg10, in percent, that starts a pause.
+pub const SH_MAP_PAUSE_SOME_AVG10: f64 = 10.0;
+/// Resume only after `some` avg10 is under this.
+pub const SH_MAP_RESUME_SOME_AVG10: f64 = 5.0;
+
+/// Half of empty RAM, or half of the tighter cgroup ceiling.
+///
+/// `cgroup_hard` is `memory.max`/`memory.high` minus `memory.current`, with
+/// file cache left charged. `None` means no cgroup limit (bare metal, or a
+/// container whose limit is `max`).
+#[doc(hidden)]
+pub fn sh_map_budget_from_parts(mem_free: u64, cgroup_hard: Option<u64>) -> u64 {
+    let empty = match cgroup_hard {
+        Some(room) => mem_free.min(room),
+        None => mem_free,
+    };
+    empty / SH_MAP_BUDGET_DIVISOR
+}
+
+/// `avg10` from one PSI line (`some` or `full`).
+#[doc(hidden)]
+pub fn psi_avg10(text: &str, which: &str) -> Option<f64> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some(which) {
+            continue;
+        }
+        for part in parts {
+            if let Some(v) = part.strip_prefix("avg10=") {
+                return v.parse().ok();
+            }
+        }
+    }
+    None
+}
+
+/// True when the collect should stop growing maps and stop reading.
+#[doc(hidden)]
+pub fn memory_is_tight_from_parts(
+    mem_free: Option<u64>,
+    some_avg10: Option<f64>,
+    full_avg10: Option<f64>,
+) -> bool {
+    if mem_free.is_some_and(|n| n < SH_MAP_PAUSE_FREE_BYTES) {
+        return true;
+    }
+    if some_avg10.is_some_and(|n| n >= SH_MAP_PAUSE_SOME_AVG10) {
+        return true;
+    }
+    full_avg10.is_some_and(|n| n > 0.0)
+}
+
+/// True when a paused collect may read again.
+#[doc(hidden)]
+pub fn memory_has_room_from_parts(
+    mem_free: Option<u64>,
+    some_avg10: Option<f64>,
+    full_avg10: Option<f64>,
+) -> bool {
+    if mem_free.is_some_and(|n| n < SH_MAP_RESUME_FREE_BYTES) {
+        return false;
+    }
+    if some_avg10.is_some_and(|n| n >= SH_MAP_RESUME_SOME_AVG10) {
+        return false;
+    }
+    !full_avg10.is_some_and(|n| n > 0.0)
+}
+
+fn memory_sample() -> (Option<u64>, Option<f64>, Option<f64>) {
+    #[cfg(target_os = "linux")]
+    {
+        let free = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|text| crate::sorted_run::mem_free_from_meminfo(&text));
+        let pressure = std::fs::read_to_string("/proc/pressure/memory").unwrap_or_default();
+        (
+            free,
+            psi_avg10(&pressure, "some"),
+            psi_avg10(&pressure, "full"),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (None, None, None)
+    }
+}
+
+fn memory_is_tight() -> bool {
+    let (free, some, full) = memory_sample();
+    memory_is_tight_from_parts(free, some, full)
+}
+
+fn memory_has_room() -> bool {
+    let (free, some, full) = memory_sample();
+    memory_has_room_from_parts(free, some, full)
+}
+
+/// Bytes the scripthash maps may share. Linux uses empty RAM. A numeric
+/// cgroup limit replaces that when it is tighter, and file cache is not
+/// added back. Other OS use half of the available-memory figure.
+pub fn sh_map_budget_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let free = crate::sorted_run::mem_free_from_meminfo(&text)?;
+        let hard = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|t| {
+                crate::sorted_run::cgroup_hard_headroom_bytes(
+                    std::path::Path::new("/sys/fs/cgroup"),
+                    &t,
+                )
+            });
+        Some(sh_map_budget_from_parts(free, hard))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::sorted_run::mem_available_bytes().map(|n| n / SH_MAP_BUDGET_DIVISOR)
+    }
+}
+
+/// [`sh_map_budget_bytes`] as a log label (`"1.2"` GiB, or `"?"`).
+pub fn sh_map_gib_label() -> String {
+    sh_map_budget_bytes()
+        .map(|b| format!("{:.1}", b as f64 / (1u64 << 30) as f64))
+        .unwrap_or_else(|| "?".into())
+}
+
+fn wait_until_memory_has_room(
+    what: &'static str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), StoreError> {
+    if !memory_is_tight() {
+        return Ok(());
+    }
+    rbitcoin_log::info!("store: {what} paused; memory is tight");
+    while !memory_has_room() {
+        check_cancel(cancel, what)?;
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    rbitcoin_log::info!("store: {what} resumed");
+    Ok(())
+}
+
+/// `min(nCPU, max(1, map_budget / 1.5 GiB))`. `RBITCOIN_SH_MERGE_WORKERS` overrides.
+///
+/// `map_budget` is half of empty RAM ([`sh_map_budget_bytes`]), not
+/// `MemAvailable`. If memory is already tight, the count is 1.
 pub fn sh_extract_workers() -> usize {
     let raw = std::env::var("RBITCOIN_SH_MERGE_WORKERS").ok();
-    sh_extract_worker_count(
-        raw.as_deref(),
-        crate::sorted_run::logical_cpus(),
-        crate::sorted_run::mem_available_bytes().unwrap_or(0),
-    )
+    if raw.as_deref().is_some_and(|s| s.parse::<usize>().is_ok()) {
+        return sh_extract_worker_count(raw.as_deref(), crate::sorted_run::logical_cpus(), 0);
+    }
+    let budget = sh_map_budget_bytes().unwrap_or(0);
+    let mut n = sh_extract_worker_count(None, crate::sorted_run::logical_cpus(), budget);
+    if memory_is_tight() {
+        n = 1;
+    }
+    n
 }
 
 /// Worker count for one override string and one RAM sample. A missing or
@@ -1365,6 +1525,28 @@ pub fn collect_keys_from_txs(
                     if err.lock().unwrap().is_some() {
                         break;
                     }
+                    if memory_is_tight() {
+                        if let Err(e) =
+                            spill_largest_keys_while_over(&mut locals, 0, |si, map| {
+                                send_keys_spill(&tx, si, map)
+                            })
+                        {
+                            let mut g = err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            break;
+                        }
+                        if let Err(e) =
+                            wait_until_memory_has_room("scripthash keys collect", cancel)
+                        {
+                            let mut g = err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            break;
+                        }
+                    }
                     let r = txs.for_each_script_hashes_in_fk_span(lo, hi, |fk, sh| {
                         let si = prefix_shard_of(&sh, n_shards);
                         tally.recs = tally.recs.saturating_add(1);
@@ -1857,6 +2039,28 @@ pub fn collect_posts_from_txs(
                     }
                     if err.lock().unwrap().is_some() {
                         break;
+                    }
+                    if memory_is_tight() {
+                        if let Err(e) =
+                            spill_largest_posts_while_over(&mut locals, 0, |si, map| {
+                                send_posts_spill(&tx, si, map)
+                            })
+                        {
+                            let mut g = err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            break;
+                        }
+                        if let Err(e) =
+                            wait_until_memory_has_room("scripthash postings collect", cancel)
+                        {
+                            let mut g = err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            break;
+                        }
                     }
                     let r = txs.for_each_script_hashes_in_fk_span(lo, hi, |fk, sh| {
                         tally.recs = tally.recs.saturating_add(1);

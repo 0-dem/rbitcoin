@@ -623,6 +623,60 @@ fn spill_seq_fk_merge_and_chunk_ranges() {
 }
 
 #[test]
+fn sh_map_budget_is_half_of_empty_ram_and_ignores_file_cache() {
+    use rbitcoin_store::scripthash_materialize::{
+        memory_has_room_from_parts, memory_is_tight_from_parts, psi_avg10, sh_map_budget_from_parts,
+        SH_MAP_PAUSE_FREE_BYTES, SH_MAP_RESUME_FREE_BYTES,
+    };
+    let gib = 1u64 << 30;
+    assert_eq!(sh_map_budget_from_parts(10 * gib, None), 5 * gib);
+    assert_eq!(
+        rbitcoin_store::sorted_run::workers_for_free_ram(
+            8,
+            sh_map_budget_from_parts(8 * gib, None),
+            SH_EXTRACT_WORKER_RAM_BYTES
+        ),
+        2,
+        "8 GiB empty is two workers, not eight from MemAvailable"
+    );
+    assert_eq!(
+        sh_map_budget_from_parts(10 * gib, Some(2 * gib)),
+        gib,
+        "a cgroup ceiling that still charges file cache wins over MemFree"
+    );
+    assert_eq!(
+        rbitcoin_store::sorted_run::workers_for_free_ram(
+            8,
+            sh_map_budget_from_parts(10 * gib, Some(2 * gib)),
+            SH_EXTRACT_WORKER_RAM_BYTES
+        ),
+        1
+    );
+    let pressure = "some avg10=12.50 avg60=1.00 avg300=0.10 total=5\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+    assert_eq!(psi_avg10(pressure, "some"), Some(12.5));
+    assert_eq!(psi_avg10(pressure, "full"), Some(0.0));
+    assert!(memory_is_tight_from_parts(
+        Some(4 * gib),
+        Some(12.5),
+        Some(0.0)
+    ));
+    assert!(memory_is_tight_from_parts(
+        Some(SH_MAP_PAUSE_FREE_BYTES - 1),
+        Some(0.0),
+        Some(0.0)
+    ));
+    assert!(!memory_is_tight_from_parts(Some(4 * gib), Some(0.0), Some(0.0)));
+    assert!(memory_is_tight_from_parts(Some(4 * gib), Some(0.0), Some(0.5)));
+    assert!(!memory_has_room_from_parts(
+        Some(SH_MAP_RESUME_FREE_BYTES - 1),
+        Some(0.0),
+        Some(0.0)
+    ));
+    assert!(memory_has_room_from_parts(Some(4 * gib), Some(4.0), Some(0.0)));
+    assert!(!memory_has_room_from_parts(Some(4 * gib), Some(5.0), Some(0.0)));
+}
+
+#[test]
 fn sh_extract_worker_count_cap_and_env() {
     assert_eq!(
         rbitcoin_store::sorted_run::workers_for_free_ram(8, 3 << 30, SH_EXTRACT_WORKER_RAM_BYTES),

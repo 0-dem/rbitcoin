@@ -1,0 +1,3 @@
+Fixed
+
+- **Scripthash extract spends half of empty RAM and pauses under pressure.** Workers divide `MemFree / 2` by the 1.5 GiB per-worker budget. `MemAvailable` counts file cache, and this collect reads that cache back, so it is not spare RAM. A numeric cgroup `memory.max` or `memory.high` is a tighter ceiling and file cache is not added back into it. During the collect, a worker spills its maps and waits while `MemFree` is under 2 GiB or memory-pressure `some` avg10 is at least 10 percent (or `full` is above zero), and it resumes only after `MemFree` is back to 3 GiB and the pressure has fallen.

@@ -203,10 +203,11 @@ impl ShRunBuilder {
         let collect_workers = rbitcoin_store::unsorted_collect_workers();
         let pack_workers = rbitcoin_store::unsorted_pack_workers();
         let free_gib = rbitcoin_store::free_gib_label();
+        let map_gib = rbitcoin_store::sh_map_gib_label();
         let tip_max = store.txs.count();
         info!(
             "node: scripthash unsorted-shards start collect_workers={collect_workers} \
-             pack_workers={pack_workers} free_GiB={free_gib} n_shards={n_shards} \
+             pack_workers={pack_workers} free_GiB={free_gib} map_GiB={map_gib} n_shards={n_shards} \
              unsealed={} tip_max_fk={tip_max} head_empty={head_empty}",
             unsealed.len(),
         );
