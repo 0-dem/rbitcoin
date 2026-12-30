@@ -3586,6 +3586,61 @@ fn same_peer_pending_cmpct_does_not_getblocktxn_again() {
     });
 }
 
+/// `on_cmpct_need_txn` runs on the Tokio reactor and must use the lock-free
+/// `published_height_of_hash` snapshot instead of calling blocking
+/// `height_of_hash` (which reads headers from disk and rebuilds the index).
+#[test]
+fn on_cmpct_need_txn_does_not_rebuild_height_index() {
+    use bitcoin::bip152::HeaderAndShortIds;
+
+    let (_dir, hub) = tiny_genesis_hub("cmpct-need-txn-published");
+    let genesis = hub.tip_hash().expect("genesis tip");
+    hub.query.invalidate_height_by_hash_index();
+    assert!(
+        hub.query
+            .published_height_of_hash(&genesis.to_byte_array())
+            .is_none(),
+        "height index must start cold"
+    );
+    let block = rbitcoin_consensus::mine_regtest_paying(
+        genesis,
+        hub.tip_header().unwrap().time + 1,
+        1,
+        op_true_script(),
+        vec![],
+    );
+    let hsi = HeaderAndShortIds::from_block(&block, 0xbeef, 2, &[]).unwrap();
+    let hash = block.block_hash();
+    let partial = rbitcoin_net::compact::CmpctPartial {
+        slots: Vec::new(),
+        txids: Vec::new(),
+        missing: vec![0],
+    };
+    let (out_tx, mut out_rx, mut follow) = peer_session();
+    rbitcoin_net::peer::on_cmpct_need_txn(
+        &hub,
+        &out_tx,
+        &mut follow,
+        None,
+        &hsi,
+        hash,
+        partial,
+        None,
+    )
+    .unwrap();
+    match out_rx.try_recv().expect("getblocktxn").expect_msg() {
+        NetworkMessage::GetBlockTxn(_) => {}
+        other => panic!("expected getblocktxn, got {other:?}"),
+    }
+    assert!(
+        hub.query
+            .published_height_of_hash(&genesis.to_byte_array())
+            .is_none(),
+        "on_cmpct_need_txn must not call blocking height_of_hash to rebuild the height index"
+    );
+    assert_eq!(follow.pending_cmpct.get(&hash).expect("pending").height, 1);
+}
+
 #[test]
 fn handle_peer_frame_control_and_inv_paths() {
     use bitcoin::hashes::Hash as _;

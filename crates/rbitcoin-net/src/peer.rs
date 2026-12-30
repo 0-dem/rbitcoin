@@ -9382,9 +9382,7 @@ pub fn on_cmpct_need_txn(
     let missing = partial.missing().to_vec();
     let height = hub
         .query
-        .height_of_hash(&hsi.header.prev_blockhash.to_byte_array())
-        .ok()
-        .flatten()
+        .published_height_of_hash(&hsi.header.prev_blockhash.to_byte_array())
         .map(|ht| ht.0.saturating_add(1))
         .unwrap_or_else(|| hub.tip_height().unwrap_or(0).saturating_add(1));
     follow.pending_cmpct.insert(
