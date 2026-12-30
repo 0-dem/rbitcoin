@@ -11,6 +11,6 @@ Fixed
   `Wrong type passed`, as is a `getdeploymentinfo` `blockhash` that is not a
   string or a `getblocktemplate` `template_request` that is not an object;
   before, those two were ignored. `getblocktemplate` now checks its argument
-  before it refuses a `-blocksonly` or downloading pool. Counting back to the
+  before it refuses a `--blocks-only` or downloading pool. Counting back to the
   last difficulty change no longer panics on a signet whose block time is
   longer than two weeks.

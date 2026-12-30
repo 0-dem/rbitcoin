@@ -14,7 +14,7 @@ Changed
 - **A pool rebuild linearizes each cluster once.** Opening the pool, and a
   compaction that falls back to the full rebuild, link every transaction
   first and then index each cluster once, instead of re-linearizing a
-  cluster on every insert into it. A configured `-bytespersigop` re-ranks
+  cluster on every insert into it. A configured `--bytes-per-sigop` re-ranks
   each cluster once at start, not once per member, and a value equal to the
   current one re-ranks nothing.
 - **A slow compaction on the accept path logs at info.** An accept that

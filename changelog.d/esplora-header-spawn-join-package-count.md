@@ -6,7 +6,6 @@ Changed
   (#2889).
 - **Electrum `broadcast_package` and `testmempoolaccept` check the member
   count before decoding.** Every member was hex-decoded before an
-  over-count array was refused. More than 25 members is now refused first:
-  `testmempoolaccept` with its existing message, `broadcast_package` with
-  `package too large count=N` (without the weight, which needs the decoded
-  members) (#2889).
+  over-count array was refused. More than 25 members is refused before hex decoding (`broadcast_package`
+  returns `package too large count=N` without the weight, which requires
+  decoded members) (#2889).

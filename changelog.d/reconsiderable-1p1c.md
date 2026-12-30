@@ -5,8 +5,9 @@ Changed
   compact-block fill (never 1p1c lookup); callers submitting a local 1p1c pair
   should use `submitpackage`.
 - **Peer 1p1c and orphan handling follow Core's reconsiderable-rejects model.**
-  A peer-originated parent below the rolling floor (`mempool min fee`) or static
-  min relay feerate (`min relay fee`), including a 0-fee version-2 parent, is
+  A peer-originated parent below the rolling floor (`mempool min fee`), static
+  min relay feerate (`min relay fee`), or insufficient RBF fee (`RbfInsufficient`,
+  see `pair-package-rbf.md`), including a 0-fee version-2 parent, is
   recorded in `recent_rejects_reconsiderable`. Re-announced `WTx` `inv`s (and
   `Tx` `inv`s when `txid == wtxid`) for that parent are suppressed while a
   child missing it parks in the orphanage and fetches missing parent(s) by txid
@@ -26,9 +27,4 @@ Changed
   `mempool full`) record the package hash as reconsiderable; non-hard
   package/pool failures (fee, trim, cluster limit, RBF) leave the child parked
   for every announcer, while hard child-specific failures evict the
-  child globally. The orphanage also caps
-  global announcement latency score at 3,000 (`1` per announcement plus
-  `vin.len() / 10` per unique orphan), evicting the oldest announcement from
-  the highest DoS-score peer (`max(memory/reserve, latency/(3000/peer_count))`)
-  across the latency, count, and weight caps so honest peers' orphans survive
-  floods.
+  child globally.
