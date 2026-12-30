@@ -491,6 +491,8 @@ struct QueuedDecode {
     rx: DecodeRx,
     n: usize,
     heavy: bool,
+    block_body: bool,
+    _task: Option<AbortOnDrop>,
 }
 
 #[doc(hidden)]
@@ -548,11 +550,18 @@ impl DecodeQueue {
         sub_decode_q_bytes(n);
     }
 
-    #[doc(hidden)]
-    pub fn pop_front(&mut self) -> Option<DecodeRx> {
+    fn pop_front_item(&mut self) -> Option<QueuedDecode> {
         let item = self.q.pop_front()?;
         self.release(item.n, item.heavy);
-        Some(item.rx)
+        Some(item)
+    }
+
+    /// Pop and return the front receiver. Caller must ensure it is already
+    /// ready; popping drops any attached task handle and aborts unfinished
+    /// decode work.
+    #[doc(hidden)]
+    pub fn pop_front(&mut self) -> Option<DecodeRx> {
+        self.pop_front_item().map(|item| item.rx)
     }
 
     /// Put a decoded frame back at the front. The caller already counted
@@ -563,9 +572,16 @@ impl DecodeQueue {
         n: usize,
         heavy: bool,
     ) {
+        let block_body = msg.as_ref().is_ok_and(queued_msg_is_block_body);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let _ = tx.send(msg);
-        self.q.push_front(QueuedDecode { rx, n, heavy });
+        self.q.push_front(QueuedDecode {
+            rx,
+            n,
+            heavy,
+            block_body,
+            _task: None,
+        });
         self.account(n, heavy);
     }
 
@@ -573,6 +589,8 @@ impl DecodeQueue {
     /// [`crate::codec::FramedMessage::decode_is_cpu_heavy`], except for `tx`:
     /// a large one decodes off the reactor and counts as cheap, since a peer
     /// may answer a `getdata` with more of them than the heavy cap.
+    /// `task`, when present, is aborted automatically if this entry or queue
+    /// is dropped before the decode finishes.
     /// `true` when the peer has now passed a cap and must be disconnected
     /// after a drain.
     #[doc(hidden)]
@@ -581,9 +599,17 @@ impl DecodeQueue {
         rx: DecodeRx,
         n: usize,
         heavy: bool,
+        block_body: bool,
+        task: Option<tokio::task::JoinHandle<()>>,
         session: Option<&crate::peers::LivePeer>,
     ) -> bool {
-        self.q.push_back(QueuedDecode { rx, n, heavy });
+        self.q.push_back(QueuedDecode {
+            rx,
+            n,
+            heavy,
+            block_body,
+            _task: task.map(AbortOnDrop),
+        });
         self.account(n, heavy);
         #[cfg(debug_assertions)]
         if let Some(session) = session {
@@ -2841,7 +2867,6 @@ pub async fn peer_session_with(
     // is disconnected. Timeouts stay suspended only while that capped queue
     // still holds a frame, so a pong already read is not dropped.
     let mut decode_q = DecodeQueue::new();
-    let mut decode_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut rate = PeerRateLimiter::default_limits();
     let decoy_score = AtomicU32::new(0);
     let mut logged_invalid_v2 = false;
@@ -3145,6 +3170,8 @@ pub async fn peer_session_with(
                             rx,
                             n,
                             false,
+                            false,
+                            None,
                             DecodeDrain {
                                 hub: hub.as_ref(),
                                 out_tx: &out_tx,
@@ -3173,17 +3200,18 @@ pub async fn peer_session_with(
                     if frame.is_block() || frame.decode_is_cpu_heavy() {
                         let n = frame.payload_len();
                         let heavy = !frame.is_tx();
+                        let block_body = frame.is_block_body();
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         let task = tokio::spawn(async move {
                             let _ = tx.send(decode_framed_offload(frame).await);
                         });
-                        decode_tasks.retain(|t| !t.is_finished());
-                        decode_tasks.push(task);
                         push_decode_frame(
                             &mut decode_q,
                             rx,
                             n,
                             heavy,
+                            block_body,
+                            Some(task),
                             DecodeDrain {
                                 hub: hub.as_ref(),
                                 out_tx: &out_tx,
@@ -3202,6 +3230,7 @@ pub async fn peer_session_with(
                         // queued so a block is not overtaken by the tx or inv
                         // that followed it on the wire.
                         let n = frame.payload_len();
+                        let block_body = frame.is_block_body();
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         let _ = tx.send(frame.try_decode());
                         push_decode_frame(
@@ -3209,6 +3238,8 @@ pub async fn peer_session_with(
                             rx,
                             n,
                             false,
+                            block_body,
+                            None,
                             DecodeDrain {
                                 hub: hub.as_ref(),
                                 out_tx: &out_tx,
@@ -4603,9 +4634,11 @@ async fn push_decode_frame(
     rx: DecodeRx,
     n: usize,
     heavy: bool,
+    block_body: bool,
+    task: Option<tokio::task::JoinHandle<()>>,
     drain: DecodeDrain<'_>,
 ) -> Result<(), NetError> {
-    if !decode_q.push(rx, n, heavy, drain.session) {
+    if !decode_q.push(rx, n, heavy, block_body, task, drain.session) {
         return Ok(());
     }
     finish_decode_queue_full(
@@ -4713,14 +4746,27 @@ async fn apply_queued_decodes(
         s.request_disconnect();
     }
     let mut first_err: Option<NetError> = None;
-    while let Some(rx) = decode_q.pop_front() {
-        let decoded = match rx.await {
-            Ok(r) => r,
-            Err(_) => {
-                if first_err.is_none() {
-                    first_err = Some(NetError::Protocol("decode task dropped"));
+    while let Some(mut item) = decode_q.pop_front_item() {
+        let decoded = if !item.block_body {
+            // Non-block frames never apply on disconnect; abort pending work
+            // immediately instead of awaiting a permit, while still feeding
+            // any already-finished decode error (e.g. MessageTooLarge) through.
+            match item.rx.try_recv() {
+                Ok(Err(e)) => Err(e),
+                _ => {
+                    drop(item);
+                    continue;
                 }
-                continue;
+            }
+        } else {
+            match item.rx.await {
+                Ok(r) => r,
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(NetError::Protocol("decode task dropped"));
+                    }
+                    continue;
+                }
             }
         };
         if matches!(&decoded, Ok(msg) if !queued_msg_is_block_body(msg)) {

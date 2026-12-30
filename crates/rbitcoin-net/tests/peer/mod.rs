@@ -1761,17 +1761,17 @@ fn decode_queue_charges_cheap_frames_against_byte_caps() {
     let rx = || tokio::sync::oneshot::channel().1;
     let mut q = rbitcoin_net::peer::DecodeQueue::new();
     assert!(
-        !q.push(rx(), DECODE_Q_MAX_BYTES, false, None),
+        !q.push(rx(), DECODE_Q_MAX_BYTES, false, false, None, None),
         "exact cap must still fit"
     );
     assert!(
-        q.push(rx(), 1, false, None),
+        q.push(rx(), 1, false, false, None, None),
         "one cheap byte past DECODE_Q_MAX_BYTES must trip the cap"
     );
     let _ = q.pop_front();
     let _ = q.pop_front();
     assert!(
-        !q.push(rx(), DECODE_Q_MAX_BYTES, false, None),
+        !q.push(rx(), DECODE_Q_MAX_BYTES, false, false, None, None),
         "pop_front must release cheap frame bytes"
     );
     drop(q);
@@ -1784,14 +1784,14 @@ fn decode_queue_charges_cheap_frames_against_byte_caps() {
     for i in 0..pool {
         let mut q = rbitcoin_net::peer::DecodeQueue::new();
         assert!(
-            !q.push(rx(), DECODE_Q_MAX_BYTES, false, None),
+            !q.push(rx(), DECODE_Q_MAX_BYTES, false, false, None, None),
             "queue {i} should fit at exact per-peer cap"
         );
         held.push(q);
     }
     let mut light = rbitcoin_net::peer::DecodeQueue::new();
     assert!(
-        !light.push(rx(), 1, false, None),
+        !light.push(rx(), 1, false, false, None, None),
         "a single cheap byte on a light queue must not trip the global cap"
     );
     drop(light);
@@ -1825,11 +1825,18 @@ fn decode_queue_charges_cheap_frames_against_byte_caps() {
     ] {
         let mut q = rbitcoin_net::peer::DecodeQueue::new();
         assert!(
-            !q.push(rx(), DECODE_Q_MAX_BYTES, false, Some(peer.as_ref())),
+            !q.push(
+                rx(),
+                DECODE_Q_MAX_BYTES,
+                false,
+                false,
+                None,
+                Some(peer.as_ref()),
+            ),
             "{label} peer must be exempt from the global decode-queue byte cap"
         );
         assert!(
-            q.push(rx(), 1, false, Some(peer.as_ref())),
+            q.push(rx(), 1, false, false, None, Some(peer.as_ref())),
             "{label} peer must still trip its own per-peer byte cap"
         );
     }
@@ -1842,18 +1849,25 @@ fn decode_queue_charges_cheap_frames_against_byte_caps() {
         "DEFAULT_MAX_INBOUND peers at the protected floor must fit in the minimum global cap"
     );
     assert!(
-        !heavy_in.push(rx(), share, false, Some(inbound.as_ref())),
+        !heavy_in.push(rx(), share, false, false, None, Some(inbound.as_ref())),
         "unexempt inbound peer at exact global share must still fit"
     );
     assert!(
-        heavy_in.push(rx(), 1, false, Some(inbound.as_ref())),
+        heavy_in.push(rx(), 1, false, false, None, Some(inbound.as_ref())),
         "unexempt inbound peer one byte past its share while over the global cap must trip"
     );
     drop(heavy_in);
     drop(held);
     let mut after = rbitcoin_net::peer::DecodeQueue::new();
     assert!(
-        !after.push(rx(), DECODE_Q_MAX_BYTES, false, Some(inbound.as_ref())),
+        !after.push(
+            rx(),
+            DECODE_Q_MAX_BYTES,
+            false,
+            false,
+            None,
+            Some(inbound.as_ref()),
+        ),
         "Drop must release global cheap frame bytes"
     );
 }
@@ -2064,6 +2078,102 @@ async fn queued_decode_keeps_the_block_ahead_of_ping_and_disconnect() {
         assert_eq!(peers.headers_sync_peers.load(Ordering::Relaxed), 0);
         assert_eq!(peers.peers_downloading_from.load(Ordering::Relaxed), 0);
     }
+}
+
+/// Disconnecting a peer with a pending non-block offload decode must skip and
+/// abort that task immediately instead of blocking on a decode permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_aborts_pending_non_block_decode_without_waiting() {
+    use rbitcoin_net::v2::write_v2_msg;
+
+    let (_dir, hub) = tiny_genesis_hub("decode-abort-disconnect");
+    let hub = hub.into_arc();
+    let ctrl_n = u32::try_from(rbitcoin_net::msg_decode::ctrl_decode_permits()).unwrap();
+    let held = rbitcoin_net::msg_decode::ctrl_decode_semaphore()
+        .clone()
+        .acquire_many_owned(ctrl_n)
+        .await
+        .expect("ctrl decode permit");
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let mut s = open_decode_session(Arc::clone(&hub), &peers, 18466, hub.tip_hash()).await;
+    drain_startup(&mut s.reader, s.magic).await;
+    let large = tx_v2(
+        vec![tx_in_rbf(bitcoin::Txid::from_byte_array([0x55; 32]), 0)],
+        vec![op_true_out(1_000); 300],
+    );
+    assert!(large.total_size() > 1 + 64 * 36, "decoded off the reactor");
+    write_v2_msg(&mut s.writer, NetworkMessage::Tx(large))
+        .await
+        .unwrap();
+    wait_decode_enqueued(&s.live, 1).await;
+    assert!(peers.disconnect_id(s.live.id), "the peer is registered");
+    drop(s.writer);
+    let res = tokio::time::timeout(Duration::from_secs(2), s.session).await;
+    drop(held);
+    let _ = res
+        .expect("disconnect must not wait on a pending non-block decode permit")
+        .expect("session task join");
+
+    // An already-finished non-block decode error (e.g. oversize headers)
+    // queued behind a pending block must still be surfaced on disconnect drain.
+    {
+        let held = hold_decode_permits().await;
+        let peers = rbitcoin_net::peers::PeerHub::new();
+        let mut s = open_decode_session(Arc::clone(&hub), &peers, 18467, hub.tip_hash()).await;
+        drain_startup(&mut s.reader, s.magic).await;
+        write_v2_msg(&mut s.writer, NetworkMessage::Block(regtest_genesis()))
+            .await
+            .unwrap();
+        let mut oversize_headers = vec![0u8];
+        oversize_headers.extend_from_slice(b"headers\0\0\0\0\0");
+        oversize_headers.extend_from_slice(&[0xfd, 0xd1, 0x07]); // VarInt 2001
+        rbitcoin_net::v2::write_v2_contents(&mut s.writer, oversize_headers)
+            .await
+            .unwrap();
+        wait_decode_enqueued(&s.live, 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(peers.disconnect_id(s.live.id), "the peer is registered");
+        drop(held);
+        drop(s.writer);
+        let err = tokio::time::timeout(Duration::from_secs(5), s.session)
+            .await
+            .expect("session drains")
+            .expect("session task join")
+            .expect_err("oversize headers error must surface on disconnect drain");
+        assert!(
+            matches!(err, rbitcoin_net::NetError::MessageTooLarge(2001)),
+            "expected MessageTooLarge(2001), got {err:?}"
+        );
+    }
+
+    // Dropping a DecodeQueue directly must also abort its attached decode task.
+    struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _guard = NotifyOnDrop(Some(dropped_tx));
+        let _ = started_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    tokio::time::timeout(Duration::from_secs(1), started_rx)
+        .await
+        .expect("spawned decode task must start before queue drop")
+        .expect("started signal");
+    let mut q = rbitcoin_net::peer::DecodeQueue::new();
+    assert!(!q.push(rx, 1024, false, false, Some(task), None));
+    drop(q);
+    tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+        .await
+        .expect("dropping DecodeQueue must abort its attached task")
+        .expect("task drop guard must fire");
 }
 
 async fn hold_decode_permits() -> tokio::sync::OwnedSemaphorePermit {
