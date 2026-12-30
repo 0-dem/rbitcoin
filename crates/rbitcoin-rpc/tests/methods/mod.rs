@@ -1250,6 +1250,15 @@ fn getnetworkinfo_networks_version_and_localrelay() {
     assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["localrelay"], false);
     ctx.blocksonly = false;
     assert_eq!(rpc_ok0(&ctx, "getnetworkinfo")["localrelay"], true);
+
+    // `relayfee` tracks the configured `--min-relay-tx-fee`, matching
+    // `getmempoolinfo.minrelaytxfee`, while `incrementalfee` stays fixed (#3038).
+    ctx.mempool.set_min_relay_sat_kvb(2_500);
+    let net = rpc_ok0(&ctx, "getnetworkinfo");
+    let mp = rpc_ok0(&ctx, "getmempoolinfo");
+    assert_eq!(net["relayfee"], mp["minrelaytxfee"], "{net} vs {mp}");
+    assert_eq!(net["relayfee"], sat_btc_json(2_500), "{net}");
+    assert_eq!(net["incrementalfee"], sat_btc_json(100), "{net}");
 }
 
 /// A restart catch-up does not strip the pool, so a mined tx stays in it until

@@ -686,7 +686,7 @@ pub fn getnetworkinfo(ctx: &RpcContext) -> Value {
         "connections_in": cin,
         "connections_out": cout,
         "networks": networks_json(ctx),
-        "relayfee": relay_fee_json(),
+        "relayfee": sat_btc_json(ctx.mempool.min_relay_sat_kvb() as i64),
         "incrementalfee": relay_fee_json(),
         "localaddresses": localaddresses_json(ctx),
         "warnings": rpc_warnings(ctx),
