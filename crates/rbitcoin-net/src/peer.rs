@@ -405,26 +405,48 @@ pub fn note_frame_rate(
 /// that burst as a flood. Cheap frames (small `inv` / `addr`, ping, and every `tx`) use
 /// [`DECODE_Q_MAX_CHEAP_FRAMES`], so a burst behind one block is not a
 /// disconnect. All queued payload bytes (heavy and cheap) share the per-peer
-/// cap [`DECODE_Q_MAX_BYTES`] and the process cap of the blocking-pool size
-/// times [`DECODE_Q_MAX_BYTES`].
+/// cap [`DECODE_Q_MAX_BYTES`] and count toward the soft process cap of the
+/// blocking-pool size times [`DECODE_Q_MAX_BYTES`], which disconnects only
+/// unexempt inbound peers holding more than their protected share
+/// (`MIN_BLOCKING_POOL * DECODE_Q_MAX_BYTES / DEFAULT_MAX_INBOUND`).
 pub const DECODE_Q_MAX_FRAMES: usize = 256;
 pub const DECODE_Q_MAX_CHEAP_FRAMES: usize = 1024;
 pub const DECODE_Q_MAX_BYTES: usize =
     (MAX_SERVE_BLOCKS + 1) * crate::codec::MAX_PROTOCOL_MESSAGE_LENGTH;
 
+/// Protected per-peer floor when the process-wide decode-queue byte cap is
+/// exceeded. Sized so `DEFAULT_MAX_INBOUND` unexempt inbound peers parked at
+/// the floor still fit inside `MIN_BLOCKING_POOL * DECODE_Q_MAX_BYTES`
+/// (1.36 MB per peer at defaults).
+const DECODE_Q_GLOBAL_PEER_SHARE: usize = (crate::msg_decode::MIN_BLOCKING_POOL
+    * DECODE_Q_MAX_BYTES)
+    / crate::peer_dos::DEFAULT_MAX_INBOUND;
+
+fn peer_exempt_from_global_decode_cap(session: Option<&crate::peers::LivePeer>) -> bool {
+    session.is_some_and(|s| !s.inbound || misbehavior_exempt(s))
+}
+
 /// `true` when this queue, after accepting the frame, is over a cap.
 /// Comparison is `>`, so a queue sitting on the cap still fits.
+///
+/// The process-wide byte cap only disconnects an unexempt (non-manual,
+/// non-`noban` inbound) peer holding more than [`DECODE_Q_GLOBAL_PEER_SHARE`],
+/// so inbound peers saturating the global cap cannot force outbound, manual,
+/// `noban`, or light inbound peers offline.
 fn decode_queue_over_cap(
     heavy_frames: usize,
     queued_bytes: usize,
     cheap_frames: usize,
     global_queued: usize,
     global_cap: usize,
+    exempt_from_global: bool,
 ) -> bool {
     heavy_frames > DECODE_Q_MAX_FRAMES
         || cheap_frames > DECODE_Q_MAX_CHEAP_FRAMES
         || queued_bytes > DECODE_Q_MAX_BYTES
-        || global_queued > global_cap
+        || (!exempt_from_global
+            && global_queued > global_cap
+            && queued_bytes > DECODE_Q_GLOBAL_PEER_SHARE)
 }
 
 fn decode_q_global_byte_cap() -> usize {
@@ -453,8 +475,8 @@ fn sub_decode_q_bytes(n: usize) {
 
 /// Disconnect a peer that queued more heavy frames than
 /// [`DECODE_Q_MAX_FRAMES`], more cheap frames than
-/// [`DECODE_Q_MAX_CHEAP_FRAMES`], or more queued bytes than the per-peer
-/// window or the process cap.
+/// [`DECODE_Q_MAX_CHEAP_FRAMES`], more queued bytes than the per-peer window,
+/// or (for an unexempt inbound peer above its share) past the process cap.
 #[doc(hidden)]
 pub fn decode_queue_disconnect(session: Option<&crate::peers::LivePeer>) -> NetError {
     if let Some(s) = session {
@@ -567,14 +589,13 @@ impl DecodeQueue {
         if let Some(session) = session {
             session.note_decode_enqueued();
         }
-        #[cfg(not(debug_assertions))]
-        let _ = session;
         decode_queue_over_cap(
             self.heavy_frames,
             self.queued_bytes,
             self.cheap_frames,
             DECODE_Q_QUEUED_BYTES.load(Ordering::Relaxed),
             decode_q_global_byte_cap(),
+            peer_exempt_from_global_decode_cap(session),
         )
     }
 }

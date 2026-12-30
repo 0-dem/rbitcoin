@@ -1776,8 +1776,10 @@ fn decode_queue_charges_cheap_frames_against_byte_caps() {
     );
     drop(q);
 
-    // Holding `pool` queues at the per-peer cap fills the global counter;
-    // one more cheap byte from another queue must trip it, and dropping frees it.
+    // Holding `pool` queues at the per-peer cap fills the global counter.
+    // A light queue, or an outbound / manual / noban peer, must NOT be
+    // disconnected when others fill the global cap; a heavy unexempt inbound
+    // peer must trip it, and dropping frees the bytes.
     let mut held = Vec::with_capacity(pool);
     for i in 0..pool {
         let mut q = rbitcoin_net::peer::DecodeQueue::new();
@@ -1787,16 +1789,71 @@ fn decode_queue_charges_cheap_frames_against_byte_caps() {
         );
         held.push(q);
     }
-    let mut extra = rbitcoin_net::peer::DecodeQueue::new();
+    let mut light = rbitcoin_net::peer::DecodeQueue::new();
     assert!(
-        extra.push(rx(), 1, false, None),
-        "one cheap byte past the global cap must trip"
+        !light.push(rx(), 1, false, None),
+        "a single cheap byte on a light queue must not trip the global cap"
     );
-    drop(extra);
+    drop(light);
+
+    let peers = rbitcoin_net::peers::PeerHub::new();
+    let outbound = register_test_peer(
+        &peers,
+        "127.0.0.1:18333".parse().unwrap(),
+        1,
+        ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+        false,
+        rbitcoin_net::peers::PeerConnType::OutboundFullRelay,
+    );
+    let manual = register_test_peer(
+        &peers,
+        "127.0.0.1:18334".parse().unwrap(),
+        2,
+        ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+        true,
+        rbitcoin_net::peers::PeerConnType::Manual,
+    );
+    let inbound = register_inbound_peer(&peers, 18335, 3);
+    let noban_peers = rbitcoin_net::peers::PeerHub::new();
+    noban_peers.set_noban(true);
+    let noban = register_inbound_peer(&noban_peers, 18336, 4);
+
+    for (label, peer) in [
+        ("outbound", &outbound),
+        ("manual", &manual),
+        ("noban", &noban),
+    ] {
+        let mut q = rbitcoin_net::peer::DecodeQueue::new();
+        assert!(
+            !q.push(rx(), DECODE_Q_MAX_BYTES, false, Some(peer.as_ref())),
+            "{label} peer must be exempt from the global decode-queue byte cap"
+        );
+        assert!(
+            q.push(rx(), 1, false, Some(peer.as_ref())),
+            "{label} peer must still trip its own per-peer byte cap"
+        );
+    }
+
+    let mut heavy_in = rbitcoin_net::peer::DecodeQueue::new();
+    let min_global = rbitcoin_net::MIN_BLOCKING_POOL * DECODE_Q_MAX_BYTES;
+    let share = min_global / rbitcoin_net::DEFAULT_MAX_INBOUND;
+    assert!(
+        rbitcoin_net::DEFAULT_MAX_INBOUND * share <= min_global,
+        "DEFAULT_MAX_INBOUND peers at the protected floor must fit in the minimum global cap"
+    );
+    assert!(
+        !heavy_in.push(rx(), share, false, Some(inbound.as_ref())),
+        "unexempt inbound peer at exact global share must still fit"
+    );
+    assert!(
+        heavy_in.push(rx(), 1, false, Some(inbound.as_ref())),
+        "unexempt inbound peer one byte past its share while over the global cap must trip"
+    );
+    drop(heavy_in);
     drop(held);
     let mut after = rbitcoin_net::peer::DecodeQueue::new();
     assert!(
-        !after.push(rx(), 1, false, None),
+        !after.push(rx(), DECODE_Q_MAX_BYTES, false, Some(inbound.as_ref())),
         "Drop must release global cheap frame bytes"
     );
 }
